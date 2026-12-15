@@ -56,8 +56,8 @@ fi
 # --- Vision & video side-encoder (rank 0, ~1 GB GPU) ------------------------------------------------------------------
 : "${VISION:=1}"                    # 1 = enable image & video input via tools/vision/vision_encoder.py
 : "${VISION_PORT:=18950}"           # localhost-only TCP port for the vision side-encoder
-: "${VISION_MAX_IMAGES:=50}"        # max images/frames per request (up to 100)
-: "${VISION_MAX_ROWS:=55000}"       # max image tokens per request (~50 full-res images)
+: "${VISION_MAX_IMAGES:=100}"       # max images/frames per request (up to 100)
+: "${VISION_MAX_ROWS:=55000}"       # max image tokens per request
 : "${VISION_MAX_ROWS_IN_FLIGHT:=55000}"
 : "${VISION_PYTHON:=auto}"          # auto = find python with torch+PIL+safetensors, or explicit path
 
