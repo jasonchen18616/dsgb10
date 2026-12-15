@@ -349,7 +349,16 @@ check_cluster_preflight() {
       printf "%s kho=%s weights=%s engram=%s/%s hashmap=%s\n" "$h" "$kho" "$w" "$e1" "$e14" "$hm"
     ') || fail E_SSH "Cannot reach rank $r ($host) over passwordless SSH."
     log "Rank $r ($host): $info"
-    [[ "$info" != *"kho=MISSING"* ]] || fail E_KHO "Rank $r ($host) is missing kho=off in /proc/cmdline."
+    if [[ "$info" == *"kho=MISSING"* ]]; then
+      local kr
+      kr=$(run_on_rank "$r" "$host" 'uname -r' 2>/dev/null || true)
+      if [[ "$kr" == 7.0.0-1019-nvidia* ]]; then
+        fail E_KHO "Rank $r ($host) is missing kho=off in /proc/cmdline."
+      else
+        log "NOTE: rank $r ($host) kernel $kr has no kho=off in cmdline; the ibv_reg_mr ENOMEM issue is on 7.0.0-1019-nvidia, and ibv_reg_mr was tested OK on 6.17 here."
+        info="${info/kho=MISSING/kho=not-needed-on-6.17}"
+      fi
+    fi
     if [[ "$info" == *"MISSING"* ]]; then
       fail E_WEIGHTS "Rank $r ($host) is missing converted weights or Engram shards ($info). Run ./scripts/prepare-weights.sh first."
     fi
