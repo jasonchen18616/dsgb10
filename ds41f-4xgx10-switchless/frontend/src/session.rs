@@ -32,6 +32,36 @@ struct Session {
     last_used: u64,
     /// Unix time of its last request: a saved table leaves out what is older than its limit.
     t_used: u64,
+    /// What kind of state this session holds. Text requests never match an image session (and vice
+    /// versa), because the image rows are not visible in the token ids alone.
+    kind: SessionKind,
+}
+
+/// One image occurrence in an expanded prompt. `start` is its first token position in the prompt
+/// ids and `rows` is the span length. `fingerprint` is the SHA-256 of the exact bf16 rows sent to
+/// the engine, so two images with the same placeholder count are not assumed equal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageMark {
+    pub start: usize,
+    pub rows: u32,
+    pub fingerprint: [u8; 32],
+}
+
+/// The image marks of one completed prompt, in prompt order, plus the prompt's token length
+/// (before generated tokens).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageHistory {
+    pub prompt_tokens: usize,
+    pub marks: Vec<ImageMark>,
+}
+
+/// Sessions live in one table (for capacity/LRU/eviction) but matching is deliberately kind
+/// specific. Only `Text` sessions are candidates for text-only requests; only `Image` sessions are
+/// candidates for image requests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionKind {
+    Text,
+    Image(ImageHistory),
 }
 
 pub struct Plan {
@@ -85,6 +115,29 @@ fn common_prefix(a: &[u8], b: &[u8]) -> usize {
         i += 1;
     }
     i
+}
+
+/// Whether the two mark lists put identical image fingerprints (and identical clipped spans) on
+/// every token position below `p`. Non-image positions have the same tag (text) on both sides.
+fn same_image_tags(old: &[ImageMark], new: &[ImageMark], p: usize) -> bool {
+    let (mut i, mut j) = (0usize, 0usize);
+    loop {
+        let a = old.get(i).filter(|m| m.start < p);
+        let b = new.get(j).filter(|m| m.start < p);
+        match (a, b) {
+            (None, None) => return true,
+            (Some(a), Some(b)) => {
+                let ae = (a.start + a.rows as usize).min(p);
+                let be = (b.start + b.rows as usize).min(p);
+                if a.start != b.start || ae != be || a.fingerprint != b.fingerprint {
+                    return false;
+                }
+                i += 1;
+                j += 1;
+            }
+            _ => return false,
+        }
+    }
 }
 
 fn unix_now() -> u64 {
@@ -155,7 +208,7 @@ impl SessionTable {
         let now = unix_now();
         let (mut body, mut n) = (Vec::new(), 0u64);
         for (&id, s) in &self.sessions {
-            if s.busy || now.saturating_sub(s.t_used) > max_age_s {
+            if s.busy || now.saturating_sub(s.t_used) > max_age_s || !matches!(s.kind, SessionKind::Text) {
                 continue;
             }
             n += 1;
@@ -252,7 +305,7 @@ impl SessionTable {
             if at != text.len() || tok.decode_bytes(&ids) != text.as_bytes() {
                 continue; // another tokenizer's ids
             }
-            got.insert(id, Session { text: text.to_string(), ids, ends, prompt_len, busy: false, last_used, t_used });
+            got.insert(id, Session { text: text.to_string(), ids, ends, prompt_len, busy: false, last_used, t_used, kind: SessionKind::Text });
         }
         if r.at != body.len() {
             return Err("a bad body".into());
@@ -279,6 +332,9 @@ impl SessionTable {
         // continuation, then most recently used session, then stable session ID.
         let mut top: Option<(u64, usize, bool, u64)> = None;
         for (&id, s) in &self.sessions {
+            if !matches!(s.kind, SessionKind::Text) {
+                continue;
+            }
             let n = common_prefix(text.as_bytes(), s.text.as_bytes());
             if n == 0 {
                 continue;
@@ -345,6 +401,7 @@ impl SessionTable {
             busy: false,
             last_used: clock,
             t_used: 0,
+            kind: SessionKind::Text,
         });
         s.busy = true;
         s.last_used = clock;
@@ -360,6 +417,9 @@ impl SessionTable {
         self.clock += 1;
         let mut top: Option<(u64, usize, usize, bool, u64)> = None;
         for (&id, s) in &self.sessions {
+            if !matches!(s.kind, SessionKind::Text) {
+                continue;
+            }
             let common = s.ids.iter().zip(&ids).take_while(|(a, b)| a == b).count();
             if common == 0 {
                 continue;
@@ -402,6 +462,76 @@ impl SessionTable {
             busy: false,
             last_used: clock,
             t_used: 0,
+            kind: SessionKind::Text,
+        });
+        s.busy = true;
+        s.last_used = clock;
+        s.t_used = unix_now();
+        let released = self.evict(plan.session_id, plan.base_session_id);
+        (plan, released)
+    }
+
+    /// Choose the session for an already-tokenized prompt with images. `ids` is the prompt after
+    /// `vision::expand` (each image placeholder is `rows` copies of IMAGE_TOKEN_ID), and `marks`
+    /// carries the span and SHA-256 of the exact rows of each image in prompt order.
+    ///
+    /// The engine's reuse is a token-ID LCP with no knowledge of images: every image position has
+    /// the same IMAGE_TOKEN_ID. A candidate is therefore usable only when the marks intersecting
+    /// the token prefix being compared are identical. A changed/reordered/removed image rejects
+    /// that candidate outright and falls back to a fresh session with no base: without an
+    /// engine-enforced reuse cap, naming its session would let the engine LCP reuse through the
+    /// changed image. Append-only turns with the same old images keep matching prefixes and reuse.
+    ///
+    /// Only an idle image session can be continued in place. Busy candidates are skipped and image
+    /// requests never use a base_session_id: the engine derives a fork's LCP from the base's LIVE
+    /// engine history, which may already contain an in-flight turn's new image rows while the
+    /// frontend table still shows the old committed snapshot. A cold fresh session is the only
+    /// safe fallback for a non-matching/busy image conversation without an engine reuse cap.
+    pub fn plan_images(&mut self, ids: Vec<u32>, marks: &[ImageMark]) -> (Plan, Vec<u64>) {
+        self.clock += 1;
+        let limit = ids.len().saturating_sub(1);
+        let mut top: Option<(u64, usize, usize, u64)> = None;
+        for (&id, s) in &self.sessions {
+            if s.busy || self.fork_pins.contains_key(&id) {
+                continue;
+            }
+            let SessionKind::Image(hist) = &s.kind else { continue };
+            let common = s.ids.iter().zip(&ids).take_while(|(a, b)| a == b).count();
+            let p = common.min(limit);
+            if p == 0 || !same_image_tags(&hist.marks, marks, p) {
+                continue;
+            }
+            let shared_bytes = s.ends.get(p - 1).copied().unwrap_or(0);
+            // Never fork an image request from a partially matching session; only a finished
+            // session continued in place is safe (see the doc comment above).
+            if shared_bytes + PROMPT_SLACK < s.prompt_len {
+                continue;
+            }
+            let key = (p, s.last_used, id);
+            if top.map_or(true, |(bid, bp, _, blu)| key > (bp, blu, bid)) {
+                top = Some((id, p, shared_bytes, s.last_used));
+            }
+        }
+        let best = top.filter(|&(_, _, shared_bytes, _)| shared_bytes >= MIN_SHARED);
+        let mut plan = match best {
+            None => Plan { session_id: self.new_id(), base_session_id: 0, reused: 0, ids, matched: 0, shared: 0, common: 0 },
+            Some((sid, common, _, _)) => Plan { session_id: sid, base_session_id: 0, reused: common, ids, matched: 0, shared: 0, common: 0 },
+        };
+        if let Some((sid, common, shared_bytes, _)) = top {
+            plan.matched = sid;
+            plan.shared = shared_bytes;
+            plan.common = common;
+        }
+        let clock = self.clock;
+        let s = self.sessions.entry(plan.session_id).or_insert_with(|| Session {
+            text: String::new(),
+            ids: Vec::new(),
+            ends: Vec::new(),
+            prompt_len: 0,
+            busy: false,
+            last_used: clock,
+            t_used: 0,
+            kind: SessionKind::Text,
         });
         s.busy = true;
         s.last_used = clock;
@@ -426,9 +556,24 @@ impl SessionTable {
 
     /// Record what the session holds after a request: the prompt and the generated ids.
     /// Enforces table limits after storing the new tokens and returns any evicted session ids.
-    pub fn finish(&mut self, session_id: u64, prompt_text: &str, prompt_ids: &[u32], generated: &[u32], tok: &Tokenizer) -> Vec<u64> {
+    pub fn finish(
+        &mut self,
+        session_id: u64,
+        prompt_text: &str,
+        prompt_ids: &[u32],
+        generated: &[u32],
+        tok: &Tokenizer,
+        image: Option<&ImageHistory>,
+    ) -> Vec<u64> {
         let Some(s) = self.sessions.get_mut(&session_id) else { return Vec::new() };
         let gen_bytes = tok.decode_bytes(generated);
+        if image.is_some() && std::str::from_utf8(&gen_bytes).is_err() {
+            // Without a text replay of every generated id, the stored ids would be shorter than
+            // the engine's kept image history. Drop the image session and release it (return it
+            // as a victim for the caller) instead of committing a history with unknown marks.
+            self.sessions.remove(&session_id);
+            return vec![session_id];
+        }
         let mut text = prompt_text.to_string();
         let mut ids = prompt_ids.to_vec();
         // Generated text that is not valid UTF-8 cannot come back verbatim; keep the prompt only.
@@ -447,6 +592,10 @@ impl SessionTable {
         s.ids = ids;
         s.ends = ends;
         s.prompt_len = prompt_text.len();
+        s.kind = match image {
+            Some(h) => SessionKind::Image(h.clone()),
+            None => SessionKind::Text,
+        };
         s.busy = false;
         self.evict(session_id, 0)
     }
@@ -511,13 +660,14 @@ mod tests {
                     busy: false,
                     last_used: id, // id=1 is the oldest
                     t_used: 0,
+                    kind: SessionKind::Text,
                 },
             );
         }
         // Forking from the oldest session (id=1) into new session id=4 must evict id=2, never id=1.
         t.sessions.insert(
             4,
-            Session { text: String::new(), ids: Vec::new(), ends: Vec::new(), prompt_len: 0, busy: true, last_used: 4, t_used: 0 },
+            Session { text: String::new(), ids: Vec::new(), ends: Vec::new(), prompt_len: 0, busy: true, last_used: 4, t_used: 0, kind: SessionKind::Text },
         );
         let released = t.evict(4, 1);
         assert_eq!(released, vec![2], "oldest unprotected victim is evicted, fork base is preserved");
@@ -528,7 +678,7 @@ mod tests {
         *t.fork_pins.entry(1).or_insert(0) += 1;
         t.sessions.insert(
             5,
-            Session { text: String::new(), ids: Vec::new(), ends: Vec::new(), prompt_len: 0, busy: true, last_used: 5, t_used: 0 },
+            Session { text: String::new(), ids: Vec::new(), ends: Vec::new(), prompt_len: 0, busy: true, last_used: 5, t_used: 0, kind: SessionKind::Text },
         );
         let released2 = t.evict(5, 0);
         assert_eq!(released2, vec![3], "pinned fork parent must not be evicted by concurrent plan");
@@ -548,7 +698,7 @@ mod tests {
         // the model spelled "Hi there" in single letters, which BPE would never produce
         let mut gen: Vec<u32> = "Hi there".chars().map(|c| tok.encode(&c.to_string())[0]).collect();
         gen.push(tok.token_id("<｜end▁of▁sentence｜>").unwrap());
-        t.finish(plan.session_id, &p1, &plan.ids, &gen, &tok);
+        t.finish(plan.session_id, &p1, &plan.ids, &gen, &tok, None);
         let p2 = format!("{p1}Hi there<｜end▁of▁sentence｜><｜User｜>next<｜Assistant｜></think>");
         let (plan2, _) = t.plan(&p2, &tok, 1);
         assert_eq!(plan2.session_id, plan.session_id);
@@ -578,7 +728,7 @@ mod tests {
         let a = conv("09:14:08 AM", "fix the build");
         let (pa, _) = t.plan(&a, &tok, 1);
         assert_eq!(pa.describe(a.len()), format!("session {}, new: no session shares a byte", pa.session_id));
-        t.finish(pa.session_id, &a, &pa.ids, &tok.encode("Done."), &tok);
+        t.finish(pa.session_id, &a, &pa.ids, &tok.encode("Done."), &tok, None);
         // another conversation, a minute later: a fork of the first, which has every id before the time
         let b = conv("09:15:31 AM", "write the tests");
         let (pb, _) = t.plan(&b, &tok, 1);
@@ -594,7 +744,7 @@ mod tests {
         let (pa2, _) = t.plan(&a2, &tok, 1);
         assert_eq!(pa2.session_id, pa.session_id);
         assert!(pa2.describe(a2.len()).starts_with(&format!("session {} in place: it shares ", pa.session_id)));
-        t.finish(pa2.session_id, &a2, &pa2.ids, &tok.encode("Sure."), &tok);
+        t.finish(pa2.session_id, &a2, &pa2.ids, &tok.encode("Sure."), &tok, None);
         // a prompt that shares only the BOS and a few bytes: a new session, which names no base
         let c = "<｜begin▁of▁sentence｜><｜User｜>hi<｜Assistant｜></think>";
         let (pc, _) = t.plan(c, &tok, 1);
@@ -617,7 +767,7 @@ mod tests {
         let p1 = "<｜begin▁of▁sentence｜><｜System｜>You are a careful assistant who answers briefly and well.<｜User｜>hello<｜Assistant｜></think>";
         let (plan, _) = t.plan(p1, &tok, 1);
         let gen = tok.encode("Hi there.");
-        t.finish(plan.session_id, p1, &plan.ids, &gen, &tok);
+        t.finish(plan.session_id, p1, &plan.ids, &gen, &tok, None);
         let (busy, _) = t.plan("<｜begin▁of▁sentence｜><｜System｜>Another conversation, still in its request, which is not saved.", &tok, 1);
         let repo = dir.join("repo");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
@@ -660,5 +810,129 @@ mod tests {
         t.sessions.get_mut(&plan.session_id).unwrap().t_used = 1;
         assert_eq!(t.save(&path, 3600), Ok(0));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn mark(start: usize, rows: u32, byte: u8) -> ImageMark {
+        ImageMark { start, rows, fingerprint: [byte; 32] }
+    }
+
+    /// A completed image session with synthetic 100-byte-per-token ends (no tokenizer needed).
+    fn image_session(_id: u64, ids: Vec<u32>, marks: Vec<ImageMark>, last_used: u64) -> Session {
+        let n = ids.len();
+        Session {
+            text: String::new(),
+            ids,
+            ends: (1..=n).map(|i| i * 100).collect(),
+            prompt_len: n * 100,
+            busy: false,
+            last_used,
+            t_used: 0,
+            kind: SessionKind::Image(ImageHistory { prompt_tokens: n, marks }),
+        }
+    }
+
+    #[test]
+    fn image_plan_appends_new_image_on_the_same_session() {
+        let old_ids = vec![0u32, 7, 7, 100, 100, 100, 8];
+        let old_marks = vec![mark(3, 3, 1)];
+        let mut t = SessionTable::new(8, 1 << 20);
+        t.sessions.insert(1, image_session(1, old_ids.clone(), old_marks.clone(), 3));
+        // The next turn keeps the old image at the same span and adds another image after it.
+        let mut new_ids = old_ids.clone();
+        new_ids.extend([9, 100, 100, 8, 3]);
+        let mut new_marks = old_marks.clone();
+        new_marks.push(mark(8, 2, 2));
+        let (plan, released) = t.plan_images(new_ids.clone(), &new_marks);
+        assert!(released.is_empty());
+        assert_eq!(plan.session_id, 1, "same old image prefix continues in place");
+        assert_eq!(plan.base_session_id, 0);
+        assert_eq!(plan.reused, old_ids.len());
+        assert_eq!(plan.ids, new_ids);
+        assert!(t.sessions.get(&1).unwrap().busy);
+    }
+
+    #[test]
+    fn image_plan_rejects_the_same_token_ids_with_a_changed_image() {
+        let ids = vec![0u32, 7, 7, 100, 100, 100, 8];
+        let mut t = SessionTable::new(8, 1 << 20);
+        t.sessions.insert(1, image_session(1, ids.clone(), vec![mark(3, 3, 1)], 3));
+        // Same ids (all IMAGE_TOKEN_ID positions identical), different rows fingerprint.
+        let (plan, _) = t.plan_images(ids.clone(), &[mark(3, 3, 9)]);
+        assert_ne!(plan.session_id, 1, "a changed image must not name the old session/base");
+        assert_eq!(plan.base_session_id, 0);
+        assert_eq!(plan.reused, 0);
+        assert_eq!(plan.matched, 0);
+    }
+
+    #[test]
+    fn image_plan_reorders_removes_or_changes_a_spanned_image_without_reuse() {
+        let ids = vec![0u32, 100, 100, 7, 100, 100, 8];
+        let both = vec![mark(1, 2, 1), mark(4, 2, 2)];
+        for bad in [
+            // swapped images (same lengths)
+            vec![mark(1, 2, 2), mark(4, 2, 1)],
+            // first image changed while the second is the same
+            vec![mark(1, 2, 3), mark(4, 2, 2)],
+            // second image removed: token pattern can still match one IMAGE_TOKEN_ID run
+            vec![mark(1, 2, 1)],
+            // one image split into two spans
+            vec![mark(1, 1, 1), mark(2, 1, 1), mark(4, 2, 2)],
+        ] {
+            let mut t = SessionTable::new(8, 1 << 20);
+            t.sessions.insert(1, image_session(1, ids.clone(), both.clone(), 3));
+            let (plan, _) = t.plan_images(ids.clone(), &bad);
+            assert_ne!(plan.session_id, 1);
+            assert_eq!(plan.base_session_id, 0);
+            assert_eq!(plan.reused, 0);
+        }
+    }
+
+    #[test]
+    fn image_plan_skips_a_busy_matching_session_and_never_forks() {
+        let old_ids = vec![0u32, 100, 100, 7];
+        let mut t = SessionTable::new(8, 1 << 20);
+        let mut s = image_session(1, old_ids.clone(), vec![mark(1, 2, 1)], 3);
+        s.busy = true;
+        t.sessions.insert(1, s);
+        let new_ids = vec![0u32, 100, 100, 7, 8];
+        let (plan, _) = t.plan_images(new_ids, &[mark(1, 2, 1)]);
+        assert_ne!(plan.session_id, 1);
+        assert_eq!(plan.base_session_id, 0, "a busy image session is not a safe fork base");
+        assert_eq!(plan.reused, 0);
+        assert!(t.fork_pins.is_empty());
+    }
+
+    #[test]
+    fn image_plan_does_not_fork_from_an_idle_partial_match() {
+        let old_ids = vec![0u32, 7, 7, 100, 100, 100, 8];
+        let mut t = SessionTable::new(8, 1 << 20);
+        t.sessions.insert(1, image_session(1, old_ids, vec![mark(3, 3, 1)], 3));
+        let new_ids = vec![0u32, 7, 7, 100, 100, 99, 99, 99];
+        let (plan, _) = t.plan_images(new_ids, &[mark(3, 2, 1)]);
+        assert_ne!(plan.session_id, 1);
+        assert_eq!(plan.base_session_id, 0);
+        assert_eq!(plan.reused, 0);
+        assert!(t.fork_pins.is_empty());
+    }
+
+    #[test]
+    fn text_sessions_and_image_sessions_never_match_each_other() {
+        let ids = vec![0u32, 100, 100, 7];
+        let mut t = SessionTable::new(8, 1 << 20);
+        let mut text = image_session(2, ids.clone(), vec![], 3);
+        text.kind = SessionKind::Text;
+        t.sessions.insert(2, text);
+        let (plan, _) = t.plan_images(ids.clone(), &[mark(1, 2, 1)]);
+        assert_eq!(plan.base_session_id, 0);
+        assert_eq!(plan.reused, 0);
+        assert_ne!(plan.session_id, 2);
+
+        let mut t = SessionTable::new(8, 1 << 20);
+        t.sessions.insert(3, image_session(3, ids.clone(), vec![mark(1, 2, 1)], 3));
+        let (plan, _) = t.plan_ids(ids);
+        assert_eq!(plan.base_session_id, 0);
+        assert_eq!(plan.reused, 0);
+        assert_ne!(plan.session_id, 3);
+        assert_eq!(plan.matched, 0);
     }
 }

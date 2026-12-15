@@ -12,7 +12,7 @@ use crate::gate::{Gate, Pass, Refused, RETRY_AFTER_S};
 use crate::guard::{LoopGuard, StopMatcher, LINE_WINDOW_TOKENS};
 use crate::protocol::{DoneReason, Submit, FLAG_KEEP, FLAG_SEED};
 use crate::pyjson::truthy;
-use crate::session::SessionTable;
+use crate::session::{ImageHistory, ImageMark, SessionTable};
 use crate::tokenizer::{StreamDecoder, Tokenizer};
 use axum::body::Bytes;
 use axum::extract::State;
@@ -837,6 +837,12 @@ pub(crate) struct Gen {
     req_id: u64,
     session_id: u64,
     prompt_text: String,
+    /// The prompt text the session table stores. For image requests this is the canonical decoding
+    /// of the expanded prompt ids (the placeholder repeated once per image row).
+    finish_text: String,
+    /// For an image request: the image history to commit atomically in `finish` (never at plan
+    /// time, so a concurrent fork of the idle session still sees its completed old snapshot).
+    image_history: Option<ImageHistory>,
     pub(crate) prompt_ids: Vec<u32>,
     rx: mpsc::UnboundedReceiver<EngineEvent>,
     stop_ids: Vec<u32>,
@@ -851,6 +857,9 @@ pub(crate) struct Gen {
     gen_ends: Vec<usize>,
     stopped: Option<Finish>,
     done: bool,
+    /// We called engine.cancel ourselves (stop string or loop guard); the engine may have fed
+    /// tokens the frontend never received, so an image session must not be committed from this.
+    cancelled: bool,
     received_at: Instant,
     t0: Instant,
     first_token: Option<Instant>,
@@ -896,6 +905,7 @@ impl Gen {
                         self.parser.push(&pass, out);
                         if hit {
                             self.stopped = Some(Finish::Stop);
+                            self.cancelled = true;
                             self.app.engine.cancel(self.req_id);
                         }
                     }
@@ -908,6 +918,7 @@ impl Gen {
                             if let Some(keep) = g.check(out_ids, &tail) {
                                 eprintln!("req {}: repetition loop after {} tokens; keeping {keep}", self.req_id, out_ids.len());
                                 self.stopped = Some(Finish::Stop);
+                                self.cancelled = true;
                                 self.app.engine.cancel(self.req_id);
                             }
                         }
@@ -944,13 +955,25 @@ impl Gen {
                         Some(te) if self.parser_was_thinking() => kept.iter().position(|&x| x == te).unwrap_or(kept.len()),
                         _ => 0,
                     };
-                    let evicted = self.app.sessions.lock().unwrap().finish(
-                        self.session_id,
-                        &self.prompt_text,
-                        &self.prompt_ids,
-                        &self.ids,
-                        &self.app.tok,
-                    );
+                    // An image session is only safe to reuse when its stored ids cover everything
+                    // the engine kept. After our own cancel, or an engine-side cancel, that is not
+                    // guaranteed (queued/fed tokens the frontend never received); discard it.
+                    let discard_image = self.image_history.is_some()
+                        && (self.cancelled || d.reason == DoneReason::Cancelled);
+                    let evicted = if discard_image {
+                        self.app.sessions.lock().unwrap().abandon(self.session_id);
+                        self.app.engine.release(self.session_id);
+                        Vec::new()
+                    } else {
+                        self.app.sessions.lock().unwrap().finish(
+                            self.session_id,
+                            &self.finish_text,
+                            &self.prompt_ids,
+                            &self.ids,
+                            &self.app.tok,
+                            self.image_history.as_ref(),
+                        )
+                    };
                     for s in evicted {
                         self.app.engine.release(s);
                     }
@@ -1014,18 +1037,28 @@ impl Gen {
 impl Drop for Gen {
     fn drop(&mut self) {
         if !self.done {
-            // The client went away mid-request. A cancelled session keeps what it processed, of
-            // which what we received is a prefix: still good for the conversation's next turn.
+            // The client went away mid-request.
             self.app.engine.cancel(self.req_id);
-            let evicted = self.app.sessions.lock().unwrap().finish(
-                self.session_id,
-                &self.prompt_text,
-                &self.prompt_ids,
-                &self.ids,
-                &self.app.tok,
-            );
-            for s in evicted {
-                self.app.engine.release(s);
+            if self.image_history.is_some() {
+                // The engine may have fed more tokens than we received before the cancel took
+                // effect; a text session can tolerate that (ids define its KV), an image session
+                // cannot (image marks would not cover the engine-only suffix). Drop it.
+                self.app.sessions.lock().unwrap().abandon(self.session_id);
+                self.app.engine.release(self.session_id);
+            } else {
+                // A cancelled text session keeps what it processed, of which what we received is
+                // a prefix: still good for the conversation's next turn.
+                let evicted = self.app.sessions.lock().unwrap().finish(
+                    self.session_id,
+                    &self.finish_text,
+                    &self.prompt_ids,
+                    &self.ids,
+                    &self.app.tok,
+                    None,
+                );
+                for s in evicted {
+                    self.app.engine.release(s);
+                }
             }
         }
     }
@@ -1164,6 +1197,8 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
         req_id,
         session_id: plan.session_id,
         prompt_text: p.prompt.clone(),
+        finish_text: p.prompt.clone(),
+        image_history: None,
         context: Some(ContextShare::new(&app.context_tokens, plan.ids.len())),
         prompt_ids: plan.ids,
         rx,
@@ -1177,15 +1212,22 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
         gen_ends: Vec::new(),
         stopped: None,
         done: false,
+        cancelled: false,
         received_at,
         t0: Instant::now(),
         first_token: None,
     })
 }
 
-/// A request with images (docs/vision.md): its images through the encoder, the placeholders expanded into
-/// their spans, and a session of its own that the engine frees at the end (no KEEP) and the text table
-/// never sees, so text requests' prefix reuse is untouched.
+/// A request with images (docs/vision.md): its images through the encoder, the placeholders expanded
+/// into their spans, and a multimodal session that stays in the session table with FLAG_KEEP.
+///
+/// Image request reuse is append-only: a candidate is used only when every image mark in the token
+/// prefix being compared is identical (same span and same SHA-256 of the rows actually sent). The
+/// engine's LCP sees only token ids, and all image positions share IMAGE_TOKEN_ID, so a candidate
+/// with any changed/reordered/removed image is rejected outright and this request starts a fresh
+/// session with no base. All images' spans and rows are sent on every turn (even those whose tokens
+/// the engine will reuse), because the engine does not persist span metadata across turns.
 async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::protocol::HelloEngine, received_at: Instant) -> Result<Gen, ApiError> {
     let bad = |msg: String| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
     let Some(addr) = app.cfg.vision_addr.clone() else {
@@ -1203,7 +1245,12 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
             .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string()))?
     };
     let (ids, starts) = crate::vision::expand(&ids, &enc.rows).map_err(bad)?;
+    // Strong identity of the exact bf16 rows, computed before `payload` consumes their buffer.
+    let fingerprints = crate::vision::row_fingerprints(&enc);
     let (n_images, n_rows, encoder_ms) = (enc.rows.len(), enc.rows.iter().sum::<u32>(), enc.ms);
+    let marks: Vec<ImageMark> = (0..n_images)
+        .map(|i| ImageMark { start: starts[i] as usize, rows: enc.rows[i], fingerprint: fingerprints[i] })
+        .collect();
     // the encoder has said what the images really take: hold that, not the estimate
     if let Some(held) = &p.rows_held {
         held.shrink_to(n_rows as usize);
@@ -1217,28 +1264,60 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     if !p.ignore_eos {
         stop_ids.push(info.eos_id);
     }
-    let session_id = (1u64 << 63) | u64::from_str_radix(&app.random_hex(15), 16).unwrap_or(1);
+    let (plan, released, guard) = {
+        let mut t = app.sessions.lock().unwrap();
+        let (plan, released) = t.plan_images(ids, &marks);
+        let guard = PlanGuard {
+            app: app.clone(),
+            session_id: plan.session_id,
+            base_session_id: plan.base_session_id,
+            active: true,
+        };
+        (plan, released, guard)
+    };
+    for s in released {
+        app.engine.release(s);
+    }
+    let (session_id, base_session_id, reused) = (plan.session_id, plan.base_session_id, plan.reused);
+    // Session text is the canonical decoding of the expanded ids, so token-byte sums and text
+    // lengths stay consistent in SessionTable for image sessions too.
+    let finish_text = String::from_utf8_lossy(&app.tok.decode_bytes(&plan.ids)).into_owned();
+    let plan_desc = plan.describe(finish_text.len());
+    let ids = plan.ids;
+    let history = ImageHistory { prompt_tokens: ids.len(), marks };
     let submit = Submit {
         req_id: 0,
         session_id,
-        base_session_id: 0,
+        base_session_id,
         seed: p.seed.unwrap_or(0),
         temperature: p.temperature,
         top_p: p.top_p,
         top_k: p.top_k,
         max_new_tokens: max_new,
-        flags: crate::protocol::FLAG_IMAGES | if p.seed.is_some() { FLAG_SEED } else { 0 },
+        flags: crate::protocol::FLAG_IMAGES
+            | FLAG_KEEP
+            | if p.seed.is_some() { FLAG_SEED } else { 0 },
         n_top_logprobs: 0,
-        prefix_hint: 0,
+        prefix_hint: reused as u32,
         stop_ids: stop_ids.clone(),
         prompt: ids.clone(),
         images: Some(crate::vision::payload(&starts, enc)), // the encoder's buffer itself, not a copy
         prediction: Vec::new(),
     };
-    let (req_id, rx) = app.engine.submit(submit).map_err(|e| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", e))?;
+    let (req_id, rx) = match app.engine.submit(submit) {
+        Ok(x) => {
+            guard.disarm();
+            x
+        }
+        Err(e) => {
+            drop(guard);
+            return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", e));
+        }
+    };
     eprintln!(
-        "req {req_id} images: {n_images} ({n_rows} rows), encoder {encoder_ms:.0} ms; prompt {} ids; session {session_id} (not kept)",
-        ids.len()
+        "req {req_id} images: {n_images} ({n_rows} rows), encoder {encoder_ms:.0} ms; prompt {} ids, prefix {} ids; {plan_desc}",
+        ids.len(),
+        reused
     );
     Ok(Gen {
         app: app.clone(),
@@ -1246,6 +1325,8 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         req_id,
         session_id,
         prompt_text: p.prompt.clone(),
+        finish_text,
+        image_history: Some(history),
         context: Some(ContextShare::new(&app.context_tokens, ids.len())),
         prompt_ids: ids,
         rx,
@@ -1259,6 +1340,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         gen_ends: Vec::new(),
         stopped: None,
         done: false,
+        cancelled: false,
         received_at,
         t0: Instant::now(),
         first_token: None,

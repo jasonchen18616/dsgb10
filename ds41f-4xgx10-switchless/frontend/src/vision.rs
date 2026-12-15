@@ -11,6 +11,7 @@
 //! the rows are read.
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -111,6 +112,26 @@ pub struct Encoded {
     /// and again as the SUBMIT's part.
     pub data: Vec<u8>,
     pub ms: f64,
+}
+
+/// Strong identity for the image KV inputs: SHA-256 of the exact bf16 rows that `payload` sends for
+/// each image, with a schema tag, the row count, and the image width bound in. The encoder's
+/// `hashes` field is only 64 bits and may be absent (0), so it is not a safe cache key.
+pub fn row_fingerprints(e: &Encoded) -> Vec<[u8; 32]> {
+    let mut out = Vec::with_capacity(e.rows.len());
+    let mut at = span_table_len(e.rows.len());
+    for &rows in &e.rows {
+        let n = rows as usize * IMAGE_DIM * 2;
+        let mut h = Sha256::new();
+        h.update(b"dsfront-image-rows-v1\0");
+        h.update((IMAGE_DIM as u32).to_le_bytes());
+        h.update(rows.to_le_bytes());
+        h.update(&e.data[at..at + n]);
+        out.push(h.finalize().into());
+        at += n;
+    }
+    debug_assert_eq!(at, e.data.len());
+    out
 }
 
 /// A loopback encoder RPC whose answer is its JSON header: video expansion (video.rs), which returns
@@ -502,5 +523,32 @@ pub(crate) mod tests {
         let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().to_string();
         let e = encode(&gone, &records(1), T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap_err();
         assert!(e.starts_with("the image encoder is not reachable") && !is_request_error(&e), "{e}");
+    }
+
+    #[test]
+    fn row_fingerprints_hash_each_images_actual_rows() {
+        let rows = vec![3u32, 2u32];
+        let table = span_table_len(rows.len());
+        let mut data = vec![0u8; table + 5 * IMAGE_DIM * 2];
+        data[table] = 1; // image 0, first byte
+        data[table + 3 * IMAGE_DIM * 2] = 2; // image 1, first byte
+        let e = Encoded { rows: rows.clone(), hashes: vec![11, 12], data, ms: 0.0 };
+        let f = row_fingerprints(&e);
+        assert_eq!(f.len(), 2);
+        assert_ne!(f[0], f[1]);
+        // The encoder's optional 64-bit hashes are not part of the fingerprint.
+        let mut e2 = e.clone();
+        e2.hashes = vec![0, 0];
+        assert_eq!(row_fingerprints(&e2), f);
+        // A byte change in image 1's rows changes only image 1's fingerprint.
+        let mut e3 = e.clone();
+        e3.data[table + 3 * IMAGE_DIM * 2] ^= 1;
+        let f3 = row_fingerprints(&e3);
+        assert_eq!(f3[0], f[0]);
+        assert_ne!(f3[1], f[1]);
+        // The span table is not part of any row fingerprint either.
+        let mut e4 = e.clone();
+        e4.data[0] = 0xff;
+        assert_eq!(row_fingerprints(&e4), f);
     }
 }

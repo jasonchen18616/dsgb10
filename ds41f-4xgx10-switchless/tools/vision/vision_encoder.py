@@ -30,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -51,6 +52,7 @@ p.add_argument("--max-bytes", type=int, default=32 << 20)  # per fetched image
 p.add_argument("--max-video-bytes", type=int, default=128 << 20)
 p.add_argument("--video-timeout-s", type=float, default=60)
 p.add_argument("--idle-unload-s", type=float, default=0)   # 0: keep the weights resident
+p.add_argument("--encode-cache-mb", type=int, default=1024)  # in-memory LRU of encoded image rows; 0 disables
 a = p.parse_args()
 
 sys.path.insert(0, os.path.join(a.model, "inference"))
@@ -87,10 +89,31 @@ _model = None
 _lock = threading.Lock()
 _video_lock = threading.Lock()
 _last = time.time()
+# Encoded image rows (bf16 span bytes + header facts) by sha256 of the raw image bytes. Same raw
+# image -> same preprocessing and same ViT/aligner output, so a hit returns the identical bytes;
+# a miss runs measure/encode exactly as before. Bounded LRU; the bytes also count for --max-rows.
+_enc_cache = OrderedDict()
+_enc_cache_bytes = 0
 
 
 def log(*x):
     print(time.strftime("%H:%M:%S"), *x, flush=True)
+
+
+def cache_put(key, value):
+    global _enc_cache_bytes
+    limit = max(0, a.encode_cache_mb) * (1024 * 1024)
+    size = len(value["blob"])
+    if limit <= 0 or size > limit:
+        return
+    old = _enc_cache.pop(key, None)
+    if old is not None:
+        _enc_cache_bytes -= len(old["blob"])
+    _enc_cache[key] = value
+    _enc_cache_bytes += size
+    while _enc_cache_bytes > limit:
+        _, victim = _enc_cache.popitem(last=False)
+        _enc_cache_bytes -= len(victim["blob"])
 
 
 def load():
@@ -293,6 +316,21 @@ def handle(req):
         for k, r in enumerate(recs, 1):
             t0 = time.time()
             raw = fetch(r)
+            digest = hashlib.sha256(raw).digest()
+            hit = _enc_cache.get(digest)
+            if hit is not None:
+                rows = hit["rows"]
+                total += rows
+                if total > limit:
+                    raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
+                                      % (limit, k, len(recs), total))
+                _enc_cache.move_to_end(digest)
+                blobs.append(hit["blob"])
+                ms = round(1e3 * (time.time() - t0), 1)
+                out.append({"rows": rows, "hash": int.from_bytes(digest[:8], "little"), "grid": hit["grid"],
+                            "ms": ms, "bytes": len(raw), "cached": True})
+                log(f"image {len(raw)} B -> {hit['grid'][2]}x{hit['grid'][3]} tokens ({rows} rows) in {ms:.0f} ms (cache hit)")
+                continue
             patches, types, grid = measure(raw)
             total += types.numel()
             if total > limit:  # stop here, before the ViT runs on this image: it and the rest are never encoded
@@ -303,9 +341,10 @@ def handle(req):
             torch.cuda.synchronize()
             ms = 1e3 * (time.time() - t0)
             blobs.append(span.view(torch.int16).cpu().numpy().tobytes())
-            h = hashlib.sha256(raw).digest()
-            out.append({"rows": span.shape[0], "hash": int.from_bytes(h[:8], "little"), "grid": g, "ms": round(ms, 1),
-                        "bytes": len(raw)})
+            item = {"rows": span.shape[0], "hash": int.from_bytes(digest[:8], "little"), "grid": g, "ms": round(ms, 1),
+                    "bytes": len(raw)}
+            out.append(item)
+            cache_put(digest, {"blob": blobs[-1], "rows": int(span.shape[0]), "grid": g})
             log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({span.shape[0]} rows) in {ms:.0f} ms")
     return out, b"".join(blobs)
 
@@ -360,12 +399,14 @@ class S(socketserver.ThreadingMixIn, socketserver.TCPServer):
 
 
 def unloader():
-    global _model
+    global _model, _enc_cache_bytes
     while a.idle_unload_s > 0:
         time.sleep(30)
         with _lock:
             if _model is not None and time.time() - _last > a.idle_unload_s:
                 _model = None
+                _enc_cache.clear()
+                _enc_cache_bytes = 0
                 torch.cuda.empty_cache()
                 log("idle: weights unloaded")
 

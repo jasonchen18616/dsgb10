@@ -22,14 +22,31 @@ decode: untouched (no flag, no branch, same graphs)
   `scaled_dot_product_attention` on 3D strided views, which only PyTorch's MATH backend accepts (42 ms per layer at
   3.8k patches on GB10); the shim passes contiguous 4D views and gets the flash kernel (0.65 ms), same values to
   bf16 rounding. http(s) URLs are fetched with a size cap and only from public addresses (no SSRF into the LAN).
+  The encoder process keeps a bounded in-memory LRU of the encoded span bytes by SHA-256 of the raw image
+  (`--encode-cache-mb`, default 1024; 0 disables). A hit returns the identical bf16 row bytes and counts against
+  `--max-rows` exactly like a miss; a miss runs the same measure + ViT/aligner path.
 - **dsfront**: with `--vision-addr HOST:PORT`, `image_url` and `image` parts are accepted (without it they are
   refused as before). The chat encoding already wrote one placeholder per image (encoding.py's rules). An image
-  request gets a session of its own that is not kept and never enters the text session table, so text prefix reuse
-  is unaffected (and image turns are not prefix-cached; v1).
+  request gets an image session (SessionKind::Image) in the same table and is submitted with FLAG_KEEP;
+  text-only requests match only text sessions and image requests only image sessions. An image history records
+  each span (start, rows) and a SHA-256 fingerprint of the exact bf16 rows sent. A candidate is reused only when
+  every image span and fingerprint in the token-ID prefix being compared is identical, so an appended new image
+  (`[A] -> [A, B]`) reuses the old image-span prefix. A changed, reordered or removed image rejects that
+  candidate entirely and starts a fresh session with base 0: the engine's LCP compares token ids only (every
+  image position is IMAGE_TOKEN_ID), so naming an old session across a changed image would reuse its stale KV.
+  Only an idle image session is continued in place; image requests never fork from a base_session_id (the engine
+  reads a fork base's LIVE history, which may include an in-flight turn's new image rows). A busy or partial
+  image candidate is skipped and gets a fresh cold session. On the SUBMIT, only spans that intersect the
+  prefill `[q, n)` are sent with their rows: a request that reuses the whole image prefix sends 0 spans/0 rows,
+  an appended new image sends only its span/rows, and a span crossing q is sent whole. The full span list is
+  still used for Engram masking and token-delta matching. Image sessions are in memory only: the session-table
+  save skips them, so after a restart image turns start cold. Text session reuse is unchanged.
 - **Protocol**: `SubmitFlags::kFlagImages = 8`; after `prompt[]`: `u32 n`, `ImageSpan {u32 start, u32 rows,
   u64 hash}[n]`, then the rows. A text SUBMIT is byte-identical to before.
-- **Engine**: rank 0 checks that every span covers image ids only, broadcasts the spans and rows (`kCmdImages`,
-  ~25-45 ms for 200-450 rows), and marks span positions -1 in the Engram history. The prefill chunk embeds as
+- **Engine**: rank 0 checks that every span covers image ids only, broadcasts the spans/rows that intersect the
+  selected prefill `[q, n)` (`kCmdImages`, ~25-45 ms for 200-450 rows), and marks span positions -1 in the
+  Engram history. Fully reused spans (end <= q) are not broadcast again; the state at q already holds their
+  KV. The prefill chunk embeds as
   before, then overwrites the span rows; the MoE router reruns `router_topk` with `bias_vl` on span rows only
   (model.py `Gate`); Engram's value contribution is zeroed on span rows and their n-grams are dead
   (model.py `token_mask`), via the existing `live` rule in `hash_positions` (a negative id is dead). Span rows always
@@ -212,9 +229,13 @@ python3 tools/vision/smoke_video.py http://127.0.0.1:PORT/v1/chat/completions cl
 With a clip showing known codes in successive scenes, add `--expected 1111 2222 3333` to assert
 their order. The live smoke script needs Pillow; generating or decoding clips on the client is not required.
 
-## Not done (v1)
+## Limits (v2)
 
-- No prefix reuse for image turns (each image request prefills its whole prompt).
+- Image prefix reuse is append-only for a conversation whose earlier images are unchanged. A changed,
+  reordered or removed earlier image falls back to a cold fresh session: the engine has no enforced reuse cap
+  (prefix_hint is advisory), so it cannot safely reuse only the prefix before the edited image.
+- Image requests only continue a finished, idle image session in place; they never fork from a
+  base_session_id. A concurrent (busy) or partially matching image conversation starts cold.
+- Image sessions are not saved across a restart (text sessions are).
 - Images are encoded one at a time on one GPU; no batching across requests.
 - `input_image` (Responses API) and audio parts are refused.
-

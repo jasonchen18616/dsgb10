@@ -1160,7 +1160,7 @@ class Server {
         if (c.n_pred > 0) bcast_payload(ring_, f.rq.pred.data(), f.rq.pred.size() * 4, 0);
         set_prediction(s, f.rq.pred.data(), c.n_pred);
       }
-      if (!f.rq.spans.empty()) images(f.rq);
+      if (!f.rq.spans.empty()) images(f.rq, q);
       tu.ops_ms = 1e3 * (now_s() - (resume ? t0 : f.t_start));
     }
     // ---- prefill [q, n): chunks of prefill_rows; a short remainder as one step
@@ -1267,22 +1267,48 @@ class Server {
     return true;
   }
 
-  // Vision: rq's spans and rows to every rank (kCmdImages), for the prefill chunks that follow.
-  void images(const Request& rq) {
+  // Vision: the spans that intersect the prefill [q, n) and their rows to every rank (kCmdImages).
+  // Spans entirely before q are in the state choose() selected and are not recomputed; repeating
+  // them cost 3.3 s for a 36-image turn even when 99.9% of the prompt was reused. A span crossing q
+  // is still sent whole: set_images addresses its rows by absolute position. Everything that needs
+  // the full span list for semantics (Engram masking, token deltas) keeps using rq.spans.
+  void images(const Request& rq, int q) {
     const double t0 = now_s();
+    std::vector<const fe::ImageSpan*> use;
+    size_t send_rows = 0;
+    for (const fe::ImageSpan& sp : rq.spans)
+      if ((int)(sp.start + sp.rows) > q) use.push_back(&sp), send_rows += sp.rows;
+    if (use.empty()) {
+      Cmd c{};
+      c.op = kCmdImages;
+      c.n = 0;
+      issue(c);
+      m_.set_images(0, nullptr, nullptr, nullptr);
+      std::printf("serve: req %llu images: 0 of %zu spans sent (all reused before q=%d)\n",
+                  (unsigned long long)rq.h.req_id, rq.spans.size(), q);
+      return;
+    }
     Cmd c{};
     c.op = kCmdImages;
-    c.n = (int)rq.spans.size();
+    c.n = (int)use.size();
     issue(c);
-    std::vector<int32_t> lh(2 * rq.spans.size());
-    for (size_t i = 0; i < rq.spans.size(); ++i)
-      lh[i] = (int32_t)rq.spans[i].start, lh[rq.spans.size() + i] = (int32_t)(rq.spans[i].start + rq.spans[i].rows);
+    std::vector<int32_t> lh(2 * use.size());
+    for (size_t i = 0; i < use.size(); ++i)
+      lh[i] = (int32_t)use[i]->start, lh[use.size() + i] = (int32_t)(use[i]->start + use[i]->rows);
     bcast_payload(ring_, lh.data(), lh.size() * 4, 0);
-    std::vector<uint16_t> rows(rq.img);
+    std::vector<uint16_t> rows;
+    rows.reserve(send_rows * fe::kImageDim);
+    size_t at = 0;
+    for (const fe::ImageSpan& sp : rq.spans) {
+      const size_t n = (size_t)sp.rows * fe::kImageDim;
+      if ((int)(sp.start + sp.rows) > q) rows.insert(rows.end(), rq.img.begin() + at, rq.img.begin() + at + n);
+      at += n;
+    }
     bcast_payload(ring_, rows.data(), rows.size() * 2, 0);
     m_.set_images(c.n, lh.data(), lh.data() + c.n, rows.data());
-    std::printf("serve: req %llu images: %d spans, %zu rows, sent to every rank in %.1f ms\n",
-                (unsigned long long)rq.h.req_id, c.n, rows.size() / fe::kImageDim, 1e3 * (now_s() - t0));
+    std::printf("serve: req %llu images: %d of %zu spans, %zu rows, sent to every rank in %.1f ms (q=%d)\n",
+                (unsigned long long)rq.h.req_id, c.n, rq.spans.size(), rows.size() / fe::kImageDim,
+                1e3 * (now_s() - t0), q);
   }
 
   bool ended(Flight& f, uint32_t why) {
