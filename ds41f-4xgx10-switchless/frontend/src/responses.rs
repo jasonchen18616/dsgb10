@@ -1,0 +1,1539 @@
+//! Native OpenAI Responses API: POST /v1/responses, GET /v1/responses/{id} and
+//! POST /v1/responses/{id}/cancel.
+//!
+//! A Responses request is normalized into the Chat-shaped request the rest of this crate already
+//! runs (`prepare` → session prefix reuse → engine → typed `Delta`s). The answer is then written in
+//! OpenAI's Responses wire format: output items, a response object, and the named SSE event
+//! lifecycle. Responses is stateless when `store=false`; otherwise the response object and the
+//! message history are kept in a bounded in-memory store for GET, previous_response_id,
+//! background and cancel.
+
+use crate::encoding::{api_tool_name, Delta, Encoding};
+use crate::server::{
+    admit, check_auth, collect, dump, refused, start, stream, ApiError, App, End, Finish, Wire,
+};
+use axum::body::Bytes;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::sse::Event;
+use axum::response::{IntoResponse, Response};
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Read;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::task::AbortHandle;
+
+const RESPONSE_STORE_MAX: usize = 512;
+const RESPONSE_STORE_TTL_S: u64 = 3600;
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Response IDs are bearer capabilities for GET/cancel; use the OS CSPRNG, not the time/counter
+/// `App::random_hex` used for display-only request IDs. This mirrors anthropic message IDs.
+fn os_random_hex(n: usize) -> std::io::Result<String> {
+    let mut f = std::fs::File::open("/dev/urandom")?;
+    let mut b = vec![0u8; (n + 1) / 2];
+    f.read_exact(&mut b)?;
+    Ok(hex_encode(&b)[..n].to_string())
+}
+
+// ------------------------------------------------------------------ response store
+
+struct Stored {
+    response: Value,
+    /// The wire input items of this response and, after it finishes, its output items. A later
+    /// request with `previous_response_id` starts from this list, as SGLang's `msg_store` does.
+    history: Vec<Value>,
+    abort: Option<AbortHandle>,
+    last_used: u64,
+}
+
+/// Bounded in-memory Responses store. It never outlives the dsfront process.
+pub struct ResponseStore {
+    inner: Mutex<StoreInner>,
+}
+
+#[derive(Default)]
+struct StoreInner {
+    entries: HashMap<String, Stored>,
+    order: VecDeque<String>,
+}
+
+impl ResponseStore {
+    pub fn new() -> Self {
+        Self { inner: Mutex::new(StoreInner::default()) }
+    }
+
+    fn touch(g: &mut StoreInner, id: &str) {
+        if let Some(pos) = g.order.iter().position(|x| x == id) {
+            g.order.remove(pos);
+        }
+        g.order.push_back(id.to_string());
+    }
+
+    fn gc(g: &mut StoreInner) {
+        let now = unix_now();
+        let expired: Vec<String> = g
+            .entries
+            .iter()
+            .filter(|(_, e)| {
+                let active = matches!(e.response.get("status").and_then(Value::as_str), Some("queued" | "in_progress"));
+                !active && now.saturating_sub(e.last_used) > RESPONSE_STORE_TTL_S
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            g.entries.remove(&id);
+            g.order.retain(|x| x != &id);
+        }
+        while g.entries.len() > RESPONSE_STORE_MAX {
+            let pos = g.order.iter().position(|id| {
+                g.entries.get(id).is_some_and(|e| {
+                    !matches!(e.response.get("status").and_then(Value::as_str), Some("queued" | "in_progress"))
+                })
+            });
+            let Some(pos) = pos else { break };
+            if let Some(id) = g.order.remove(pos) {
+                g.entries.remove(&id);
+            }
+        }
+    }
+
+    fn insert_inner(&self, id: &str, response: Value, history: Vec<Value>, abort: Option<AbortHandle>) {
+        let mut g = self.inner.lock().unwrap();
+        let now = unix_now();
+        g.entries.insert(id.to_string(), Stored { response, history, abort, last_used: now });
+        Self::touch(&mut g, id);
+        Self::gc(&mut g);
+    }
+
+    /// Retain a new response object (usually status queued/in_progress) and its input history.
+    pub fn insert(&self, response: &Value, history: Vec<Value>, abort: Option<AbortHandle>) {
+        let Some(id) = response.get("id").and_then(Value::as_str) else { return };
+        self.insert_inner(id, response.clone(), history, abort);
+    }
+
+    /// GET /v1/responses/{id}: returns a clone, refreshing the LRU timestamp.
+    pub fn get(&self, id: &str) -> Option<Value> {
+        let mut g = self.inner.lock().unwrap();
+        let v = g.entries.get(id).map(|e| e.response.clone());
+        if v.is_some() {
+            if let Some(e) = g.entries.get_mut(id) {
+                e.last_used = unix_now();
+            }
+            Self::touch(&mut g, id);
+        }
+        v
+    }
+
+    pub fn history(&self, id: &str) -> Option<Vec<Value>> {
+        self.inner.lock().unwrap().entries.get(id).map(|e| e.history.clone())
+    }
+
+    pub fn status(&self, id: &str) -> Option<String> {
+        self.inner.lock().unwrap().entries.get(id).and_then(|e| e.response.get("status").and_then(Value::as_str).map(str::to_string))
+    }
+
+    /// Move a pending response to in_progress; false if it was cancelled or already terminal.
+    pub fn begin(&self, id: &str) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        let Some(e) = g.entries.get_mut(id) else { return false };
+        if e.response.get("status").and_then(Value::as_str) == Some("queued") {
+            e.response["status"] = json!("in_progress");
+        }
+        matches!(e.response.get("status").and_then(Value::as_str), Some("in_progress"))
+    }
+
+    /// Replace a pending response with its terminal object. A cancelled response is never
+    /// overwritten by a late completion.
+    pub fn complete(&self, id: &str, response: Value, history: Vec<Value>) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(e) = g.entries.get_mut(id) {
+            if !matches!(e.response.get("status").and_then(Value::as_str), Some("queued" | "in_progress")) {
+                return false;
+            }
+            e.response = response;
+            e.history = history;
+            e.last_used = unix_now();
+            return true;
+        }
+        let last_used = unix_now();
+        g.entries.insert(id.to_string(), Stored { response, history, abort: None, last_used });
+        Self::touch(&mut g, id);
+        Self::gc(&mut g);
+        true
+    }
+
+    pub fn set_abort(&self, id: &str, abort: AbortHandle) {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(e) = g.entries.get_mut(id) {
+            if matches!(e.response.get("status").and_then(Value::as_str), Some("queued" | "in_progress")) {
+                e.abort = Some(abort);
+            }
+        }
+    }
+
+    /// Cancel an in-flight response. Terminal responses are returned unchanged (a second cancel is
+    /// a no-op), matching SGLang. Returns the response and an optional task abort handle.
+    pub fn cancel(&self, id: &str) -> Option<(Value, Option<AbortHandle>)> {
+        let mut g = self.inner.lock().unwrap();
+        let e = g.entries.get_mut(id)?;
+        let active = matches!(e.response.get("status").and_then(Value::as_str), Some("queued" | "in_progress"));
+        if active {
+            e.response["status"] = json!("cancelled");
+            e.response["error"] = Value::Null;
+            e.last_used = unix_now();
+        }
+        Some((e.response.clone(), if active { e.abort.clone() } else { None }))
+    }
+
+    /// Drop a foreground response that failed before any response object was emitted. A cancelled
+    /// response keeps its cancelled status.
+    pub fn mark_failed_if_pending(&self, id: &str, error: Value) -> Option<Value> {
+        let mut g = self.inner.lock().unwrap();
+        let e = g.entries.get_mut(id)?;
+        if matches!(e.response.get("status").and_then(Value::as_str), Some("queued" | "in_progress")) {
+            let status = Value::String("failed".into());
+            e.response["status"] = status;
+            e.response["error"] = error;
+        }
+        Some(e.response.clone())
+    }
+}
+
+/// A response envelope built from the original Responses request. `output`, `usage`, `error` and
+/// `incomplete_details` are the fields that change over the response's life.
+fn response_json(
+    ctx: &ResponseContext,
+    status: &str,
+    output: Vec<Value>,
+    usage: Option<Value>,
+    error: Value,
+    incomplete_details: Value,
+) -> Value {
+    let q = &ctx.request;
+    let mut r = json!({
+        "id": ctx.id,
+        "object": "response",
+        "created_at": ctx.created_at,
+        "status": status,
+        "error": error,
+        "incomplete_details": incomplete_details,
+        "instructions": q.get("instructions").cloned().unwrap_or(Value::Null),
+        "max_output_tokens": q.get("max_output_tokens").cloned().unwrap_or(Value::Null),
+        "model": ctx.model,
+        "output": output,
+        "parallel_tool_calls": q.get("parallel_tool_calls").cloned().unwrap_or(json!(true)),
+        "previous_response_id": q.get("previous_response_id").cloned().unwrap_or(Value::Null),
+        "reasoning": q.get("reasoning").cloned().unwrap_or(Value::Null),
+        "store": ctx.store,
+        "temperature": q.get("temperature").cloned().unwrap_or(Value::Null),
+        "text": q.get("text").cloned().unwrap_or(json!({"format": {"type": "text"}})),
+        "tool_choice": q.get("tool_choice").cloned().unwrap_or(json!("auto")),
+        "tools": q.get("tools").cloned().unwrap_or(json!([])),
+        "top_p": q.get("top_p").cloned().unwrap_or(Value::Null),
+        "truncation": q.get("truncation").cloned().unwrap_or(json!("disabled")),
+        "usage": usage,
+        "user": q.get("user").cloned().unwrap_or(Value::Null),
+        "metadata": q.get("metadata").cloned().unwrap_or(json!({})),
+        "background": ctx.background,
+    });
+    if let Some(v) = q.get("max_tool_calls").filter(|v| !v.is_null()) {
+        r["max_tool_calls"] = v.clone();
+    }
+    if let Some(v) = q.get("service_tier").filter(|v| !v.is_null()) {
+        r["service_tier"] = v.clone();
+    }
+    r
+}
+
+fn usage_json(u: &crate::server::Usage) -> Value {
+    let cached = u.cached.min(u.prompt as u32);
+    json!({
+        "input_tokens": u.prompt,
+        "input_tokens_details": {"cached_tokens": cached, "cache_write_tokens": 0},
+        "output_tokens": u.completion,
+        "output_tokens_details": {"reasoning_tokens": u.reasoning},
+        "total_tokens": u.prompt + u.completion
+    })
+}
+
+// ------------------------------------------------------------------ reasoning opaque state
+
+const REASONING_STATE_PREFIX: &str = "dsgb10-reasoning-v1.";
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 15) as usize] as char);
+    }
+    s
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let b = s.as_bytes();
+    for i in (0..b.len()).step_by(2) {
+        let hi = (b[i] as char).to_digit(16)?;
+        let lo = (b[i + 1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+/// Opaque, replayable reasoning state for `reasoning.encrypted_content`. Like SGLang's, this is an
+/// encoding, not encryption: the client treats it as opaque and replays it with `store=false`.
+fn encode_reasoning_state(text: &str) -> String {
+    format!("{REASONING_STATE_PREFIX}{}", hex_encode(text.as_bytes()))
+}
+
+fn decode_reasoning_state(blob: &Value) -> Option<String> {
+    let s = blob.as_str()?.strip_prefix(REASONING_STATE_PREFIX)?;
+    let bytes = hex_decode(s)?;
+    String::from_utf8(bytes).ok()
+}
+
+// ------------------------------------------------------------------ request normalization
+
+fn bad(msg: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, "invalid_request_error", msg)
+}
+
+fn a_bool(v: &Value, field: &str, default: bool) -> Result<bool, ApiError> {
+    match v.get(field) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(bad(format!("{field} must be a boolean"))),
+    }
+}
+
+fn a_opt_string(v: &Value, field: &str) -> Result<Option<String>, ApiError> {
+    match v.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(bad(format!("{field} must be a string"))),
+    }
+}
+
+fn label_developer_content(content: &Value) -> Value {
+    const LABEL: &str = "Developer instructions:\n";
+    match content {
+        Value::String(s) => Value::String(format!("{LABEL}{s}")),
+        Value::Array(parts) => {
+            for (i, p) in parts.iter().enumerate() {
+                if let Some(t) = p.get("text").and_then(Value::as_str) {
+                    let mut copied = parts.clone();
+                    copied[i]["text"] = json!(format!("{LABEL}{t}"));
+                    return Value::Array(copied);
+                }
+            }
+            let mut copied = parts.clone();
+            copied.insert(0, json!({"type": "text", "text": LABEL}));
+            Value::Array(copied)
+        }
+        other => other.clone(),
+    }
+}
+
+/// Convert one Responses content array to the chat content shape used by the encoder. OpenAI's
+/// Responses spelling is `input_text`/`output_text` and `input_image`; chat is `text`/`image_url`.
+fn normalize_content(content: &Value) -> Result<Value, String> {
+    match content {
+        Value::Null => Ok(json!("")),
+        Value::String(s) => Ok(Value::String(s.clone())),
+        Value::Array(parts) => {
+            let mut out = Vec::with_capacity(parts.len());
+            for p in parts {
+                let ty = p.get("type").and_then(Value::as_str).ok_or("a content part needs a string type")?;
+                match ty {
+                    "input_text" | "output_text" | "text" => {
+                        let text = p.get("text").and_then(Value::as_str).unwrap_or("");
+                        out.push(json!({"type": "text", "text": text}));
+                    }
+                    "input_image" => {
+                        let (url, detail) = match p.get("image_url") {
+                            Some(Value::String(s)) => (s.clone(), p.get("detail").and_then(Value::as_str).unwrap_or("auto").to_string()),
+                            Some(Value::Object(o)) => {
+                                let u = o.get("url").and_then(Value::as_str).ok_or("input_image.image_url needs a url")?.to_string();
+                                let d = o.get("detail").or_else(|| p.get("detail")).and_then(Value::as_str).unwrap_or("auto").to_string();
+                                (u, d)
+                            }
+                            _ => {
+                                return Err(if p.get("file_id").is_some() {
+                                    "input_image.file_id is not supported; send image_url as a data URL".to_string()
+                                } else {
+                                    "input_image needs image_url".to_string()
+                                });
+                            }
+                        };
+                        let mut img = Map::new();
+                        img.insert("url".into(), json!(url));
+                        img.insert("detail".into(), json!(detail));
+                        for k in ["min_dynamic_patch", "max_dynamic_patch"] {
+                            if let Some(v) = p.get(k).filter(|v| !v.is_null()) {
+                                img.insert(k.into(), v.clone());
+                            }
+                        }
+                        out.push(json!({"type": "image_url", "image_url": Value::Object(img)}));
+                    }
+                    "image_url" => out.push(p.clone()),
+                    "input_file" | "input_audio" | "audio" | "video" | "video_url" | "input_video" => {
+                        return Err(format!("content part type '{ty}' is not supported; only text and input_image are"));
+                    }
+                    other => return Err(format!("unsupported content part type '{other}'")),
+                }
+            }
+            Ok(Value::Array(out))
+        }
+        _ => Err("content must be a string or a list of parts".into()),
+    }
+}
+
+fn custom_tool_input_payload(input: &str) -> String {
+    json!({"input": input}).to_string()
+}
+
+fn decode_custom_tool_input(arguments: &str) -> String {
+    match serde_json::from_str::<Value>(arguments) {
+        Ok(Value::Object(mut m)) => match m.remove("input") {
+            Some(Value::String(s)) => s,
+            Some(other) => other.to_string(),
+            None if m.len() == 1 => m.into_values().next().map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).unwrap_or_default(),
+            None => arguments.to_string(),
+        },
+        _ => arguments.to_string(),
+    }
+}
+
+/// SGLang's Responses adapter coerces replayed arguments to a JSON-object string: chat templates
+/// parse `function.arguments` unconditionally, and clients can echo a truncated/dict-shaped value.
+fn normalize_call_arguments(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => match serde_json::from_str::<Value>(s) {
+            Ok(Value::Object(_)) => s.clone(),
+            _ => "{}".into(),
+        },
+        Some(Value::Object(m)) => Value::Object(m.clone()).to_string(),
+        _ => "{}".into(),
+    }
+}
+
+fn flatten_tool_output(output: &Value) -> String {
+    match output {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| match p {
+                Value::String(s) => Some(s.clone()),
+                _ => p.get("text").and_then(Value::as_str).map(str::to_string),
+            })
+            .collect::<Vec<_>>()
+            .join(""),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn reasoning_text_from_item(item: &Value) -> Option<String> {
+    fn collect(v: Option<&Value>) -> Vec<String> {
+        v.and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    let mut parts = collect(item.get("summary"));
+    if parts.is_empty() {
+        parts = collect(item.get("content"));
+    }
+    if parts.is_empty() {
+        if let Some(s) = decode_reasoning_state(item.get("encrypted_content").unwrap_or(&Value::Null)) {
+            if !s.is_empty() {
+                parts.push(s);
+            }
+        }
+    }
+    if parts.is_empty() { None } else { Some(parts.join("\n")) }
+}
+
+/// One Responses input item → zero or more chat messages.
+fn normalize_input_item(item: &Value) -> Result<Vec<Value>, String> {
+    let o = item.as_object().ok_or("an input item must be an object")?;
+    let ty = o.get("type").and_then(Value::as_str);
+    match ty {
+        Some("function_call") => {
+            let call_id = o.get("call_id").or_else(|| o.get("id")).and_then(Value::as_str).ok_or("function_call needs call_id")?;
+            let name = o.get("name").and_then(Value::as_str).ok_or("function_call needs name")?;
+            let args = normalize_call_arguments(o.get("arguments"));
+            let mut tc = json!({"id": call_id, "type": "function", "function": {"name": name, "arguments": args}});
+            if let Some(ns) = o.get("namespace").and_then(Value::as_str) {
+                tc["namespace"] = json!(ns);
+            }
+            Ok(vec![json!({"role": "assistant", "content": "", "tool_calls": [tc]})])
+        }
+        Some("custom_tool_call") => {
+            let call_id = o.get("call_id").or_else(|| o.get("id")).and_then(Value::as_str).ok_or("custom_tool_call needs call_id")?;
+            let name = o.get("name").and_then(Value::as_str).ok_or("custom_tool_call needs name")?;
+            let input = o.get("input").and_then(Value::as_str).unwrap_or("");
+            Ok(vec![json!({"role": "assistant", "content": "", "tool_calls": [
+                {"id": call_id, "type": "function", "function": {"name": name, "arguments": custom_tool_input_payload(input)}}
+            ]})])
+        }
+        Some("function_call_output") | Some("custom_tool_call_output") => {
+            let call_id = o.get("call_id").and_then(Value::as_str).ok_or("function_call_output needs call_id")?;
+            let text = flatten_tool_output(o.get("output").unwrap_or(&Value::Null));
+            Ok(vec![json!({"role": "tool", "tool_call_id": call_id, "content": text})])
+        }
+        Some("reasoning") => Ok(reasoning_text_from_item(item)
+            .map(|text| vec![json!({"role": "assistant", "reasoning_content": text})])
+            .unwrap_or_default()),
+        Some("message") | None => {
+            let role = o.get("role").and_then(Value::as_str).ok_or("a message input item needs role")?;
+            let content = normalize_content(o.get("content").unwrap_or(&Value::Null))?;
+            match role {
+                "system" | "user" => Ok(vec![json!({"role": role, "content": content})]),
+                "assistant" => {
+                    // encoding.rs's assistant branch renders content through `or_empty`, which
+                    // would stringify a content-part array as Python-style JSON. Chat messages
+                    // use a string; join the normalized text parts back into one.
+                    let flat = match content {
+                        Value::Array(parts) => Value::String(
+                            parts
+                                .iter()
+                                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                                .collect::<Vec<_>>()
+                                .join(""),
+                        ),
+                        other => other,
+                    };
+                    Ok(vec![json!({"role": "assistant", "content": flat})])
+                }
+                "developer" => Ok(vec![json!({"role": "system", "content": label_developer_content(&content)})]),
+                "tool" => {
+                    let id = o.get("tool_call_id").and_then(Value::as_str).ok_or("role tool needs tool_call_id")?;
+                    let text = match content {
+                        Value::String(s) => s,
+                        Value::Array(parts) => parts
+                            .iter()
+                            .filter_map(|p| p.get("text").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join(""),
+                        other => other.to_string(),
+                    };
+                    Ok(vec![json!({"role": "tool", "tool_call_id": id, "content": text})])
+                }
+                other => Err(format!("unsupported role {other:?}")),
+            }
+        }
+        Some(other) => Err(format!("unsupported Responses input item type {other:?}")),
+    }
+}
+
+fn append_content(dst: &mut Value, src: &Value) {
+    if src.is_null() || src == &json!("") || src.as_array().is_some_and(|a| a.is_empty()) {
+        return;
+    }
+    let empty = dst.is_null() || dst == &json!("") || dst.as_array().is_some_and(|a| a.is_empty());
+    if empty {
+        *dst = src.clone();
+        return;
+    }
+    if let (Some(a), Some(b)) = (dst.as_str(), src.as_str()) {
+        *dst = json!(format!("{a}\n\n{b}"));
+        return;
+    }
+    fn as_parts(v: &Value) -> Vec<Value> {
+        match v {
+            Value::Null => Vec::new(),
+            Value::String(s) => {
+                if s.is_empty() { Vec::new() } else { vec![json!({"type": "text", "text": s})] }
+            }
+            Value::Array(a) => a.clone(),
+            other => vec![other.clone()],
+        }
+    }
+    let mut parts = as_parts(dst);
+    parts.extend(as_parts(src));
+    *dst = Value::Array(parts);
+}
+
+/// One Responses assistant turn is usually several input items (a reasoning item, message output,
+/// one or more function_call items). They must render as one chat assistant message.
+fn merge_assistant(messages: Vec<Value>) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::with_capacity(messages.len());
+    for m in messages {
+        let is_assistant = m.get("role").and_then(Value::as_str) == Some("assistant");
+        if is_assistant && out.last().and_then(|p| p.get("role")).and_then(Value::as_str) == Some("assistant") {
+            let prev = out.last_mut().unwrap();
+            let src_content = m.get("content").cloned().unwrap_or(Value::Null);
+            let dst_content = prev.get("content").cloned().unwrap_or(Value::Null);
+            let mut merged = dst_content;
+            append_content(&mut merged, &src_content);
+            prev["content"] = merged;
+            if let Some(calls) = m.get("tool_calls").and_then(Value::as_array) {
+                let mut all = prev.get("tool_calls").and_then(Value::as_array).cloned().unwrap_or_default();
+                all.extend(calls.iter().cloned());
+                prev["tool_calls"] = Value::Array(all);
+            }
+            if let Some(r) = m.get("reasoning_content").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                let joined = match prev.get("reasoning_content").and_then(Value::as_str) {
+                    Some(p) if !p.is_empty() => format!("{p}\n{r}"),
+                    _ => r.to_string(),
+                };
+                prev["reasoning_content"] = json!(joined);
+            }
+            continue;
+        }
+        out.push(m);
+    }
+    out
+}
+
+fn coalesce_system(messages: Vec<Value>) -> Vec<Value> {
+    let mut chunks: Vec<String> = Vec::new();
+    let mut rest: Vec<Value> = Vec::new();
+    for m in messages {
+        if m.get("role").and_then(Value::as_str) == Some("system") {
+            match m.get("content") {
+                Some(Value::String(s)) => chunks.push(s.clone()),
+                Some(Value::Array(parts)) => {
+                    for p in parts {
+                        if let Some(t) = p.get("text").and_then(Value::as_str) {
+                            chunks.push(t.to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            rest.push(m);
+        }
+    }
+    if chunks.is_empty() {
+        return rest;
+    }
+    let mut out = vec![json!({"role": "system", "content": chunks.join("\n\n")})];
+    out.extend(rest);
+    out
+}
+
+fn normalize_history(history: &[Value]) -> Result<Vec<Value>, ApiError> {
+    let mut msgs = Vec::new();
+    for (i, item) in history.iter().enumerate() {
+        let got = normalize_input_item(item).map_err(|e| bad(format!("input[{i}]: {e}")))?;
+        msgs.extend(got);
+    }
+    Ok(coalesce_system(merge_assistant(msgs)))
+}
+
+fn tools_from_responses(request: &Value, custom_names: &mut HashSet<String>) -> Result<Vec<Value>, ApiError> {
+    let Some(tools) = request.get("tools").filter(|v| !v.is_null()) else { return Ok(Vec::new()) };
+    let arr = tools.as_array().ok_or_else(|| bad("tools must be a list"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for (i, t) in arr.iter().enumerate() {
+        let o = t.as_object().ok_or_else(|| bad(format!("tools[{i}] must be an object")))?;
+        let ty = o.get("type").and_then(Value::as_str).unwrap_or("function");
+        match ty {
+            "function" => {
+                let src = o.get("function").and_then(Value::as_object).unwrap_or(o);
+                let name = src.get("name").and_then(Value::as_str).ok_or_else(|| bad(format!("tools[{i}] function needs a name")))?;
+                let mut f = Map::new();
+                f.insert("name".into(), json!(name));
+                for k in ["description", "parameters", "strict", "namespace"] {
+                    if let Some(v) = src.get(k).or_else(|| o.get(k)).filter(|v| !v.is_null()) {
+                        f.insert(k.into(), v.clone());
+                    }
+                }
+                let mut tool = json!({"type": "function", "function": Value::Object(f)});
+                if let Some(ns) = o.get("namespace").filter(|v| !v.is_null()) {
+                    tool["namespace"] = ns.clone();
+                }
+                out.push(tool);
+            }
+            "custom" => {
+                let name = o.get("name").and_then(Value::as_str).ok_or_else(|| bad(format!("tools[{i}] custom tool needs a name")))?;
+                let mut desc = o.get("description").and_then(Value::as_str).unwrap_or("").to_string();
+                if let Some(format) = o.get("format").and_then(Value::as_object) {
+                    if format.get("type").and_then(Value::as_str) == Some("grammar") {
+                        let syntax = format.get("syntax").and_then(Value::as_str).unwrap_or("lark");
+                        let definition = format.get("definition").and_then(Value::as_str).unwrap_or("");
+                        if !desc.is_empty() {
+                            desc.push_str("\n\n");
+                        }
+                        desc.push_str(&format!("The payload must conform to this {syntax} grammar:\n{definition}"));
+                    }
+                }
+                let parameters = json!({
+                    "type": "object",
+                    "properties": {"input": {"type": "string", "description": "The freeform text payload for this tool."}},
+                    "required": ["input"],
+                    "additionalProperties": false
+                });
+                custom_names.insert(name.to_string());
+                out.push(json!({"type": "function", "function": {
+                    "name": name, "description": desc, "parameters": parameters
+                }}));
+            }
+            other => {
+                return Err(bad(format!(
+                    "tools[{i}]: unsupported tool type {other:?}; only function and custom tools are supported"
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Responses text.format → the Chat response_format the encoder renders as a schema instruction.
+fn text_response_format(request: &Value) -> Result<Option<Value>, ApiError> {
+    let Some(text) = request.get("text").filter(|v| !v.is_null()) else { return Ok(None) };
+    let obj = text.as_object().ok_or_else(|| bad("text must be an object"))?;
+    let Some(format) = obj.get("format").filter(|v| !v.is_null()) else { return Ok(None) };
+    let fo = format.as_object().ok_or_else(|| bad("text.format must be an object"))?;
+    let ty = fo.get("type").and_then(Value::as_str).ok_or_else(|| bad("text.format.type must be a string"))?;
+    match ty {
+        "text" => Ok(None),
+        "json_object" => Ok(Some(json!({"type": "json_object"}))),
+        "json_schema" => {
+            let name = fo.get("name").and_then(Value::as_str).ok_or_else(|| bad("text.format.name is required"))?;
+            let schema = fo.get("schema").cloned().ok_or_else(|| bad("text.format.schema is required"))?;
+            let mut js = Map::new();
+            js.insert("name".into(), json!(name));
+            if let Some(v) = fo.get("description").filter(|v| !v.is_null()) {
+                js.insert("description".into(), v.clone());
+            }
+            js.insert("schema".into(), schema);
+            if let Some(v) = fo.get("strict").filter(|v| !v.is_null()) {
+                js.insert("strict".into(), v.clone());
+            }
+            Ok(Some(json!({"type": "json_schema", "json_schema": Value::Object(js)})))
+        }
+        other => Err(bad(format!("unsupported text.format.type {other:?}"))),
+    }
+}
+
+/// Everything needed to turn a Responses request into the existing pipeline, and to write its
+/// answer back.
+struct Parsed {
+    chat: Value,
+    history: Vec<Value>,
+    stream: bool,
+    background: bool,
+    store: bool,
+    custom_names: HashSet<String>,
+    wants_summary: bool,
+    include_encrypted: bool,
+}
+
+impl Parsed {
+    fn from_request(app: &App, request: &Value) -> Result<Self, ApiError> {
+        let r = request.as_object().ok_or_else(|| bad("the request body must be a JSON object"))?;
+        let stream = a_bool(request, "stream", false)?;
+        let background = a_bool(request, "background", false)?;
+        let store = a_bool(request, "store", true)?;
+        if background && !store {
+            return Err(bad("background=true requires store=true"));
+        }
+        let instructions = a_opt_string(request, "instructions")?;
+
+        let prev_id = a_opt_string(request, "previous_response_id")?;
+        let mut history: Vec<Value> = if let Some(ref id) = prev_id {
+            if !id.starts_with("resp_") {
+                return Err(bad(format!("Invalid 'previous_response_id': '{id}'. Expected an ID that begins with 'resp_'.")));
+            }
+            app.responses.history(id).ok_or_else(|| {
+                ApiError::new(StatusCode::NOT_FOUND, "invalid_request_error", format!("Response with id '{id}' not found."))
+            })?
+        } else {
+            Vec::new()
+        };
+        match r.get("input") {
+            Some(Value::String(s)) => history.push(json!({"role": "user", "content": s})),
+            Some(Value::Array(a)) => {
+                for (i, item) in a.iter().enumerate() {
+                    if item.is_string() {
+                        history.push(json!({"role": "user", "content": item}));
+                    } else if item.is_object() {
+                        history.push(item.clone());
+                    } else {
+                        return Err(bad(format!("input[{i}] must be an object or string")));
+                    }
+                }
+            }
+            Some(Value::Null) | None => return Err(bad("input is required")),
+            Some(_) => return Err(bad("input must be a string or a list of items")),
+        }
+
+        let mut messages = normalize_history(&history)?;
+        if let Some(ins) = instructions.as_deref().filter(|s| !s.is_empty()) {
+            let mut all = Vec::with_capacity(messages.len() + 1);
+            all.push(json!({"role": "system", "content": ins}));
+            all.extend(messages);
+            // instructions and developer/system input items form one leading system block.
+            messages = coalesce_system(all);
+        }
+        if messages.is_empty() {
+            return Err(bad("input contains no message"));
+        }
+
+        let mut custom_names = HashSet::new();
+        let tools = tools_from_responses(request, &mut custom_names)?;
+        let tool_choice = request.get("tool_choice").cloned().unwrap_or(json!("auto"));
+        let choice_is_none = tool_choice.as_str() == Some("none");
+        if let Some(tc) = tool_choice.as_object() {
+            let ty = tc.get("type").and_then(Value::as_str);
+            let name = tc.get("name").and_then(Value::as_str).or_else(|| tc.get("function").and_then(|f| f.get("name")).and_then(Value::as_str));
+            if !matches!(ty, Some("function" | "custom")) || name.is_none() {
+                return Err(bad("tool_choice object must be {type:'function'|'custom', name:string}"));
+            }
+            let name = name.unwrap();
+            if request.get("tools").and_then(Value::as_array).is_none_or(|arr| {
+                !arr.iter().any(|t| t.get("name").and_then(Value::as_str) == Some(name))
+            }) {
+                return Err(bad(format!("Tool {name:?} is not declared in tools")));
+            }
+        } else if let Some(s) = tool_choice.as_str() {
+            if !matches!(s, "auto" | "none" | "required") {
+                return Err(bad("tool_choice must be auto, none, required, or a function/custom object"));
+            }
+        } else if !tool_choice.is_null() {
+            return Err(bad("tool_choice has an unsupported value"));
+        }
+
+        let response_format = text_response_format(request)?;
+        let reasoning = request.get("reasoning").and_then(Value::as_object);
+        let wants_summary = reasoning.and_then(|r| r.get("summary")).is_some_and(|v| !v.is_null());
+        let include_encrypted = request
+            .get("include")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("reasoning.encrypted_content")));
+        let wants_logprobs = request
+            .get("include")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("message.output_text.logprobs")));
+        if wants_logprobs && stream {
+            return Err(bad("logprobs are not supported in streaming mode"));
+        }
+        if tool_choice.as_str() == Some("required") && tools.is_empty() {
+            return Err(bad("tool_choice=\"required\" requires at least one function or custom tool"));
+        }
+        // dsgb10's engine has no grammar/constrained decoding hook, so SGLang-style hard
+        // tool_choice enforcement is unavailable. Make the requested choice explicit to the model
+        // instead of silently ignoring it. (auto needs no hint; none removes the tools in prepare.)
+        let mut tool_directive: Option<String> = None;
+        if !tools.is_empty() {
+            if tool_choice.as_str() == Some("required") {
+                tool_directive = Some("Tool choice is required: call at least one of the provided tools now; do not answer with plain text.".into());
+            } else if let Some(tc) = tool_choice.as_object() {
+                if let Some(name) = tc.get("name").and_then(Value::as_str) {
+                    tool_directive = Some(format!(
+                        "Tool choice is forced: call the '{name}' tool now; do not answer with plain text."
+                    ));
+                }
+            }
+            if request.get("parallel_tool_calls").and_then(Value::as_bool) == Some(false) {
+                let more = "Call at most one tool in this response.";
+                tool_directive = Some(match tool_directive {
+                    Some(s) => format!("{s} {more}"),
+                    None => more.into(),
+                });
+            }
+        }
+        if let Some(directive) = tool_directive {
+            if messages[0].get("role").and_then(Value::as_str) == Some("system") {
+                let old = messages[0].get("content").and_then(Value::as_str).unwrap_or("");
+                messages[0]["content"] = json!(format!("{old}\n\n{directive}"));
+            } else {
+                messages.insert(0, json!({"role": "system", "content": directive}));
+            }
+        }
+
+        let mut chat = Map::new();
+        chat.insert("messages".into(), Value::Array(messages));
+        chat.insert("stream".into(), json!(stream));
+        if !tools.is_empty() {
+            chat.insert("tools".into(), Value::Array(tools));
+        }
+        if choice_is_none {
+            chat.insert("tool_choice".into(), json!("none"));
+        } else if tool_choice != json!("auto") && !tool_choice.is_null() {
+            chat.insert("tool_choice".into(), tool_choice.clone());
+        }
+        if let Some(v) = request.get("max_output_tokens").filter(|v| !v.is_null()).or_else(|| request.get("max_tokens").filter(|v| !v.is_null())) {
+            chat.insert("max_tokens".into(), v.clone());
+        }
+        for k in ["temperature", "top_p", "top_k", "seed", "stop", "chat_template_kwargs", "thinking", "parallel_tool_calls"] {
+            if let Some(v) = request.get(k).filter(|v| !v.is_null()) {
+                chat.insert(k.into(), v.clone());
+            }
+        }
+        if let Some(effort) = reasoning.and_then(|r| r.get("effort")).filter(|v| !v.is_null()) {
+            chat.insert("reasoning_effort".into(), effort.clone());
+        }
+        if let Some(rf) = response_format {
+            chat.insert("response_format".into(), rf);
+        }
+        if wants_logprobs {
+            chat.insert("logprobs".into(), json!(true));
+            if let Some(v) = request.get("top_logprobs").filter(|v| !v.is_null()) {
+                chat.insert("top_logprobs".into(), v.clone());
+            }
+        }
+
+        Ok(Parsed { chat: Value::Object(chat), history, stream, background, store, custom_names, wants_summary, include_encrypted })
+    }
+}
+
+// ------------------------------------------------------------------ response context / SSE state
+
+#[derive(Clone)]
+struct ResponseContext {
+    id: String,
+    created_at: u64,
+    model: String,
+    request: Value,
+    store: bool,
+    background: bool,
+    custom_names: HashSet<String>,
+    wants_summary: bool,
+    include_encrypted: bool,
+    encoding: Encoding,
+    item_seed: String,
+}
+
+impl ResponseContext {
+    fn new(app: &App, request: &Value, parsed: &Parsed) -> Result<Self, ApiError> {
+        let id = os_random_hex(32).map(|x| format!("resp_{x}")).map_err(|e| {
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", format!("could not allocate response id: {e}"))
+        })?;
+        let item_seed = os_random_hex(8).map_err(|e| {
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", format!("could not allocate item ids: {e}"))
+        })?;
+        Ok(Self {
+            id,
+            created_at: unix_now(),
+            model: app.cfg.model_name.clone(),
+            request: request.clone(),
+            store: parsed.store,
+            background: parsed.background,
+            custom_names: parsed.custom_names.clone(),
+            wants_summary: parsed.wants_summary,
+            include_encrypted: parsed.include_encrypted,
+            encoding: app.cfg.encoding,
+            item_seed,
+        })
+    }
+
+    fn initial(&self, status: &str) -> Value {
+        response_json(self, status, Vec::new(), None, Value::Null, Value::Null)
+    }
+}
+
+/// Turn a Responses-format `output` turn into wire input items for history. Assistant content
+/// (message), reasoning and tool call items are exactly the item types input accepts back.
+fn history_with_output(mut history: Vec<Value>, output: &[Value]) -> Vec<Value> {
+    history.extend(output.iter().cloned());
+    history
+}
+
+fn push_ev(out: &mut Vec<(String, Value)>, seq: &mut u64, ty: &str, mut data: Value) {
+    data["type"] = json!(ty);
+    data["sequence_number"] = json!(*seq);
+    *seq += 1;
+    out.push((ty.to_string(), data));
+}
+
+/// The output-item state machine used by both a full (non-streaming) response and the SSE wire.
+/// `delta` accepts the typed `Delta`s already parsed by the shared StreamParser; because a tool
+/// call is one complete Delta, its arguments delta event carries the complete argument string.
+struct ResponsesState {
+    ctx: ResponseContext,
+    seq: u64,
+    next_id: u64,
+    outputs: Vec<Value>,
+    open: Option<OpenItem>,
+    terminal: Option<Value>,
+    logprobs: Option<Value>,
+}
+
+enum OpenItem {
+    Reasoning { index: usize, item_id: String, text: String },
+    Message { index: usize, item_id: String, text: String },
+}
+
+impl ResponsesState {
+    fn new(ctx: ResponseContext) -> Self {
+        Self { ctx, seq: 0, next_id: 0, outputs: Vec::new(), open: None, terminal: None, logprobs: None }
+    }
+
+    fn new_id(&mut self, prefix: &str) -> String {
+        let n = self.next_id;
+        self.next_id += 1;
+        format!("{prefix}_{}{:08x}", self.ctx.item_seed, n)
+    }
+
+    fn start(&mut self, out: &mut Vec<(String, Value)>) {
+        let r = self.ctx.initial("in_progress");
+        push_ev(out, &mut self.seq, "response.created", json!({"response": r}));
+        push_ev(out, &mut self.seq, "response.in_progress", json!({"response": r}));
+    }
+
+    fn close_open(&mut self, out: &mut Vec<(String, Value)>) {
+        let Some(open) = self.open.take() else { return };
+        match open {
+            OpenItem::Reasoning { index, item_id, text } => {
+                if self.ctx.wants_summary {
+                    push_ev(out, &mut self.seq, "response.reasoning_summary_text.done", json!({
+                        "item_id": item_id, "output_index": index, "summary_index": 0, "text": text
+                    }));
+                    push_ev(out, &mut self.seq, "response.reasoning_summary_part.done", json!({
+                        "item_id": item_id, "output_index": index, "summary_index": 0,
+                        "part": {"type": "summary_text", "text": text}
+                    }));
+                } else {
+                    push_ev(out, &mut self.seq, "response.reasoning_text.done", json!({
+                        "item_id": item_id, "output_index": index, "content_index": 0, "text": text
+                    }));
+                }
+                let mut item = json!({
+                    "id": item_id, "type": "reasoning", "status": "completed",
+                    "summary": if self.ctx.wants_summary { json!([{"type": "summary_text", "text": text}]) } else { json!([]) },
+                    "content": [{"type": "reasoning_text", "text": text}]
+                });
+                if self.ctx.include_encrypted {
+                    item["encrypted_content"] = json!(encode_reasoning_state(&text));
+                }
+                push_ev(out, &mut self.seq, "response.output_item.done", json!({"output_index": index, "item": item}));
+                self.outputs.push(item);
+            }
+            OpenItem::Message { index, item_id, text } => {
+                let part = json!({
+                    "type": "output_text", "text": text, "annotations": [],
+                    "logprobs": self.logprobs.clone().unwrap_or(Value::Null)
+                });
+                push_ev(out, &mut self.seq, "response.output_text.done", json!({
+                    "item_id": item_id, "output_index": index, "content_index": 0, "text": text, "logprobs": []
+                }));
+                push_ev(out, &mut self.seq, "response.content_part.done", json!({
+                    "item_id": item_id, "output_index": index, "content_index": 0, "part": part
+                }));
+                let item = json!({
+                    "id": item_id, "type": "message", "status": "completed", "role": "assistant", "content": [part]
+                });
+                push_ev(out, &mut self.seq, "response.output_item.done", json!({"output_index": index, "item": item}));
+                self.outputs.push(item);
+            }
+        }
+    }
+
+    fn reasoning_delta(&mut self, s: String, out: &mut Vec<(String, Value)>) {
+        if s.is_empty() { return; }
+        if matches!(self.open, Some(OpenItem::Message { .. })) {
+            self.close_open(out);
+        }
+        if !matches!(self.open, Some(OpenItem::Reasoning { .. })) {
+            let index = self.outputs.len();
+            let item_id = self.new_id("rs");
+            push_ev(out, &mut self.seq, "response.output_item.added", json!({
+                "output_index": index,
+                "item": {"id": item_id, "type": "reasoning", "summary": [], "content": [], "status": "in_progress"}
+            }));
+            if self.ctx.wants_summary {
+                push_ev(out, &mut self.seq, "response.reasoning_summary_part.added", json!({
+                    "item_id": item_id, "output_index": index, "summary_index": 0,
+                    "part": {"type": "summary_text", "text": ""}
+                }));
+            }
+            self.open = Some(OpenItem::Reasoning { index, item_id, text: String::new() });
+        }
+        let (item_id, index) = match &mut self.open {
+            Some(OpenItem::Reasoning { index, item_id, text }) => {
+                text.push_str(&s);
+                (item_id.clone(), *index)
+            }
+            _ => unreachable!(),
+        };
+        if self.ctx.wants_summary {
+            push_ev(out, &mut self.seq, "response.reasoning_summary_text.delta", json!({
+                "item_id": item_id, "output_index": index, "summary_index": 0, "delta": s
+            }));
+        } else {
+            push_ev(out, &mut self.seq, "response.reasoning_text.delta", json!({
+                "item_id": item_id, "output_index": index, "content_index": 0, "delta": s
+            }));
+        }
+    }
+
+    fn content_delta(&mut self, s: String, out: &mut Vec<(String, Value)>) {
+        if s.is_empty() { return; }
+        if matches!(self.open, Some(OpenItem::Reasoning { .. })) {
+            self.close_open(out);
+        }
+        if !matches!(self.open, Some(OpenItem::Message { .. })) {
+            let index = self.outputs.len();
+            let item_id = self.new_id("msg");
+            push_ev(out, &mut self.seq, "response.output_item.added", json!({
+                "output_index": index,
+                "item": {"id": item_id, "type": "message", "status": "in_progress", "role": "assistant", "content": []}
+            }));
+            push_ev(out, &mut self.seq, "response.content_part.added", json!({
+                "item_id": item_id, "output_index": index, "content_index": 0,
+                "part": {"type": "output_text", "text": "", "annotations": []}
+            }));
+            self.open = Some(OpenItem::Message { index, item_id, text: String::new() });
+        }
+        let (item_id, index) = match &mut self.open {
+            Some(OpenItem::Message { index, item_id, text }) => {
+                text.push_str(&s);
+                (item_id.clone(), *index)
+            }
+            _ => unreachable!(),
+        };
+        push_ev(out, &mut self.seq, "response.output_text.delta", json!({
+            "item_id": item_id, "output_index": index, "content_index": 0, "delta": s, "logprobs": []
+        }));
+    }
+
+    fn tool_call(&mut self, name: &str, args: &str, out: &mut Vec<(String, Value)>) {
+        self.close_open(out);
+        let index = self.outputs.len();
+        let (ns, name) = api_tool_name(self.ctx.encoding, name);
+        let custom = self.ctx.custom_names.contains(name);
+        if custom {
+            let item_id = self.new_id("ctc");
+            let call_id = self.new_id("call");
+            let payload = decode_custom_tool_input(args);
+            push_ev(out, &mut self.seq, "response.output_item.added", json!({
+                "output_index": index,
+                "item": {"id": item_id, "type": "custom_tool_call", "status": "in_progress",
+                         "call_id": call_id, "name": name, "input": ""}
+            }));
+            if !payload.is_empty() {
+                push_ev(out, &mut self.seq, "response.custom_tool_call_input.delta", json!({
+                    "item_id": item_id, "output_index": index, "delta": payload
+                }));
+            }
+            push_ev(out, &mut self.seq, "response.custom_tool_call_input.done", json!({
+                "item_id": item_id, "output_index": index, "input": payload
+            }));
+            let item = json!({"id": item_id, "type": "custom_tool_call", "status": "completed",
+                "call_id": call_id, "name": name, "input": payload});
+            push_ev(out, &mut self.seq, "response.output_item.done", json!({"output_index": index, "item": item}));
+            self.outputs.push(item);
+        } else {
+            let item_id = self.new_id("fc");
+            let call_id = self.new_id("call");
+            push_ev(out, &mut self.seq, "response.output_item.added", json!({
+                "output_index": index,
+                "item": {"id": item_id, "type": "function_call", "status": "in_progress",
+                         "call_id": call_id, "name": name, "arguments": ""}
+            }));
+            if !args.is_empty() {
+                push_ev(out, &mut self.seq, "response.function_call_arguments.delta", json!({
+                    "item_id": item_id, "output_index": index, "delta": args
+                }));
+            }
+            push_ev(out, &mut self.seq, "response.function_call_arguments.done", json!({
+                "item_id": item_id, "output_index": index, "name": name, "arguments": args
+            }));
+            let mut item = json!({"id": item_id, "type": "function_call", "status": "completed",
+                "call_id": call_id, "name": name, "arguments": args});
+            if let Some(ns) = ns {
+                item["namespace"] = json!(ns);
+            }
+            push_ev(out, &mut self.seq, "response.output_item.done", json!({"output_index": index, "item": item}));
+            self.outputs.push(item);
+        }
+    }
+
+    fn delta(&mut self, d: Delta, out: &mut Vec<(String, Value)>) {
+        match d {
+            Delta::Reasoning(s) => self.reasoning_delta(s, out),
+            Delta::Content(s) => self.content_delta(s, out),
+            Delta::ToolCall(_, name, args) => self.tool_call(&name, &args, out),
+        }
+    }
+
+    fn finish(&mut self, end: &End, out: &mut Vec<(String, Value)>) -> Value {
+        self.close_open(out);
+        let status = match end.finish {
+            Finish::Length => "incomplete",
+            _ => "completed",
+        };
+        let incomplete = if status == "incomplete" { json!({"reason": "max_output_tokens"}) } else { Value::Null };
+        let response = response_json(&self.ctx, status, self.outputs.clone(), Some(usage_json(&end.usage)), Value::Null, incomplete);
+        push_ev(out, &mut self.seq, &format!("response.{status}"), json!({"response": response}));
+        self.terminal = Some(response.clone());
+        response
+    }
+
+    fn fail(&mut self, e: &ApiError, out: &mut Vec<(String, Value)>) -> Value {
+        self.open = None;
+        let response = response_json(
+            &self.ctx,
+            "failed",
+            self.outputs.clone(),
+            None,
+            json!({"code": "server_error", "message": e.message}),
+            Value::Null,
+        );
+        push_ev(out, &mut self.seq, "response.failed", json!({"response": response}));
+        self.terminal = Some(response.clone());
+        response
+    }
+}
+
+fn axum_events(v: Vec<(String, Value)>) -> Vec<Event> {
+    v.into_iter().map(|(ty, data)| Event::default().event(ty).data(data.to_string())).collect()
+}
+
+/// SSE wire for the shared `stream` driver. It owns the history seed so a completed (or failed)
+/// stream updates the response store exactly as a non-stream response does.
+struct ResponsesWire {
+    app: Arc<App>,
+    state: ResponsesState,
+    history: Vec<Value>,
+    finished: bool,
+}
+
+impl ResponsesWire {
+    fn new(app: Arc<App>, ctx: ResponseContext, history: Vec<Value>) -> Self {
+        Self { app, state: ResponsesState::new(ctx), history, finished: false }
+    }
+
+    fn store_terminal(&mut self) {
+        if !self.state.ctx.store {
+            self.finished = true;
+            return;
+        }
+        if let Some(resp) = self.state.terminal.clone() {
+            let new_hist = history_with_output(self.history.clone(), resp.get("output").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]));
+            self.app.responses.complete(&self.state.ctx.id, resp, new_hist);
+        }
+        self.finished = true;
+    }
+}
+
+impl Wire for ResponsesWire {
+    fn start(&mut self, _prompt_tokens: usize) -> Vec<Event> {
+        let mut ev = Vec::new();
+        self.state.start(&mut ev);
+        axum_events(ev)
+    }
+
+    fn delta(&mut self, d: Delta) -> Vec<Event> {
+        let mut ev = Vec::new();
+        self.state.delta(d, &mut ev);
+        axum_events(ev)
+    }
+
+    fn finish(&mut self, end: &End) -> Vec<Event> {
+        let mut ev = Vec::new();
+        self.state.finish(end, &mut ev);
+        self.store_terminal();
+        axum_events(ev)
+    }
+
+    fn error(&mut self, e: &ApiError) -> Vec<Event> {
+        let mut ev = Vec::new();
+        self.state.fail(e, &mut ev);
+        self.store_terminal();
+        axum_events(ev)
+    }
+}
+
+impl Drop for ResponsesWire {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.app.responses.mark_failed_if_pending(
+                &self.state.ctx.id,
+                json!({"code": "server_error", "message": "client disconnected"}),
+            );
+        }
+    }
+}
+
+// ------------------------------------------------------------------ HTTP handlers
+
+fn response_err(e: ApiError) -> Response {
+    e.response()
+}
+
+pub async fn retrieve(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if let Err(e) = check_auth(&app, &headers) {
+        return response_err(e);
+    }
+    if !id.starts_with("resp_") {
+        return bad(format!("Invalid 'response_id': '{id}'. Expected an ID that begins with 'resp_'.")).response();
+    }
+    match app.responses.get(&id) {
+        Some(v) => (StatusCode::OK, [("content-type", "application/json")], v.to_string()).into_response(),
+        None => ApiError::new(StatusCode::NOT_FOUND, "invalid_request_error", format!("Response with id '{id}' not found.")).response(),
+    }
+}
+
+pub async fn cancel(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if let Err(e) = check_auth(&app, &headers) {
+        return response_err(e);
+    }
+    if !id.starts_with("resp_") {
+        return bad(format!("Invalid 'response_id': '{id}'. Expected an ID that begins with 'resp_'.")).response();
+    }
+    let Some((value, abort)) = app.responses.cancel(&id) else {
+        return ApiError::new(StatusCode::NOT_FOUND, "invalid_request_error", format!("Response with id '{id}' not found.")).response();
+    };
+    if let Some(abort) = abort {
+        abort.abort();
+    }
+    (StatusCode::OK, [("content-type", "application/json")], value.to_string()).into_response()
+}
+
+pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+    let received_at = std::time::Instant::now();
+    if let Err(e) = check_auth(&app, &headers) {
+        return response_err(e);
+    }
+    let request: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return bad(format!("invalid JSON: {e}")).response(),
+    };
+    drop(body);
+    let parsed = match Parsed::from_request(&app, &request) {
+        Ok(p) => p,
+        Err(e) => return response_err(e),
+    };
+
+    // A background request should return a queued response object before waiting for the gate.
+    // The stream flag is the only switch admit uses to avoid waiting at the gate, so borrow it
+    // for submission and restore the non-stream pipeline flag below.
+    let mut admit_chat = parsed.chat.clone();
+    if parsed.background && !parsed.stream {
+        admit_chat["stream"] = json!(true);
+    }
+    let admitted = match admit(&app, admit_chat, Some(request.clone()), received_at).await {
+        Ok(a) => a,
+        Err(e) => return response_err(e),
+    };
+    let mut p = admitted.p;
+    let pass = admitted.pass;
+    let record = admitted.req;
+    let ctx = match ResponseContext::new(&app, &request, &parsed) {
+        Ok(c) => c,
+        Err(e) => return response_err(e),
+    };
+    let history = parsed.history.clone();
+
+    if parsed.background && !parsed.stream {
+        p.stream = false;
+        let queued = ctx.initial("queued");
+        if ctx.store {
+            app.responses.insert(&queued, history.clone(), None);
+        }
+        let app2 = app.clone();
+        let ctx2 = ctx.clone();
+        let history2 = history.clone();
+        let request2 = request.clone();
+        let handle = tokio::spawn(async move {
+            let pass = match pass {
+                Some(p) => p,
+                None => match app2.gate.enter(&app2.engine).await {
+                    Ok(p) => p,
+                    Err(r) => {
+                        let e = refused(r);
+                        let mut wire = ResponsesWire::new(app2.clone(), ctx2.clone(), history2);
+                        let _ = wire.error(&e);
+                        return;
+                    }
+                },
+            };
+            if ctx2.store && !app2.responses.begin(&ctx2.id) {
+                return; // cancelled before the worker got the gate
+            }
+            let mut wire = ResponsesWire::new(app2.clone(), ctx2.clone(), history2.clone());
+            let mut gen = match start(&app2, &p, pass, received_at).await {
+                Ok(g) => g,
+                Err(e) => {
+                    let _ = wire.error(&e);
+                    return;
+                }
+            };
+            dump(&app2, &request2, &p, &gen);
+            let (deltas, end) = match collect(&mut gen).await {
+                Ok(x) => x,
+                Err(e) => {
+                    let _ = wire.error(&e);
+                    return;
+                }
+            };
+            for d in deltas {
+                let _ = wire.delta(d);
+            }
+            let _ = wire.finish(&end);
+        });
+        let abort = handle.abort_handle();
+        if ctx.store {
+            app.responses.set_abort(&ctx.id, abort);
+        }
+        return (StatusCode::OK, [("content-type", "application/json")], queued.to_string()).into_response();
+    }
+
+    if parsed.stream {
+        let wire = ResponsesWire::new(app.clone(), ctx, history);
+        return stream(app, p, record, pass, received_at, wire);
+    }
+
+    // Non-streaming foreground request.
+    let mut wire = ResponsesWire::new(app.clone(), ctx.clone(), history.clone());
+    let mut gen = match start(&app, &p, pass.expect("a non-stream request passed the gate"), received_at).await {
+        Ok(g) => g,
+        Err(e) => {
+            let _ = wire.error(&e);
+            return response_err(e);
+        }
+    };
+    dump(&app, &record, &p, &gen);
+    let (deltas, end) = match collect(&mut gen).await {
+        Ok(x) => x,
+        Err(e) => {
+            let _ = wire.error(&e);
+            return response_err(e);
+        }
+    };
+    if !crate::server::gen_token_logprobs(&gen).is_empty() {
+        wire.state.logprobs = Some(Value::Array(crate::server::gen_token_logprobs(&gen).to_vec()));
+    }
+    for d in deltas {
+        let _ = wire.delta(d);
+    }
+    let _ = wire.finish(&end);
+    let response = wire.state.terminal.clone().unwrap_or(Value::Null);
+    (StatusCode::OK, [("content-type", "application/json")], response.to_string()).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req() -> Value {
+        json!({
+            "model": "m",
+            "input": "hello",
+            "max_output_tokens": 9,
+            "reasoning": {"effort": "low"},
+            "include": ["reasoning.encrypted_content"]
+        })
+    }
+
+    #[test]
+    fn reasoning_state_round_trips() {
+        let text = "a thought with\nnewlines and 中文";
+        let blob = encode_reasoning_state(text);
+        assert_eq!(decode_reasoning_state(&json!(blob)), Some(text.to_string()));
+        assert_eq!(decode_reasoning_state(&json!("wrong")), None);
+    }
+
+    #[test]
+    fn input_items_become_chat_messages() {
+        let hist = vec![
+            json!({"role": "developer", "content": [{"type":"input_text", "text": "be exact"}]}),
+            json!({"role": "user", "content": [{"type":"input_text","text":"see"}, {"type":"input_image","image_url":"data:image/png;base64,QUJD"}]}),
+            json!({"type":"reasoning", "summary": [{"type":"summary_text","text":"thinking"}], "content": []}),
+            json!({"type":"message", "role":"assistant", "content":[{"type":"output_text","text":"calling"}]}),
+            json!({"type":"function_call", "call_id":"call_1", "name":"lookup", "arguments":"{\"q\":1}"}),
+            json!({"type":"function_call_output", "call_id":"call_1", "output":"found"}),
+        ];
+        let msgs = coalesce_system(merge_assistant(
+            hist.iter().flat_map(|h| normalize_input_item(h).unwrap()).collect()
+        ));
+        assert_eq!(msgs[0], json!({"role":"system", "content":"Developer instructions:\nbe exact"}));
+        assert_eq!(msgs[1]["content"][1]["type"], "image_url");
+        assert_eq!(msgs[1]["content"][1]["image_url"]["detail"], "auto");
+        assert_eq!(msgs[2]["reasoning_content"], "thinking");
+        assert_eq!(msgs[2]["content"], json!("calling"));
+        assert_eq!(msgs[2]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(msgs[3], json!({"role":"tool","tool_call_id":"call_1","content":"found"}));
+        // instructions and a developer item are one leading system block
+        assert_eq!(
+            coalesce_system({
+                let mut v = vec![json!({"role":"system","content":"top"})];
+                v.extend(msgs.clone());
+                v
+            })[0]["content"],
+            "top\n\nDeveloper instructions:\nbe exact"
+        );
+    }
+
+    #[test]
+    fn tools_and_text_format_convert() {
+        let mut custom = HashSet::new();
+        let tools = tools_from_responses(&json!({"tools": [
+            {"type":"function", "name":"f", "description":"d", "parameters":{"type":"object"}, "strict": true},
+            {"type":"custom", "name":"c", "description":"raw input", "format":{"type":"grammar","syntax":"lark","definition":"start: /.+/"}}
+        ]}), &mut custom).unwrap();
+        assert_eq!(custom.contains("c"), true);
+        assert_eq!(tools[0]["function"]["strict"], json!(true));
+        assert_eq!(tools[1]["function"]["parameters"]["required"], json!(["input"]));
+        assert!(custom.contains("c"));
+        assert!(tools_from_responses(&json!({"tools":[{"type":"web_search"}]}), &mut HashSet::new()).is_err());
+        assert_eq!(
+            text_response_format(&json!({"text":{"format":{"type":"json_schema","name":"x","schema":{"type":"object"}}}})).unwrap().unwrap()["json_schema"]["name"],
+            json!("x")
+        );
+        assert_eq!(text_response_format(&json!({"text":{"format":{"type":"text"}}})).unwrap(), None);
+    }
+
+    #[test]
+    fn stream_state_emits_ordered_events_and_terminal_usage() {
+        let req = req();
+        let parsed = Parsed { chat: json!({}), history: vec![], stream: true, background: false, store: false, custom_names: HashSet::new(), wants_summary: false, include_encrypted: true };
+        let ctx = ResponseContext {
+            id: "resp_test".into(), created_at: 1, model: "m".into(), request: req,
+            store: false, background: false, custom_names: HashSet::new(), wants_summary: false, include_encrypted: true,
+            encoding: Encoding::V41, item_seed: "seed".into(),
+        };
+        let mut st = ResponsesState::new(ctx);
+        let mut ev = Vec::new();
+        st.start(&mut ev);
+        st.delta(Delta::Reasoning("think".into()), &mut ev);
+        st.delta(Delta::Content("hello".into()), &mut ev);
+        st.delta(Delta::ToolCall(0, "f".into(), "{\"x\":1}".into()), &mut ev);
+        let end = End { finish: Finish::ToolCalls, usage: crate::server::Usage { prompt: 10, cached: 4, completion: 3, reasoning: 1 }, stop_sequence: None };
+        let finalv = st.finish(&end, &mut ev);
+        assert_eq!(finalv["object"], "response");
+        assert_eq!(finalv["status"], "completed");
+        assert_eq!(finalv["output"].as_array().unwrap().len(), 3);
+        assert_eq!(finalv["output"][0]["type"], "reasoning");
+        assert!(finalv["output"][0]["encrypted_content"].is_string());
+        assert_eq!(finalv["output"][1]["type"], "message");
+        assert_eq!(finalv["output"][1]["content"][0]["text"], "hello");
+        assert_eq!(finalv["output"][2]["type"], "function_call");
+        assert_eq!(finalv["output"][2]["arguments"], "{\"x\":1}");
+        assert_eq!(finalv["usage"]["input_tokens"], 10);
+        assert_eq!(finalv["usage"]["input_tokens_details"]["cached_tokens"], 4);
+        assert_eq!(ev[0].0, "response.created");
+        assert_eq!(ev[1].0, "response.in_progress");
+        assert_eq!(ev.last().unwrap().0, "response.completed");
+        for (i, (_, v)) in ev.iter().enumerate() {
+            assert_eq!(v["sequence_number"], json!(i as u64));
+            assert_eq!(v["type"], ev[i].0);
+        }
+        let names: Vec<&str> = ev.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(names.contains(&"response.output_item.added"));
+        assert!(names.contains(&"response.output_text.delta"));
+        assert!(names.contains(&"response.function_call_arguments.delta"));
+        assert!(names.contains(&"response.output_item.done"));
+        assert_eq!(parsed.stream, true);
+    }
+}

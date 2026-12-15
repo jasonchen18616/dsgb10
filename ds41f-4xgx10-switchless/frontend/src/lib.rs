@@ -9,6 +9,7 @@ pub mod mock;
 pub mod pressure;
 pub mod protocol;
 pub mod pyjson;
+pub mod responses;
 pub mod server;
 pub mod session;
 pub mod tokenizer;

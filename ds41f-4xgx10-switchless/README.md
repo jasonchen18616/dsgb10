@@ -270,6 +270,13 @@ ANTHROPIC_AUTH_TOKEN=$(cat ~/api-key) ANTHROPIC_MODEL=<served name> claude`. How
 how the reasoning travels back through thinking blocks so that each tool turn reuses the whole last
 one: [docs/anthropic.md](docs/anthropic.md).
 
+OpenAI's Responses API is served natively too (`POST /v1/responses`, `GET /v1/responses/{id}`, and
+`POST /v1/responses/{id}/cancel`) with named-event SSE, input items (function/custom calls and
+outputs, reasoning with replayable encrypted content, input images), reasoning summaries, tools,
+usage, an in-memory response store for `previous_response_id`, background jobs and cancellation.
+How the protocol maps to the shared pipeline, and its deliberate limits (no hosted tools, no
+grammar-constrained `tool_choice`/`text.format`, process-local store): [docs/responses.md](docs/responses.md).
+
 Predicted outputs: started with `--prediction`, dsfront passes a request's `"prediction": {"type": "content",
 "content": "..."}` (OpenAI's shape; `content` may also be a list of text parts) to an engine that runs with
 `DSGB10_COPY=1`, where it is used as drafts: the reply is the same text with or without the field, and comes
@@ -486,4 +493,3 @@ scp rdma_lat 192.168.2.2:/tmp/ && ssh 192.168.2.2 /tmp/rdma_lat server 192.168.2
 setsid nohup golden/run_ref.sh run prose golden/prose.tokens.json --positions all --record auto --full-logits all \
     > ~/dsgb10-data/golden/prose.log 2>&1 < /dev/null &
 ```
-

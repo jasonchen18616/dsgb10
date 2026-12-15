@@ -7,7 +7,7 @@ const DEFAULT_TOKENIZER: &str = "/data/models/DeepSeek-V4.1-Flash-UNCENSORED-FP8
 fn usage() -> ! {
     eprintln!(
         "usage:
-  dsfront serve [options]                             the OpenAI- and Anthropic-compatible server
+  dsfront serve [options]                             the OpenAI- (chat + Responses) and Anthropic-compatible server
       --listen ADDR             127.0.0.1:18890; repeat it for more (loopback or specific addresses;
                                 never 0.0.0.0 or ::)
       --engine-socket PATH      /tmp/dsgb10-engine.sock

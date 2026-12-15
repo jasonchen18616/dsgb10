@@ -135,6 +135,8 @@ pub struct App {
     completion_metrics: Mutex<CompletionMetrics>,
     /// prompt plus tokens so far, summed over the requests in flight (see `ContextShare`)
     context_tokens: Arc<AtomicU64>,
+    /// OpenAI Responses objects retained for GET, previous_response_id and background requests.
+    pub responses: crate::responses::ResponseStore,
 }
 
 impl App {
@@ -162,6 +164,7 @@ impl App {
             counter: AtomicU64::new(0),
             completion_metrics: Mutex::default(),
             context_tokens: Arc::default(),
+            responses: crate::responses::ResponseStore::new(),
         })
     }
 
@@ -208,6 +211,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/metrics", get(metrics))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
+        .route("/v1/responses", post(crate::responses::create))
+        .route("/v1/responses/{response_id}", get(crate::responses::retrieve))
+        .route("/v1/responses/{response_id}/cancel", post(crate::responses::cancel))
         .route("/v1/messages", post(crate::anthropic::messages))
         .route("/v1/messages/count_tokens", post(crate::anthropic::count_tokens));
     body_limit(routes, max_body).with_state(app)
@@ -236,6 +242,7 @@ pub(crate) enum Flavor {
 /// A request's failure: its status, error type and message, and for a refusal that may pass later
 /// the Retry-After. The answer, or once a stream has started (a stream that waited at the gate), its
 /// error event.
+#[derive(Debug)]
 pub(crate) struct ApiError {
     pub(crate) status: StatusCode,
     pub(crate) kind: String,
@@ -278,13 +285,13 @@ impl ApiError {
         }
         resp
     }
-    fn response(&self) -> Response {
+    pub(crate) fn response(&self) -> Response {
         self.response_as(Flavor::OpenAi)
     }
 }
 
 /// Refused at the gate: 503, with Retry-After as an answer.
-fn refused(r: Refused) -> ApiError {
+pub(crate) fn refused(r: Refused) -> ApiError {
     let msg = match r {
         Refused::Held(t) => format!("the engine has been down for the {} s this request waited (the ring is lent to a development job, or the engine restarts); try again later", t.as_secs()),
         Refused::Closing => "the server is shutting down".into(),
@@ -687,6 +694,15 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     }
     let mut messages = convert_messages(msgs, cfg.vision_addr.is_some())?;
     messages.iter_mut().for_each(crate::encoding::neutralize_image_placeholder);
+    // OpenAI chat's response_format is rendered by the encoder as a schema instruction on the
+    // first system message. The Responses route synthesizes it from text.format; accepting the
+    // top-level field here also lets chat clients use the same encoder support.
+    if let Some(rf) = r.get("response_format").filter(|v| !v.is_null()) {
+        if messages[0]["role"] != "system" {
+            messages.insert(0, json!({"role": "system", "content": ""}));
+        }
+        messages[0].as_object_mut().unwrap().insert("response_format".into(), rf.clone());
+    }
 
     // tools, hosted on a leading system message
     let tool_choice_none = r.get("tool_choice").and_then(Value::as_str) == Some("none");
@@ -1597,6 +1613,11 @@ pub(crate) fn dump(app: &App, req: &Value, p: &Prepared, gen: &Gen) {
             eprintln!("dump: {e}");
         }
     }
+}
+
+/// Logprob entries accumulated for a non-stream response (one per generated token).
+pub(crate) fn gen_token_logprobs(gen: &Gen) -> &[Value] {
+    &gen.token_logprobs
 }
 
 /// How a streamed route writes SSE events from the shared `stream` driver.
