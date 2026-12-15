@@ -879,8 +879,15 @@ impl Parsed {
                 chat.insert(k.into(), v.clone());
             }
         }
-        if let Some(effort) = reasoning.and_then(|r| r.get("effort")).filter(|v| !v.is_null()) {
-            chat.insert("reasoning_effort".into(), effort.clone());
+        if let Some(r) = reasoning {
+            // A Responses reasoning object defaults its effort to "medium" (SGLang's non-Harmony
+            // contract): reasoning:{} / summary-only still asks the model to think. `none` turns
+            // thinking off in prepare's existing effort/off-switch rules.
+            let effort = r.get("effort").filter(|v| !v.is_null()).cloned().unwrap_or(json!("medium"));
+            chat.insert("reasoning_effort".into(), effort);
+            // Carry the original object too, so the Chat-side extensions reasoning.enabled and
+            // reasoning.reasoning_effort keep working and explicit off-switches participate.
+            chat.insert("reasoning".into(), Value::Object(r.clone()));
         }
         if let Some(rf) = response_format {
             chat.insert("response_format".into(), rf);

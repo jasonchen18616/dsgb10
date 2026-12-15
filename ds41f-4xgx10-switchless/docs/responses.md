@@ -42,8 +42,14 @@ OpenAI output items: `reasoning`, `message` (`output_text`), `function_call`, an
 - `temperature`, `top_p`, `top_k`, `seed` (extensions) and `stop` (extension) are passed through
   the normal sampling/stop rules.
 - `reasoning.effort` accepts none, minimal, low, medium, high, xhigh, max (and the server's usual
-  numeric aliases); `reasoning.summary: "auto"|"concise"|"detailed"` mirrors the full trace as
-  one summary part. The output item always carries the trace in `content` as `reasoning_text`.
+  numeric aliases). A present `reasoning` object without an effort defaults to medium, so
+  `reasoning:{}` or a summary-only reasoning object asks the model to think; `none` disables
+  thinking. The compatibility switches `thinking` (bool or `{type}`), `chat_template_kwargs`
+  `thinking` / `enable_thinking`, and `reasoning.enabled` also pass to the existing Chat
+  effort/off-switch rules, where an explicit off-switch wins over an effort. Invalid effort names
+  return 400. `reasoning.summary: "auto"|"concise"|"detailed"` mirrors the full trace as one
+  summary part. The output item always carries the trace in `content` as `reasoning_text`, and
+  `usage.output_tokens_details.reasoning_tokens` reports the generated reasoning tokens.
 - `include:["reasoning.encrypted_content"]` adds a replayable opaque blob. This is a hex encoding
   of the trace with the `dsgb10-reasoning-v1.` prefix — encoding, not encryption.
 - `text.format` `json_object` / `json_schema` is rendered as the model's Response Format schema
