@@ -98,6 +98,9 @@ struct SpecBatch {
   int copy_on = 0, copy_cap = 0;
   ops::CopyWin copy[ops::kCopyWin] = {};
   int32_t copy_tok[ops::kCopyTok] = {};
+  int32_t global_r16 = 0;
+  uint32_t lambda_q = 0;
+  uint32_t cost_us[6][17] = {};
 };
 
 // One step, as rank 0 decided it (the golden and bench modes: every rank receives the same).

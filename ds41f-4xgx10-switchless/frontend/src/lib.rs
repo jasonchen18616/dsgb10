@@ -6,6 +6,7 @@ pub mod engine;
 pub mod gate;
 pub mod guard;
 pub mod mock;
+pub mod pressure;
 pub mod protocol;
 pub mod pyjson;
 pub mod server;

@@ -81,56 +81,89 @@ __device__ __forceinline__ void gemv_fp8_body(const uint8_t* __restrict__ xq, co
   // first batch is requested before waiting on the previous kernel (PDL), since weights never
   // depend on it.
   // Two register buffers used in turn (the loop is unrolled by two so that both stay in registers).
-  uint4 ba[kU][MT], bb[kU][MT];
-  auto load_w = [&](uint4 (&b)[kU][MT], int p) {
+  // For MT >= 2, use 2 steps per batch (same as k_gemv_fp8_rg) and per-step activation loads to avoid register spills.
+  constexpr int kUL = MT >= 2 ? 2 : kU;
+  uint4 ba[kUL][MT], bb[kUL][MT];
+  auto load_w = [&](uint4 (&b)[kUL][MT], int p) {
 #pragma unroll
-    for (int u = 0; u < kU; ++u)
+    for (int u = 0; u < kUL; ++u)
       if (p + u < p1)
 #pragma unroll
         for (int i = 0; i < MT; ++i) b[u][i] = ldg_stream128(wrow[i] + (p + u) * (TILED ? 512 : 64));
   };
-  auto comp8 = [&](const uint4 (&b)[kU][MT], int p) {  // up to 8 rows
-    uint2 a[kU][2];
-    uint32_t sfa[kU][2], sfb[kU][2][MT];
+  auto comp8 = [&](const uint4 (&b)[kUL][MT], int p) {  // up to 8 rows
+    if constexpr (MT >= 2) {
 #pragma unroll
-    for (int u = 0; u < kU; ++u) {
-      if (p + u >= p1) break;
+      for (int u = 0; u < kUL; ++u) {
+        if (p + u >= p1) break;
+        uint2 a[2];
+        uint32_t sfa[2], sfb[2][MT];
 #pragma unroll
-      for (int h = 0; h < 2; ++h) {
-        const int kb = 2 * (p + u) + h;
-        if constexpr (NORM) {
-          a[u][h] = arow_live ? *reinterpret_cast<const uint2*>(arow + kb * 32) : make_uint2(0, 0);
-          sfa[u][h] = (odd || !arow_live) ? 127u : srowa[kb];
-        } else {
-          a[u][h] = arow_live ? __ldg(reinterpret_cast<const uint2*>(arow + kb * 32)) : make_uint2(0, 0);
-          sfa[u][h] = (odd || !arow_live) ? 127u : __ldg(srowa + kb);
+        for (int h = 0; h < 2; ++h) {
+          const int kb = 2 * (p + u) + h;
+          if constexpr (NORM) {
+            a[h] = arow_live ? *reinterpret_cast<const uint2*>(arow + kb * 32) : make_uint2(0, 0);
+            sfa[h] = (odd || !arow_live) ? 127u : srowa[kb];
+          } else {
+            a[h] = arow_live ? __ldg(reinterpret_cast<const uint2*>(arow + kb * 32)) : make_uint2(0, 0);
+            sfa[h] = (odd || !arow_live) ? 127u : __ldg(srowa + kb);
+          }
+#pragma unroll
+          for (int i = 0; i < MT; ++i) sfb[h][i] = __ldg(srow[i] + kb);
         }
 #pragma unroll
-        for (int i = 0; i < MT; ++i) sfb[u][h][i] = __ldg(srow[i] + kb);
+        for (int i = 0; i < MT; ++i) {
+          const uint4 w = b[u][i];
+          uint32_t s0 = lo ? w.z : w.x, s1 = lo ? w.w : w.y;
+          uint32_t r0 = __shfl_xor_sync(0xffffffffu, s0, 2), r1 = __shfl_xor_sync(0xffffffffu, s1, 2);
+          mma_e4m3_e4m3(c[i], a[0].x, 0u, a[0].y, 0u, lo ? w.x : r0, lo ? w.y : r1, sfa[0], sfb[0][i]);
+          mma_e4m3_e4m3(c[i], a[1].x, 0u, a[1].y, 0u, lo ? r0 : w.z, lo ? r1 : w.w, sfa[1], sfb[1][i]);
+        }
       }
-    }
+    } else {
+      uint2 a[kUL][2];
+      uint32_t sfa[kUL][2], sfb[kUL][2][MT];
 #pragma unroll
-    for (int u = 0; u < kU; ++u) {
-      if (p + u >= p1) break;
+      for (int u = 0; u < kUL; ++u) {
+        if (p + u >= p1) break;
 #pragma unroll
-      for (int i = 0; i < MT; ++i) {
-        const uint4 w = b[u][i];
-        uint32_t s0 = lo ? w.z : w.x, s1 = lo ? w.w : w.y;
-        uint32_t r0 = __shfl_xor_sync(0xffffffffu, s0, 2), r1 = __shfl_xor_sync(0xffffffffu, s1, 2);
-        mma_e4m3_e4m3(c[i], a[u][0].x, 0u, a[u][0].y, 0u, lo ? w.x : r0, lo ? w.y : r1, sfa[u][0], sfb[u][0][i]);
-        mma_e4m3_e4m3(c[i], a[u][1].x, 0u, a[u][1].y, 0u, lo ? r0 : w.z, lo ? r1 : w.w, sfa[u][1], sfb[u][1][i]);
+        for (int h = 0; h < 2; ++h) {
+          const int kb = 2 * (p + u) + h;
+          if constexpr (NORM) {
+            a[u][h] = arow_live ? *reinterpret_cast<const uint2*>(arow + kb * 32) : make_uint2(0, 0);
+            sfa[u][h] = (odd || !arow_live) ? 127u : srowa[kb];
+          } else {
+            a[u][h] = arow_live ? __ldg(reinterpret_cast<const uint2*>(arow + kb * 32)) : make_uint2(0, 0);
+            sfa[u][h] = (odd || !arow_live) ? 127u : __ldg(srowa + kb);
+          }
+#pragma unroll
+          for (int i = 0; i < MT; ++i) sfb[u][h][i] = __ldg(srow[i] + kb);
+        }
+      }
+#pragma unroll
+      for (int u = 0; u < kUL; ++u) {
+        if (p + u >= p1) break;
+#pragma unroll
+        for (int i = 0; i < MT; ++i) {
+          const uint4 w = b[u][i];
+          uint32_t s0 = lo ? w.z : w.x, s1 = lo ? w.w : w.y;
+          uint32_t r0 = __shfl_xor_sync(0xffffffffu, s0, 2), r1 = __shfl_xor_sync(0xffffffffu, s1, 2);
+          mma_e4m3_e4m3(c[i], a[u][0].x, 0u, a[u][0].y, 0u, lo ? w.x : r0, lo ? w.y : r1, sfa[u][0], sfb[u][0][i]);
+          mma_e4m3_e4m3(c[i], a[u][1].x, 0u, a[u][1].y, 0u, lo ? r0 : w.z, lo ? r1 : w.w, sfa[u][1], sfb[u][1][i]);
+        }
       }
     }
   };
   // 9..16 rows: rows g and g + 8 (the odd lanes' scales are row g + 8's), the activations of half the
   // batch's steps at a time
-  auto comp16 = [&](const uint4 (&b)[kU][MT], int p) {
+  auto comp16 = [&](const uint4 (&b)[kUL][MT], int p) {
+    constexpr int kHalf = kUL / 2 > 0 ? kUL / 2 : 1;
 #pragma unroll
-    for (int u0 = 0; u0 < kU; u0 += kU / 2) {
-      uint2 a[kU / 2][2], a2[kU / 2][2];
-      uint32_t sfa[kU / 2][2], sfb[kU / 2][2][MT];
+    for (int u0 = 0; u0 < kUL; u0 += kHalf) {
+      uint2 a[kHalf][2], a2[kHalf][2];
+      uint32_t sfa[kHalf][2], sfb[kHalf][2][MT];
 #pragma unroll
-      for (int du = 0; du < kU / 2; ++du) {
+      for (int du = 0; du < kHalf; ++du) {
         const int u = u0 + du;
         if (p + u >= p1) break;
 #pragma unroll
@@ -151,7 +184,7 @@ __device__ __forceinline__ void gemv_fp8_body(const uint8_t* __restrict__ xq, co
         }
       }
 #pragma unroll
-      for (int du = 0; du < kU / 2; ++du) {
+      for (int du = 0; du < kHalf; ++du) {
         const int u = u0 + du;
         if (p + u >= p1) break;
 #pragma unroll
@@ -167,7 +200,7 @@ __device__ __forceinline__ void gemv_fp8_body(const uint8_t* __restrict__ xq, co
       }
     }
   };
-  auto comp = [&](const uint4 (&b)[kU][MT], int p) {
+  auto comp = [&](const uint4 (&b)[kUL][MT], int p) {
     if constexpr (kHi) comp16(b, p);
     else comp8(b, p);
   };
@@ -180,12 +213,12 @@ __device__ __forceinline__ void gemv_fp8_body(const uint8_t* __restrict__ xq, co
                      first ? nin.q : nullptr, first ? nin.qs : nullptr);
     __syncthreads();
   }
-  for (int p = p0; p < p1; p += 2 * kU) {
-    if (p + kU < p1) load_w(bb, p + kU);
+  for (int p = p0; p < p1; p += 2 * kUL) {
+    if (p + kUL < p1) load_w(bb, p + kUL);
     comp(ba, p);
-    if (p + kU >= p1) break;
-    if (p + 2 * kU < p1) load_w(ba, p + 2 * kU);
-    comp(bb, p + kU);
+    if (p + kUL >= p1) break;
+    if (p + 2 * kUL < p1) load_w(ba, p + 2 * kUL);
+    comp(bb, p + kUL);
   }
 
   // Partial sums per k-slice -> smem [wk][m][row], then a fixed-order sum over the slices.

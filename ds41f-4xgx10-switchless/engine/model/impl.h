@@ -153,6 +153,7 @@ struct Model::Impl {
   uint32_t* dense_scratch;  // index_dense's counters and histograms (zero between launches)
   uint16_t *keys, *bkeys, *topkey[kIdxSlots], *poolkey;
   int *topk[kIdxSlots], *pool, *ridx;
+  dsk::RouteUnion* route_u = nullptr;
   void* moe_ws;
   void* moe_pws = nullptr;  // wide64: moe_prefill's workspace (kMaxRows rows)
 
@@ -172,6 +173,7 @@ struct Model::Impl {
   // DSGB10_GATE_SEP=MODE[,LO,HI]: in steps of LO..HI rows (default 2..4) the MoE's first kernel does not
   // start under the router gate's GEMV: MODE 1 launches a no-op kernel between them. 0 / unset: today's launches.
   int gate_sep = 0, gate_sep_lo = 2, gate_sep_hi = 4;
+  int ext_route_lo = 1, ext_route_hi = 16, ext_route_pdl = 0;  // standalone router_topk + FusedRouter=false MoE
   uint64_t n_done = 0;       // known finished
   uint64_t last_n = 0;       // the last step waited for
   cudaEvent_t ev_beg[ops::kOutSlots], ev_end[ops::kOutSlots];
@@ -251,15 +253,22 @@ struct Model::Impl {
     bool on = false, check = false;
     int force = 0;        // DSGB10_CERT_FORCE=N: every Nth step runs every CTA (the fallback, exercised)
     float bscale = 1.f;   // DSGB10_CERT_BSCALE: the bound scaled up (more survivors; measurement)
+    float delta_scale = 10.5f;  // DSGB10_CERT_DELTA: Mode 2 (top-p) threshold margin = max(7.5, delta_scale * T)
     const uint8_t *h8 = nullptr, *h8s = nullptr;  // the FP8 copy and its scales (dspark's)
-    float *B = nullptr, *clog = nullptr, *xn = nullptr, *logits2 = nullptr;
+    const uint8_t *h4 = nullptr, *h4s = nullptr;  // the MXFP4 copy and its scales (dspark's, zero extra VRAM)
+    int fp4_max_r = 0;                            // DSGB10_CERT_FP4=N: use MXFP4 coarse head for R <= N
+    float *B = nullptr, *B4 = nullptr, *clog = nullptr, *xn = nullptr, *logits2 = nullptr;
     comm::ArgMax *cand = nullptr, *gcand = nullptr;
     uint8_t* mask = nullptr;
-    uint32_t* stats = nullptr;  // steps, rows checked, mismatches, surviving CTAs (sum), max ratio bits, max CTAs, forced
+    uint32_t* stats = nullptr;    // steps, rows checked, mismatches, surviving CTAs (sum), max ratio bits, max CTAs, fallbacks
+    uint32_t* active = nullptr;   // device flag: 1 when cert_head ran on this step
+    uint32_t* fb_flag = nullptr;  // device scratch flag set by k_sample if Mode 2 top-p needs exact fallback
   } cert;
   bool cert_cap = false;  // capturing a certified body
-  void cert_setup(const uint8_t* head_raw, const uint8_t* q, const uint8_t* s);
+  void cert_setup(const uint8_t* head_raw, const uint8_t* q, const uint8_t* s, const uint8_t* q4 = nullptr,
+                  const uint8_t* s4 = nullptr);
   void cert_head(int R);
+  ops::CertSample cert_sample_ctx(cudaGraphConditionalHandle h_fb, bool has_hfb, bool fb_switch, int max_r = 16) const;
 
   Impl(int r, const Options& op);
   ~Impl();
@@ -312,6 +321,8 @@ struct Model::Impl {
   // The step's device work, from the StepIn ring onwards: eager (flags: dumps, injection, logits) or captured.
   void forward(int R, int ctx, uint32_t flags, Sink* sink, int pos0);
   // its rows through the model: the embedding to this rank's logits (and kFlagLogits' gather)
+  void forward_body(int R, int ctx, uint32_t flags, Sink* sink, int pos0);
+  void forward_head(int R, bool use_cert, uint32_t flags, Sink* sink, int pos0);
   void forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int pos0);
   cudaGraphExec_t graph(int R, int ctx);  // captured on first use
   uint64_t launch(int R, int pos0, const int32_t* tokens, const Sampling& sp, uint32_t flags, Sink* sink);
@@ -338,14 +349,15 @@ struct Model::Impl {
   void engram_apply_p(int L, int M, int set);
   void boundary_p(int M, const bf16* sub, const bf16* res, const float* post, const float* comb, const float* pre,
                   bf16* out, int nL, int nh, float* pre_out, float* post_out, float* comb_out);
-  void index_p(int L, int a, int M);
+  void index_p(int L, int a, int M, bool prepped = false, bool wpf_ready = false);
+  void index_prep_p(int L, int M, bool wpf_ready = false);
   // win_lo >= 0: CED's decoder replay (the window starts at win_lo with nothing before it; layer 20's
   // compressor ran in the encoder chunks)
   void attention_p(int L, int a, int M, const std::vector<std::pair<int, uint8_t*>>& snaps, int win_lo = -1);
   void ffn_p(int L, int M);
   void wave_probe(int L, int a, int M);
   // positions [p0, p1) between layer L's ring and the linear window buffer that starts at position base
-  void ring_copy(int L, int p0, int p1, int base, bool to_lin);
+  void ring_copy(int L, int p0, int p1, int base, bool to_lin, cudaStream_t s = nullptr);
   uint64_t prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced);
   // CED (docs/ced.md): layer 20's compressor for an encoder chunk's rows; keeping the chunk's last
   // positions' layer-20 input; the decoder replay of [P - 128, P)

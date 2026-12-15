@@ -181,6 +181,17 @@ __device__ __forceinline__ void hist_add(uint32_t* h, uint32_t key) {
   atomicAdd(&h[key >> 6], 1u << ((key >> 1) & 16));
 }
 
+__device__ __forceinline__ uint32_t bf16x2_rn_ix(float lo, float hi) {
+  uint32_t r;
+  asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
+  return r;
+}
+__device__ __forceinline__ uint32_t relu_mul_bf16x2_ix(uint32_t x, uint32_t w) {
+  uint32_t r, z = 0;
+  asm("{.reg .b32 t; max.bf16x2 t, %1, %3; mul.rn.bf16x2 %0, t, %2;}" : "=r"(r) : "r"(x), "r"(w), "r"(z));
+  return r;
+}
+
 // One row's scores of a tile: its keys krow[i0 .. i0+16) and, with brow, the block maxima of blocks i0/8 and
 // i0/8 + 1 (the block of the row's newest position, len - 1, pinned to 0xFFFF). sq/ssc/sw: the row's queries.
 // hk (hb): histograms (hist_add) that also count the nonzero keys (block maxima) written.
@@ -198,11 +209,14 @@ __device__ __forceinline__ void score_tile_row(const TileKeys& k, const uint8_t 
     float d[4] = {0.f, 0.f, 0.f, 0.f};
     mma_fp4(d, k.k0.x, k.k1.x, k.k0.y, k.k1.y, qv.x, qv.y, k.sa & 0xffff, qs & 0xffff);
     mma_fp4(d, k.k0.z, k.k1.z, k.k0.w, k.k1.w, qv.z, qv.w, k.sa >> 16, qs >> 16);
-    float w0 = sw[nt * 8 + 2 * t], w1 = sw[nt * 8 + 2 * t + 1];
-    acc0 = __fadd_rn(acc0, bfround(__fmul_rn(fmaxf(bfround(d[0]), 0.f), w0)));
-    acc0 = __fadd_rn(acc0, bfround(__fmul_rn(fmaxf(bfround(d[1]), 0.f), w1)));
-    acc1 = __fadd_rn(acc1, bfround(__fmul_rn(fmaxf(bfround(d[2]), 0.f), w0)));
-    acc1 = __fadd_rn(acc1, bfround(__fmul_rn(fmaxf(bfround(d[3]), 0.f), w1)));
+    const float2 ww = *reinterpret_cast<const float2*>(&sw[nt * 8 + 2 * t]);
+    const uint32_t wpk = (__float_as_uint(ww.y) & 0xffff0000u) | (__float_as_uint(ww.x) >> 16);
+    const uint32_t u01 = relu_mul_bf16x2_ix(bf16x2_rn_ix(d[0], d[1]), wpk);
+    const uint32_t u23 = relu_mul_bf16x2_ix(bf16x2_rn_ix(d[2], d[3]), wpk);
+    acc0 = __fadd_rn(acc0, __uint_as_float(u01 << 16));
+    acc0 = __fadd_rn(acc0, __uint_as_float(u01 & 0xffff0000u));
+    acc1 = __fadd_rn(acc1, __uint_as_float(u23 << 16));
+    acc1 = __fadd_rn(acc1, __uint_as_float(u23 & 0xffff0000u));
   }
   acc0 = __fadd_rn(acc0, __shfl_xor_sync(0xffffffffu, acc0, 1));
   acc0 = __fadd_rn(acc0, __shfl_xor_sync(0xffffffffu, acc0, 2));

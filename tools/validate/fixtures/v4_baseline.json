@@ -1,0 +1,91 @@
+{
+  "recorded_at": "2026-12-15T08:20:32Z",
+  "model": "DeepSeek-V4.1-Flash-1214",
+  "note": "Reconstructed v4 verified baseline hashes",
+  "cases": {
+    "greedy_0": {
+      "id": "greedy_0",
+      "sha256": "f3b00891cbf6bed3b9f8688ffab61bc234df5c28a760d7d530050dc5fa5a3fd4",
+      "finish_reason": "length",
+      "completion_tokens": 128,
+      "preview": "A refrigerator works by moving heat from the inside of the fridge to the outside"
+    },
+    "greedy_1": {
+      "id": "greedy_1",
+      "sha256": "6005e7154cea6f18f5a6a7e8c58c22eb8e80d2f8f4686decf9039d6483eb1579",
+      "finish_reason": "length",
+      "completion_tokens": 128,
+      "preview": "The storm had been a brute, a brawling, howling thing that had shaken the very b"
+    },
+    "greedy_2": {
+      "id": "greedy_2",
+      "sha256": "79e7deeacee91d880c9af0042584e35b28340503e58d6484bf0ecc032a43d16d",
+      "finish_reason": "length",
+      "completion_tokens": 128,
+      "preview": "# Roman and Han Empires: A Comparative Overview\n\n## Government\n\n**Rome** evolved"
+    },
+    "prose_p95_0": {
+      "id": "prose_p95_0",
+      "sha256": "9664a81492115e2a8a8731ec484d7de78a41068a4d1a68029994e1c63b64861d",
+      "finish_reason": "length",
+      "completion_tokens": 128,
+      "preview": "A refrigerator works by moving heat from the inside of the fridge to the outside"
+    },
+    "prose_p95_1": {
+      "id": "prose_p95_1",
+      "sha256": "701efac07e5839580b15fe180e5c7888c61da0810fed9480ef9b66a502ce4da3",
+      "finish_reason": "length",
+      "completion_tokens": 128,
+      "preview": "The storm had been a brute, a brawling, howling thing that had shaken the very f"
+    },
+    "prose_p95_2": {
+      "id": "prose_p95_2",
+      "sha256": "aaebf9f75d1459df0eccce2417060e67222b6b019472888a00aecc688029b7da",
+      "finish_reason": "length",
+      "completion_tokens": 128,
+      "preview": "Here's a comparative overview of the Roman and Han empires across your four dime"
+    },
+    "prose_p95_3": {
+      "id": "prose_p95_3",
+      "sha256": "3fd8f6035fc04300499174c7c7c7b4af48a31802f8f9c4a02d6357fa3b3300ef",
+      "finish_reason": "length",
+      "completion_tokens": 128,
+      "preview": "# The Transoceanic Telegraph Cable: History and Engineering Challenges\n\n## Origi"
+    },
+    "prose_p10_0": {
+      "id": "prose_p10_0",
+      "sha256": "03946dbf35587eda332df99cd9c8718f3143d5988b5298b259a8f552245bcc2c",
+      "finish_reason": "length",
+      "completion_tokens": 128,
+      "preview": "A refrigerator works by moving heat from the inside of the box to the outside. I"
+    },
+    "prose_p10_1": {
+      "id": "prose_p10_1",
+      "sha256": "de1bb83c204b5d848f08fab0a2c13bd045e8250d5770c5c7481a6b969784ac69",
+      "finish_reason": "length",
+      "completion_tokens": 128,
+      "preview": "The storm had been a brute, a brawling, howling thing that had shaken the very f"
+    },
+    "prose_p10_2": {
+      "id": "prose_p10_2",
+      "sha256": "848ebdffeee8095f31f13be0a90c080ccc3b9446b0a88c6e493bcdaecb8ef443",
+      "finish_reason": "length",
+      "completion_tokens": 128,
+      "preview": "Here's a comparative overview of the Roman and Han empires across your four dime"
+    },
+    "code_p95_0": {
+      "id": "code_p95_0",
+      "sha256": "dc8c3dd13db8380833711dc1585279a3f4c06b847ef67caae0249f09a3e8e985",
+      "finish_reason": "length",
+      "completion_tokens": 128,
+      "preview": "# LRU Cache Implementation\n\nHere's a complete implementation using `OrderedDict`"
+    },
+    "code_p95_1": {
+      "id": "code_p95_1",
+      "sha256": "129b08ff70864f9a8929b84dea51ba14bb4d8a2be3454c5272718379ed0681ab",
+      "finish_reason": "length",
+      "completion_tokens": 128,
+      "preview": "# CSV Line Parser in Rust\n\nHere's a robust CSV line parser that handles quoted f"
+    }
+  }
+}

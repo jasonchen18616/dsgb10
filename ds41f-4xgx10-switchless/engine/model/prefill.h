@@ -51,15 +51,15 @@ struct Prefill {
   // the mixes: the attention's own (post, comb) and the FFN's pre (from x), the FFN's own and the next
   // attention's pre (from mid)
   float *a_pre, *a_post, *a_comb, *pm, *f_post, *f_comb;
-  float *ysum, *gl, *wpf;
+  float *ysum, *gl, *wpf, *wpf_all, *wpf_s;
   bf16 *iq, *e_kv;
   // every row
   bf16 *part, *qa, *kvx, *qr, *q, *o;
   float *ckvf, *cscf, *rwts, *ymoe;
-  uint8_t *yq, *ys, *qq, *qs, *oq, *os, *gath;
+  uint8_t *yq, *ys, *qq, *qs, *qq_s, *qs_s, *oq, *os, *gath;
   uint8_t *oqa, *osa;  // every rank's wo_a output (act_quant) for this rank's rows: [rank][Q][2048], scales
   uint8_t *lin_kv, *lin_sc;  // one layer's window: up to 127 positions before the chunk, then the chunk
-  int *tok, *pos, *ridx, *counters, *topk_mine, *topk[kIdxSlots], *pool;
+  int *tok, *pos, *pos_s, *ridx, *counters, *topk_mine, *topk[kIdxSlots], *pool;
   // keys: a batch of the dense scans' rows (kIdxBatch x kstride), or the Reindex scans' rows (Q x the pool)
   uint16_t *keys, *bkeys, *topkey, *poolkey;
   uint8_t* iqf;  // the dense scans' queries (attn::IndexQ): codes, scales, head weights of this rank's rows

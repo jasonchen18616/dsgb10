@@ -103,6 +103,10 @@ struct StepIn {
   int32_t copy_on, copy_cap;
   CopyWin copy[kCopyWin];
   int32_t copy_tok[kCopyTok];
+  // Nonlinear global R<=16 batch allocator (DSGB10_BATCH_GLOBAL=1: myopic etok/cost_us; 2: Dinkelbach etok - lambda*cost_us)
+  int32_t batch_global_r16;
+  uint32_t batch_lambda_q;          // aggregate tok/ms * 1e6 (deterministic across all ranks)
+  uint32_t batch_cost_us[6][17];    // empirical step latency in us for active count C=0..5, rows R=0..16
 };
 static_assert(sizeof(StepIn) % 4 == 0, "StepIn is copied word by word");
 // slot = *counter % kInSlots of ring -> dev, feedback tokens resolved from fb, ++*counter.
@@ -119,7 +123,7 @@ struct SampleRow {
   float value;     // what won: the logit (greedy, top-k / top-p) or the Gumbel-perturbed logit / T
   uint32_t flags;  // kSampApprox: the kept candidates reached past the exactly known ones
 };
-enum : uint32_t { kSampApprox = 1 };
+enum : uint32_t { kSampApprox = 1, kSampNumerical = 2 };
 // One step's result in pinned memory (a ring of kOutSlots, by StepIn::step), the same on every rank. Its
 // rows are the step's, up to kMaxRows (a batch step's) or kMaxSessRows (one session's).
 struct SampleOut {
@@ -137,7 +141,9 @@ struct SampleOut {
   int32_t next_tok[kMaxRows];
   int32_t drafts[kDrafts];
   float survival[kDrafts];
-  float cf[16];  // stack4: the confidence MLP's inputs of this draft pass (shipped logits, margins, log p1; 5 each)
+  int32_t draft_c1[kDrafts], draft_c2[kDrafts];
+  float draft_v1[kDrafts], draft_v2[kDrafts];
+  float cf[32];  // stack4 + neon v2: [0..14] MLP inputs, [15..19] clean MLP logits, [20..24] Gumbel margins, [25..29] clean gaps, [30] temp
   uint32_t probe[kProbeWords];  // EXPERIMENT (Options::tree_probe): the draft pass's dspark::ProbeOut
   // Batch spec steps (StepIn::sbatch): entry k's rows of this step and the device's choice for its next
   int32_t sess_row0[kMaxSess], sess_step_rows[kMaxSess];  // its rows: row[sess_row0 .. sess_row0 + sess_step_rows)
@@ -172,10 +178,25 @@ struct SpecState {
 // published later, after its draft pass (spec.cu).
 // max_rows (kLowRows or kMaxRows, row_budget): the grid, a block per row, and the bytes each rank posts; the
 // step's rows must not exceed it (a captured launch serves every step of its graph: the one-session spec graph's
+// Certified-head top-p tail verification context passed to sample() when DSGB10_CERT runs on T > 0 top-p rows.
+struct CertSample {
+  const uint32_t* active = nullptr;   // device flag: 1 if cert_head ran on this step
+  const float* clog = nullptr;        // coarse FP8 logits [R][kVocabPart]
+  const float* B = nullptr;           // per-row error bound [kVocabPart]
+  const float* xn = nullptr;          // per-row hidden norm bound [R]
+  const uint8_t* mask = nullptr;      // surviving 16-row CTA mask [kVocabPart/16]
+  const comm::ArgMax* gcand = nullptr;// global lower bound M_lo per row
+  uint32_t* fb_flag = nullptr;        // device scratch flag OR'd if any row needs exact fallback
+  uint32_t* stats = nullptr;          // cert stats[6] incremented on fallback
+  cudaGraphConditionalHandle h_fb{};  // conditional handle for exact fallback
+  bool has_hfb = false;
+  bool fb_switch = false;             // false: If handle (0/1); true: Switch handle (0=skip, 1=r8, 2=r16)
+};
+
 // kLowRows, a batch graph's kMaxRows).
 void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const StepIn* in, const uint32_t* ctl,
             SampleOut* outs, int32_t* fb, uint32_t* counter, cudaStream_t s, SpecState* ss = nullptr,
-            int max_rows = kDecodeRows);
+            int max_rows = kDecodeRows, CertSample cert = {});
 
 // x [R][4][5120] = embed[tokens[r]] in every copy; pre_mix [R][4] = (1, 0, 0, 0).
 void embed(const bf16* table, const int* tokens, int R, bf16* x, float* pre_mix, cudaStream_t s);

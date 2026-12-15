@@ -1461,17 +1461,18 @@ class Server {
     add(f.de, e);
     ++f.slices;
     S->w = std::max(S->w, e.written);
-    if (e.fed > 0) {  // the history: the token it started from, and the samples fed after it
+    if (e.fed > 0 && e.why != kEndNumerical) {  // the history: the token it started from, and the samples fed after it
       S->hist.push_back(c.tokens[0]);
       S->hist.insert(S->hist.end(), samples.begin(), samples.begin() + std::max(0, e.fed - 1));
     }
     // a pause's last token may be a stop id (the control word ends the loop before it checks them)
-    return cancel || (e.why == kEndCancel && !pause) ? fe::kCancelled
-           : e.why == kEndStop || stop_id(f, f.out.back()) ? fe::kStop
-           : e.why == kEndContext                          ? fe::kContext
-           : (int)f.out.size() >= max_new                  ? fe::kLength
-           : pause                                         ? kPaused
-                                                           : kTurn;
+    return e.why == kEndNumerical                              ? fe::kError
+           : cancel || (e.why == kEndCancel && !pause)         ? fe::kCancelled
+           : e.why == kEndStop || (!f.out.empty() && stop_id(f, f.out.back())) ? fe::kStop
+           : e.why == kEndContext                              ? fe::kContext
+           : (int)f.out.size() >= max_new                      ? fe::kLength
+           : pause                                             ? kPaused
+                                                               : kTurn;
   }
 
   // The flights' run together, each in its own slot: a row of each per step (batch_loop), or with drafts
@@ -1572,17 +1573,18 @@ class Server {
       } else {
         S[k]->w = std::max(S[k]->w, e[k].pos0 + x.fed);
       }
-      if (x.fed > 0) {  // the history: the token it started from, and the samples fed after it
+      if (x.fed > 0 && x.why != kEndNumerical) {  // the history: the token it started from, and the samples fed after it
         S[k]->hist.push_back(e[k].token);
         S[k]->hist.insert(S[k]->hist.end(), samples[k].begin(), samples[k].begin() + std::max(0, x.fed - 1));
       }
       const int max_new = (int)f.rq.h.max_new_tokens;
-      why[k] = cancel[k] || x.why == kEndCancel                ? fe::kCancelled
-               : x.why == kEndStop || stop_id(f, f.out.back()) ? fe::kStop
-               : x.why == kEndContext                          ? fe::kContext
-               : (int)f.out.size() >= max_new                  ? fe::kLength
-               : x.why == kEndPause                            ? kPaused
-                                                               : kTurn;
+      why[k] = x.why == kEndNumerical                                          ? fe::kError
+               : cancel[k] || x.why == kEndCancel                              ? fe::kCancelled
+               : x.why == kEndStop || (!f.out.empty() && stop_id(f, f.out.back())) ? fe::kStop
+               : x.why == kEndContext                                          ? fe::kContext
+               : (int)f.out.size() >= max_new                                  ? fe::kLength
+               : x.why == kEndPause                                            ? kPaused
+                                                                               : kTurn;
       if (f.t_done > 0 && why[k] != f.why_done) {  // never: its DONE went out with the reason the run's end gives
         std::printf("serve: req %llu: DONE went out early with reason %u, the run ended it with %u\n",
                     (unsigned long long)f.rq.h.req_id, f.why_done, why[k]);
@@ -1645,13 +1647,14 @@ class Server {
   // requests held for the session go on.
   void finish(Flight& f, uint32_t why) {
     const fe::SubmitHeader& h = f.rq.h;
-    if (f.t_done <= 0) done(f.rq, why, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first);
+    const std::string err = why == fe::kError ? "numerical_corruption: invalid numerical state detected" : "";
+    if (f.t_done <= 0) done(f.rq, why, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first, err);
     Io::forget(f.rq);
     const double t_end = f.t_done > 0 ? f.t_done : now_s();  // DSGB10_END_EARLY: its DONE went out inside its run
     flying_.erase(h.session_id);
     const bool released = later_.erase(h.session_id) > 0;  // the front-end let it go meanwhile
     forget_evicted();
-    Session* S = (h.flags & fe::kFlagKeep) && !released ? find(h.session_id) : nullptr;
+    Session* S = (h.flags & fe::kFlagKeep) && !released && why != fe::kError ? find(h.session_id) : nullptr;
     if (S) thin(*S);
     const model::Model::StateInfo si = S ? m_.state_info(S->h) : model::Model::StateInfo{};
     const DecodeEnd* de = &f.de;

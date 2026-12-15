@@ -19,6 +19,7 @@ Over it the reply is {"ok": false, "code": "too_many_rows", "error"} and encodin
 """
 
 import argparse
+from collections import OrderedDict
 import hashlib
 import json
 import os
@@ -30,7 +31,6 @@ import sys
 import tempfile
 import threading
 import time
-from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -52,7 +52,6 @@ p.add_argument("--max-bytes", type=int, default=32 << 20)  # per fetched image
 p.add_argument("--max-video-bytes", type=int, default=128 << 20)
 p.add_argument("--video-timeout-s", type=float, default=60)
 p.add_argument("--idle-unload-s", type=float, default=0)   # 0: keep the weights resident
-p.add_argument("--encode-cache-mb", type=int, default=1024)  # in-memory LRU of encoded image rows; 0 disables
 a = p.parse_args()
 
 sys.path.insert(0, os.path.join(a.model, "inference"))
@@ -89,31 +88,10 @@ _model = None
 _lock = threading.Lock()
 _video_lock = threading.Lock()
 _last = time.time()
-# Encoded image rows (bf16 span bytes + header facts) by sha256 of the raw image bytes. Same raw
-# image -> same preprocessing and same ViT/aligner output, so a hit returns the identical bytes;
-# a miss runs measure/encode exactly as before. Bounded LRU; the bytes also count for --max-rows.
-_enc_cache = OrderedDict()
-_enc_cache_bytes = 0
 
 
 def log(*x):
     print(time.strftime("%H:%M:%S"), *x, flush=True)
-
-
-def cache_put(key, value):
-    global _enc_cache_bytes
-    limit = max(0, a.encode_cache_mb) * (1024 * 1024)
-    size = len(value["blob"])
-    if limit <= 0 or size > limit:
-        return
-    old = _enc_cache.pop(key, None)
-    if old is not None:
-        _enc_cache_bytes -= len(old["blob"])
-    _enc_cache[key] = value
-    _enc_cache_bytes += size
-    while _enc_cache_bytes > limit:
-        _, victim = _enc_cache.popitem(last=False)
-        _enc_cache_bytes -= len(victim["blob"])
 
 
 def load():
@@ -306,7 +284,44 @@ def row_limit(req):
     return limit
 
 
+# 1024 MiB (upstream 128): a 36 x 1024px conversation's rows are about 240 MiB.
+_CACHE_CAP_BYTES = int(os.environ.get("VISION_CACHE_MIB", "1024")) * (1 << 20)
+_CACHE_MAX_ENTRY = int(os.environ.get("VISION_CACHE_MAX_ENTRY_MIB", "16")) * (1 << 20)
+_embed_cache: "OrderedDict[bytes, tuple[int, tuple, bytes]]" = OrderedDict()
+_embed_cache_bytes = 0
+
+
+def _mem_avail_mib():
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) // 1024
+    except Exception:
+        pass
+    return 999999
+
+
+def _cache_put(digest: bytes, rows: int, grid: tuple, blob: bytes):
+    global _embed_cache_bytes
+    if _CACHE_CAP_BYTES <= 0 or len(blob) > _CACHE_MAX_ENTRY:
+        return
+    if _mem_avail_mib() < 4096:
+        _embed_cache.clear()
+        _embed_cache_bytes = 0
+        return
+    if digest in _embed_cache:
+        _embed_cache.move_to_end(digest)
+        return
+    while _embed_cache and _embed_cache_bytes + len(blob) > _CACHE_CAP_BYTES:
+        _, (_, _, old) = _embed_cache.popitem(last=False)
+        _embed_cache_bytes -= len(old)
+    _embed_cache[digest] = (rows, grid, blob)
+    _embed_cache_bytes += len(blob)
+
+
 def handle(req):
+    global _embed_cache_bytes
     recs = req.get("images") or []
     if not recs or len(recs) > a.max_images:
         raise ValueError("between 1 and %d images per request" % a.max_images)
@@ -316,20 +331,20 @@ def handle(req):
         for k, r in enumerate(recs, 1):
             t0 = time.time()
             raw = fetch(r)
-            digest = hashlib.sha256(raw).digest()
-            hit = _enc_cache.get(digest)
+            h = hashlib.sha256(raw).digest()
+            hit = _embed_cache.get(h) if _CACHE_CAP_BYTES > 0 else None
             if hit is not None:
-                rows = hit["rows"]
+                _embed_cache.move_to_end(h)
+                rows, g, blob = hit
                 total += rows
                 if total > limit:
                     raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
                                       % (limit, k, len(recs), total))
-                _enc_cache.move_to_end(digest)
-                blobs.append(hit["blob"])
-                ms = round(1e3 * (time.time() - t0), 1)
-                out.append({"rows": rows, "hash": int.from_bytes(digest[:8], "little"), "grid": hit["grid"],
-                            "ms": ms, "bytes": len(raw), "cached": True})
-                log(f"image {len(raw)} B -> {hit['grid'][2]}x{hit['grid'][3]} tokens ({rows} rows) in {ms:.0f} ms (cache hit)")
+                ms = 1e3 * (time.time() - t0)
+                blobs.append(blob)
+                out.append({"rows": rows, "hash": int.from_bytes(h[:8], "little"), "grid": g, "ms": round(ms, 1),
+                            "bytes": len(raw), "cached": True})
+                log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows) CACHED in {ms:.1f} ms")
                 continue
             patches, types, grid = measure(raw)
             total += types.numel()
@@ -340,11 +355,11 @@ def handle(req):
             assert span.shape[0] == types.numel(), (span.shape, types.numel())
             torch.cuda.synchronize()
             ms = 1e3 * (time.time() - t0)
-            blobs.append(span.view(torch.int16).cpu().numpy().tobytes())
-            item = {"rows": span.shape[0], "hash": int.from_bytes(digest[:8], "little"), "grid": g, "ms": round(ms, 1),
-                    "bytes": len(raw)}
-            out.append(item)
-            cache_put(digest, {"blob": blobs[-1], "rows": int(span.shape[0]), "grid": g})
+            blob = span.view(torch.int16).cpu().numpy().tobytes()
+            _cache_put(h, span.shape[0], g, blob)
+            blobs.append(blob)
+            out.append({"rows": span.shape[0], "hash": int.from_bytes(h[:8], "little"), "grid": g, "ms": round(ms, 1),
+                        "bytes": len(raw)})
             log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({span.shape[0]} rows) in {ms:.0f} ms")
     return out, b"".join(blobs)
 
@@ -399,14 +414,12 @@ class S(socketserver.ThreadingMixIn, socketserver.TCPServer):
 
 
 def unloader():
-    global _model, _enc_cache_bytes
+    global _model
     while a.idle_unload_s > 0:
         time.sleep(30)
         with _lock:
             if _model is not None and time.time() - _last > a.idle_unload_s:
                 _model = None
-                _enc_cache.clear()
-                _enc_cache_bytes = 0
                 torch.cuda.empty_cache()
                 log("idle: weights unloaded")
 

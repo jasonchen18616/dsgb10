@@ -96,12 +96,23 @@ __device__ __forceinline__ void st_release_sys_u32(uint32_t* p, uint32_t v) {
 
 ops::StepSamp samp_of(const Sampling& s) { return ops::StepSamp{s.seed, s.temperature, s.top_p, s.top_k, s.n_top}; }
 
+// Certified head eligibility per row: greedy (Mode 0), untruncated Gumbel-max (Mode 1), or truncated top-p on the
+// Gumbel path (Mode 2), all without top logprobs.
+__device__ __forceinline__ bool cert_row_ok(const ops::StepSamp& sp) {
+  if (sp.n_top > 0) return false;
+  if (!(sp.temperature > 0.f)) return true;  // Mode 0: greedy
+  const int top_k = sp.top_k > 0 ? (sp.top_k & (ops::kSampGumbel - 1)) : 0;
+  if (top_k > 0) return false;
+  if (sp.top_p >= 1.f) return true;  // Mode 1: untruncated Gumbel-max
+  return sp.top_k > 0 && (sp.top_k & ops::kSampGumbel) != 0;  // Mode 2: top-p on Gumbel path
+}
+
 // The step's input (as ops::step_in), a verify step's rows, tokens and positions from the spec state;
-// then the switch's value, the row count - 1.
-// stack4: cert_bodies > 0: the certified bodies follow the plain ones; a step takes them when every row's session is
-// greedy and asks no top logprobs (the sampler then needs the argmax alone).
+// then the body switch's value (rows - 1), the head switch's value (plain or certified), and fallback reset.
 __global__ void k_spec_in(const ops::StepIn* ring, uint32_t* counter, const ops::SpecState* ss, ops::StepIn* d,
-                          cudaGraphConditionalHandle h, int cert_bodies) {
+                          cudaGraphConditionalHandle h_body, cudaGraphConditionalHandle h_head,
+                          cudaGraphConditionalHandle h_fb, int cert_bodies, uint32_t* cert_active,
+                          uint32_t* cert_fb_flag) {
   constexpr int n = sizeof(ops::StepIn) / 4;
   static_assert(sizeof(ops::StepIn) % 4 == 0, "StepIn");
   const uint32_t slot = *counter % ops::kInSlots;
@@ -121,13 +132,15 @@ __global__ void k_spec_in(const ops::StepIn* ring, uint32_t* counter, const ops:
     int cv = 0;
     if (cert_bodies > 0) {
       bool ok = d->rows >= 1 && d->rows <= cert_bodies;
-      for (int r = 0; ok && r < d->rows; ++r) {
-        const ops::StepSamp& sp = d->samp[min(max(d->sess[r], 0), ops::kMaxSess - 1)];
-        ok = !(sp.temperature > 0.f) && sp.n_top <= 0;
-      }
+      for (int r = 0; ok && r < d->rows; ++r)
+        ok = cert_row_ok(d->samp[min(max(d->sess[r], 0), ops::kMaxSess - 1)]);
       if (ok) cv = cert_bodies;
+      if (cert_active) *cert_active = ok ? 1u : 0u;
+      if (cert_fb_flag) *cert_fb_flag = 0u;
+      cudaGraphSetConditional(h_fb, 0u);
     }
-    cudaGraphSetConditional(h, (unsigned)(d->rows - 1 + cv));
+    cudaGraphSetConditional(h_body, (unsigned)(d->rows - 1));
+    cudaGraphSetConditional(h_head, (unsigned)(d->rows - 1 + cv));
   }
 }
 
@@ -150,7 +163,7 @@ __global__ void k_spec_dyn(const ops::SpecState* ss, cudaGraphConditionalHandle 
 // After the draft pass: the drafts the next step verifies, by the gate (ops.h; at most max_drafts, its
 // rows below pos_end); then the step is published.
 __global__ void k_spec_next(const ops::StepIn* in, ops::SpecState* ss, const int* drafts, const float* surv,
-                            ops::SampleOut* outs, const float* cf) {
+                            ops::SampleOut* outs, const float* cf, const dspark::Cand2* gcand) {
   if (threadIdx.x != 0) return;
   ops::SampleOut& o = outs[in->step % ops::kOutSlots];
   const int P = ss->pos0 + ss->count;
@@ -176,9 +189,15 @@ __global__ void k_spec_next(const ops::StepIn* in, ops::SpecState* ss, const int
   o.next_rows = 1 + k;
   o.next_pos0 = P;
   for (int j = 0; j < kMaxRows; ++j) o.next_tok[j] = ss->next_tok[j];
-  for (int j = 0; j < ops::kDrafts; ++j) o.drafts[j] = drafts[j], o.survival[j] = surv[j];
+  for (int j = 0; j < ops::kDrafts; ++j) {
+    o.drafts[j] = drafts[j], o.survival[j] = surv[j];
+    if (gcand) {
+      o.draft_c1[j] = gcand[j].id1, o.draft_c2[j] = gcand[j].id2;
+      o.draft_v1[j] = gcand[j].v1, o.draft_v2[j] = gcand[j].v2;
+    }
+  }
   if (cf)
-    for (int j = 0; j < 16; ++j) o.cf[j] = cf[j];
+    for (int j = 0; j < 32; ++j) o.cf[j] = cf[j];
   __threadfence_system();
   st_release_sys_u32(&o.seq, in->step + 1);
 }
@@ -197,8 +216,9 @@ struct IfHandles {
 };
 __global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, const ops::SpecState* ss, ops::StepIn* d,
                                 int* row0, int* stab, int* bent, int* pstab, cudaGraphConditionalHandle hsw,
-                                IfHandles hif, cudaGraphConditionalHandle hpass, IfHandles hchk, int ndb, int xmask,
-                                int xbase, int cgm) {
+                                cudaGraphConditionalHandle h_head, cudaGraphConditionalHandle h_fb, IfHandles hif,
+                                cudaGraphConditionalHandle hpass, IfHandles hchk, int ndb, int xmask, int xbase,
+                                int cgm, int cert_b, int cert_base, uint32_t* cert_active, uint32_t* cert_fb_flag) {
   constexpr int n = sizeof(ops::StepIn) / 4;
   const uint32_t slot = *counter % ops::kInSlots;
   for (int i = threadIdx.x; i < n; i += blockDim.x)
@@ -231,11 +251,73 @@ __global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, cons
       for (int i = 0; i < body - kDecodeRows; ++i) j += (xmask >> i) & 1;
       body = xbase + j;
     }
+    int head_body = body;
+    if (cert_b > 0) {
+      bool ok = d->rows >= 1 && d->rows <= cert_b;
+      for (int r = 0; ok && r < d->rows; ++r)
+        ok = cert_row_ok(d->samp[min(max(d->sess[r], 0), ops::kMaxSess - 1)]);
+      if (ok) head_body = cert_base + d->rows - 1;
+      if (cert_active) *cert_active = ok ? 1u : 0u;
+      if (cert_fb_flag) *cert_fb_flag = 0u;
+      cudaGraphSetConditional(h_fb, 0u);
+    }
     cudaGraphSetConditional(hsw, (unsigned)body);
+    cudaGraphSetConditional(h_head, (unsigned)head_body);
     for (int k = 0; k < hif.n; ++k) cudaGraphSetConditional(hif.h[k], d->sess_on[k] ? 1u : 0u);
     cudaGraphSetConditional(hpass, (unsigned)(S - 1));
     for (int k = 0; k < hchk.n; ++k) cudaGraphSetConditional(hchk.h[k], d->sess_on[k] ? 1u : 0u);
   }
+}
+
+// Batched accept prep for spec_batch_graph (!copyt): updates bstart[k] for all active entries, compacts all
+// accepted rows into ab_src/pos/slot, populates the first chunk (8 or 16 rows), and drives h_acc_sw / h_acc_wh.
+__global__ void k_accept_batch_init(const ops::StepIn* in, const ops::SpecState* ss, const int* row0, int* bstart,
+                                    int* ab_src, int* ab_pos, int* ab_slot, int* ab_csrc, int* ab_cpos, int* ab_cslot,
+                                    int* ab_meta, cudaGraphConditionalHandle h_acc_sw,
+                                    cudaGraphConditionalHandle h_acc_wh) {
+  if (threadIdx.x != 0) return;
+  int N = 0;
+  for (int k = 0; k < ops::kMaxSess && k < in->nsess; ++k) {
+    if (!in->sess_on[k]) continue;
+    const int cnt = ss[k].count;
+    const int p0 = ss[k].pos0;
+    bstart[k] = p0 + cnt - 1;
+    const int r0 = row0[k];
+    const int sl = in->sess_slot[k];
+    for (int j = 0; j < cnt; ++j) {
+      ab_src[N] = r0 + j;
+      ab_pos[N] = p0 + j;
+      ab_slot[N] = sl;
+      ++N;
+    }
+  }
+  const int cap0 = N <= 8 ? 8 : 16;
+  const int c0 = min(N, cap0);
+  for (int i = 0; i < cap0; ++i) {
+    ab_csrc[i] = i < c0 ? ab_src[i] : 0;
+    ab_cpos[i] = i < c0 ? ab_pos[i] : -1;
+    ab_cslot[i] = i < c0 ? ab_slot[i] : 0;
+  }
+  ab_meta[0] = N;
+  ab_meta[1] = c0;
+  ab_meta[2] = c0;
+  cudaGraphSetConditional(h_acc_sw, N <= 8 ? 0u : 1u);
+  cudaGraphSetConditional(h_acc_wh, c0 < N ? 1u : 0u);
+}
+
+__global__ void k_accept_batch_next(const int* ab_src, const int* ab_pos, const int* ab_slot, int* ab_csrc,
+                                    int* ab_cpos, int* ab_cslot, int* ab_meta, cudaGraphConditionalHandle h_acc_wh) {
+  if (threadIdx.x != 0) return;
+  const int N = ab_meta[0], off = ab_meta[1];
+  const int c = min(16, N - off);
+  for (int i = 0; i < 16; ++i) {
+    ab_csrc[i] = i < c ? ab_src[off + i] : 0;
+    ab_cpos[i] = i < c ? ab_pos[off + i] : -1;
+    ab_cslot[i] = i < c ? ab_slot[off + i] : 0;
+  }
+  ab_meta[1] = off + c;
+  ab_meta[2] = c;
+  cudaGraphSetConditional(h_acc_wh, off + c < N ? 1u : 0u);
 }
 
 // After the draft pass over the entries: each entry k on, the drafts its rows of the next step verify,
@@ -248,14 +330,16 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
                                       const float* surv0, int surv_stride, ops::SampleOut* outs) {
   const int k = threadIdx.x;
   __shared__ int sn[ops::kMaxSess];
+  __shared__ int smaxk[ops::kMaxSess];
   __shared__ float ssv[ops::kMaxSess][ops::kDrafts];
   const bool on = k < ops::kMaxSess && k < in->nsess && in->sess_on[k];
   int n = 0;
+  int maxk = 0;
   if (on) {
     const float* surv = surv0 + k * surv_stride;
     const ops::SpecState& s = ss[k];
     const int P = s.pos0 + s.count;
-    const int maxk = min(min(ops::kDrafts, in->scap[k]), in->spos_end[k] - 1 - P);
+    maxk = max(0, min(min(ops::kDrafts, in->scap[k]), in->spos_end[k] - 1 - P));
     const float thresh = in->sthresh[k];
     if (in->gate == ops::kGateRatio) {
       float e = 1.f, best = 1.f / in->step_ms[0];
@@ -271,64 +355,127 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
     }
     for (int j = 0; j < ops::kDrafts; ++j) ssv[k][j] = surv[j];
   }
-  if (k < ops::kMaxSess) sn[k] = on ? n : -1;
+  if (k < ops::kMaxSess) {
+    sn[k] = on ? n : -1;
+    smaxk[k] = on ? maxk : -1;
+  }
   __syncthreads();
-  // night T2/T4: a row budget across the entries: while the rows exceed it, drop the draft with the least
-  // survival among the entries' last kept drafts (survival falls along a session's drafts, so this keeps the
-  // drafts with the most expected tokens). Ties: the higher entry. Every rank computes the same.
+  // Nonlinear global verification-row allocator for R <= kDecodeRows (C = 2..5 active sessions, DSGB10_BATCH_GLOBAL).
+  // Bypasses flat per-session agg_thresh pre-pruning and evaluates every feasible R in [C, min(rbudget, 16)] via exact
+  // survival-ordered prefix merging and quantized 64-bit arithmetic (bit-identical across all 4 ranks).
   if (k == 0 && in->rbudget > 0) {
-    int rows = 0;
+    int act_c = 0;
     for (int q = 0; q < ops::kMaxSess && q < in->nsess; ++q)
-      if (sn[q] >= 0) rows += 1 + sn[q];
-    while (rows > in->rbudget) {
-      int bq = -1;
-      float bv = 2.f;
+      if (smaxk[q] >= 0) ++act_c;
+    const int gmode = in->batch_global_r16;
+    if (gmode > 0 && act_c >= 2 && act_c <= 5 && in->rbudget <= kDecodeRows && in->batch_cost_us[act_c][act_c] > 0) {
+      uint32_t svq[ops::kMaxSess][ops::kDrafts];
+      int cur[ops::kMaxSess], keep[ops::kMaxSess];
+      for (int q = 0; q < ops::kMaxSess; ++q) {
+        cur[q] = keep[q] = (q < in->nsess && smaxk[q] >= 0) ? 0 : -1;
+        if (cur[q] == 0) {
+          for (int j = 0; j < ops::kDrafts; ++j) {
+            float v = ssv[q][j];
+            if (!(v > 0.f)) v = 0.f;
+            else if (v > 1.f) v = 1.f;
+            svq[q][j] = (uint32_t)llrintf(v * 1000000.f);
+          }
+        }
+      }
+      int rows = act_c;
+      const int rlim = min(in->rbudget, kDecodeRows);
+      uint64_t etok_q = (uint64_t)act_c * 1000000ULL;
+      uint64_t best_etok_q = etok_q;
+      uint32_t best_us = in->batch_cost_us[act_c][rows];
+      const uint64_t lam_q = (uint64_t)in->batch_lambda_q;
+      int64_t best_net = (int64_t)(etok_q * 1000ULL) - (int64_t)(lam_q * (uint64_t)best_us);
+      while (rows < rlim) {
+        int bq = -1;
+        uint32_t bsv = 0;
+        for (int q = 0; q < ops::kMaxSess && q < in->nsess; ++q) {
+          if (cur[q] >= 0 && cur[q] < smaxk[q]) {
+            const uint32_t v = svq[q][cur[q]];
+            if (bq < 0 || v > bsv) bsv = v, bq = q;  // deterministic tie-break: lower session index q wins
+          }
+        }
+        if (bq < 0) break;
+        ++cur[bq];
+        ++rows;
+        etok_q += (uint64_t)bsv;
+        const uint32_t cur_us = in->batch_cost_us[act_c][rows];
+        if (cur_us == 0) continue;
+        bool better = false;
+        if (gmode == 1) {
+          better = etok_q * (uint64_t)best_us > best_etok_q * (uint64_t)cur_us;
+        } else {
+          const int64_t net = (int64_t)(etok_q * 1000ULL) - (int64_t)(lam_q * (uint64_t)cur_us);
+          better = net > best_net;
+          if (better) best_net = net;
+        }
+        if (better) {
+          best_etok_q = etok_q;
+          best_us = cur_us;
+          for (int q = 0; q < ops::kMaxSess; ++q) keep[q] = cur[q];
+        }
+      }
+      for (int q = 0; q < ops::kMaxSess; ++q) sn[q] = keep[q];
+    } else {
+      // night T2/T4: a row budget across the entries: while the rows exceed it, drop the draft with the least
+      // survival among the entries' last kept drafts (survival falls along a session's drafts, so this keeps the
+      // drafts with the most expected tokens). Ties: the higher entry. Every rank computes the same.
+      int rows = 0;
       for (int q = 0; q < ops::kMaxSess && q < in->nsess; ++q)
-        if (sn[q] > 0 && ssv[q][sn[q] - 1] <= bv) bv = ssv[q][sn[q] - 1], bq = q;
-      if (bq < 0) break;
-      --sn[bq], --rows;
-    }
-    // wide64 (docs/wide64.md): past kDecodeRows rows the gate picks by expected tokens per ms (in->wcost's step
-    // model, by the bucket's rows). It trims the lowest-survival last drafts one at a time (drafts below wsmin go
-    // first, unconditionally) and keeps the best point of that order from the full step down to kDecodeRows rows,
-    // so a step goes wide only when its drafts pay for the wide body. Lossless: only which drafts are verified.
-    if (in->rbudget > kDecodeRows && rows > kDecodeRows) {
-      auto cost = [&](int R) {
-        return R <= kDecodeRows ? in->wcost[0] + in->wcost[1] * R
-                                : in->wcost[2] + in->wcost[3] * ops::spec_body_rows(R);
-      };
-      auto low = [&](float* v) {  // the entry whose last kept draft has the least survival (ties: the higher entry)
+        if (sn[q] >= 0) rows += 1 + sn[q];
+      while (rows > in->rbudget) {
         int bq = -1;
         float bv = 2.f;
         for (int q = 0; q < ops::kMaxSess && q < in->nsess; ++q)
           if (sn[q] > 0 && ssv[q][sn[q] - 1] <= bv) bv = ssv[q][sn[q] - 1], bq = q;
-        *v = bv;
-        return bq;
-      };
-      float etok = 0.f;  // expected tokens: each entry's bonus, plus the survival of every kept draft
-      for (int q = 0; q < ops::kMaxSess && q < in->nsess; ++q)
-        if (sn[q] >= 0) {
-          etok += 1.f;
-          for (int j = 0; j < sn[q]; ++j) etok += ssv[q][j];
-        }
-      for (float v; rows > kDecodeRows;) {  // drafts below wsmin never take a row past 16
-        const int q = low(&v);
-        if (q < 0 || v >= in->wsmin) break;
-        --sn[q], --rows, etok -= v;
+        if (bq < 0) break;
+        --sn[bq], --rows;
       }
-      int keep[ops::kMaxSess];
-      for (int q = 0; q < ops::kMaxSess; ++q) keep[q] = sn[q];
-      float best = etok / cost(rows);
-      for (float v; rows > kDecodeRows;) {
-        const int q = low(&v);
-        if (q < 0) break;
-        --sn[q], --rows, etok -= v;
-        if (etok / cost(rows) > best) {
-          best = etok / cost(rows);
-          for (int k2 = 0; k2 < ops::kMaxSess; ++k2) keep[k2] = sn[k2];
+      // wide64 (docs/wide64.md): past kDecodeRows rows the gate picks by expected tokens per ms (in->wcost's step
+      // model, by the bucket's rows). It trims the lowest-survival last drafts one at a time (drafts below wsmin go
+      // first, unconditionally) and keeps the best point of that order from the full step down to kDecodeRows rows,
+      // so a step goes wide only when its drafts pay for the wide body. Lossless: only which drafts are verified.
+      if (in->rbudget > kDecodeRows && rows > kDecodeRows) {
+        auto cost = [&](int R) {
+          return R <= kDecodeRows ? in->wcost[0] + in->wcost[1] * R
+                                  : in->wcost[2] + in->wcost[3] * ops::spec_body_rows(R);
+        };
+        auto low = [&](float* v) {  // the entry whose last kept draft has the least survival (ties: the higher entry)
+          int bq = -1;
+          float bv = 2.f;
+          for (int q = 0; q < ops::kMaxSess && q < in->nsess; ++q)
+            if (sn[q] > 0 && ssv[q][sn[q] - 1] <= bv) bv = ssv[q][sn[q] - 1], bq = q;
+          *v = bv;
+          return bq;
+        };
+        float etok = 0.f;  // expected tokens: each entry's bonus, plus the survival of every kept draft
+        for (int q = 0; q < ops::kMaxSess && q < in->nsess; ++q)
+          if (sn[q] >= 0) {
+            etok += 1.f;
+            for (int j = 0; j < sn[q]; ++j) etok += ssv[q][j];
+          }
+        for (float v; rows > kDecodeRows;) {  // drafts below wsmin never take a row past 16
+          const int q = low(&v);
+          if (q < 0 || v >= in->wsmin) break;
+          --sn[q], --rows, etok -= v;
         }
+        int keep[ops::kMaxSess];
+        for (int q = 0; q < ops::kMaxSess; ++q) keep[q] = sn[q];
+        float best = etok / cost(rows);
+        for (float v; rows > kDecodeRows;) {
+          const int q = low(&v);
+          if (q < 0) break;
+          --sn[q], --rows, etok -= v;
+          if (etok / cost(rows) > best) {
+            best = etok / cost(rows);
+            for (int k2 = 0; k2 < ops::kMaxSess; ++k2) keep[k2] = sn[k2];
+          }
+        }
+        for (int q = 0; q < ops::kMaxSess; ++q) sn[q] = keep[q];
       }
-      for (int q = 0; q < ops::kMaxSess; ++q) sn[q] = keep[q];
     }
   }
   __syncthreads();
@@ -584,6 +731,11 @@ class RingComm final : public dspark::Comm {
   }
   void all_gather(const dspark::GatherSeg* segs, int n, cudaStream_t s) override {
     if (n < 1 || n > kSegs) die("spec: all_gather of %d segments", n);
+    if (n == 1 && segs[0].rows == 1 && segs[0].width == segs[0].src_ld && segs[0].width == segs[0].dst_ld &&
+        (segs[0].width % 16 == 0)) {
+      comm::allgather(ch_, segs[0].src, segs[0].dst, segs[0].width, s);
+      return;
+    }
     GatherArgs a{};
     uint32_t off = 0;
     int words = 0;
@@ -612,6 +764,15 @@ class RingComm final : public dspark::Comm {
       ops::f32_to_bf16(f32_, reinterpret_cast<bf16*>(dst), (int)n, s);
     }
   }
+  bool all_reduce_hc(const void* src, bool f32, int rows, const uint16_t* res, const float* post,
+                     const float* comb, uint16_t* dst, uint16_t* sub, cudaStream_t s) override {
+    if (rows < 1 || rows > model::kMaxRows) return false;
+    const size_t bytes = (size_t)rows * dspark::kDim * (f32 ? 4 : 2);
+    if (bytes > ch_.cap) return false;
+    ops::allreduce_hc(ch_, src, f32, rows, reinterpret_cast<const bf16*>(res), post, comb, nullptr,
+                      reinterpret_cast<bf16*>(dst), nullptr, reinterpret_cast<bf16*>(sub), s);
+    return true;
+  }
   // argmax_rows takes rows in pairs: the second is the candidate after src, whose result lands in dst[1]
   // (the draft's next argmax overwrites it, or it is past the five)
   void argmax(const dspark::Cand* src, dspark::Cand* dst, cudaStream_t s) override {
@@ -622,6 +783,27 @@ class RingComm final : public dspark::Comm {
   void argmax_rows(const dspark::Cand* src, dspark::Cand* dst, int rows, cudaStream_t s) override {
     if (rows < 1 || rows % 2) die("spec: argmax_rows of %d candidates", rows);
     comm::argmax_rows(ch_, reinterpret_cast<const comm::ArgMax*>(src), reinterpret_cast<comm::ArgMax*>(dst), rows, s);
+  }
+  void argmax2(const dspark::Cand2* src, dspark::Cand2* dst, cudaStream_t s, dspark::Cand2* raw4 = nullptr) override {
+    static_assert(sizeof(dspark::Cand2) == sizeof(comm::ArgMax2), "Cand2");
+    comm::argmax2_rows(ch_, reinterpret_cast<const comm::ArgMax2*>(src), reinterpret_cast<comm::ArgMax2*>(dst), 1, s,
+                       reinterpret_cast<comm::ArgMax2*>(raw4));
+  }
+  void argmax2_rows(const dspark::Cand2* src, dspark::Cand2* dst, int rows, cudaStream_t s,
+                    dspark::Cand2* raw4 = nullptr) override {
+    if (rows < 1) die("spec: argmax2_rows of %d candidates", rows);
+    comm::argmax2_rows(ch_, reinterpret_cast<const comm::ArgMax2*>(src), reinterpret_cast<comm::ArgMax2*>(dst), rows, s,
+                       reinterpret_cast<comm::ArgMax2*>(raw4));
+  }
+  bool has_markov_pkt() const override { return true; }
+  bool markov_reduce_rows(const dspark::MarkovPkt* src, dspark::Cand2* cand_dst, float* cf_grec_dst, int cf_nd,
+                          int cf_step, int rows, cudaStream_t s) override {
+    static_assert(sizeof(dspark::MarkovPkt) == sizeof(comm::MarkovPkt), "MarkovPkt");
+    if (rows < 1) die("spec: markov_reduce_rows of %d candidates", rows);
+    comm::markov_reduce_rows(ch_, reinterpret_cast<const comm::MarkovPkt*>(src),
+                             reinterpret_cast<comm::ArgMax2*>(cand_dst), cf_grec_dst, cf_nd, cf_step, rows, kVocabPart,
+                             s);
+    return true;
   }
   // the draft pass's prefetch on the model's L2-prefetch stream (set_pf; without it, nothing)
   void set_pf(cudaStream_t side) {
@@ -666,6 +848,13 @@ Spec::~Spec() {
   cudaFree(bent);
   cudaFree(pstab);
   cudaFree(mism);
+  cudaFree(ab_src);
+  cudaFree(ab_pos);
+  cudaFree(ab_slot);
+  cudaFree(ab_csrc);
+  cudaFree(ab_cpos);
+  cudaFree(ab_cslot);
+  cudaFree(ab_meta);
   cudaFree(acc);
   cudaFree(clp);
   cudaFree(csave);
@@ -692,6 +881,9 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
   // in each draft, the same bits
   dspark::Weights dw = draft ? dspark::weights_from({draft, &wf}) : dspark::weights_from({&wf});
   float* hc_tmp = dalloc<float>((size_t)kMix * kHcDim);
+  double d_code_share = 0.0;
+  size_t d_code_bytes = 0;
+  static const bool d_sc_on = getenv("DSGB10_DSPARK_SC") && atoi(getenv("DSGB10_DSPARK_SC")) != 0;
   for (dspark::BlockW& b : dw.b) {
     for (int h = 0; h < 2; ++h) {
       float* all = dalloc<float>((size_t)kMix * kHcDim);
@@ -706,14 +898,31 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
     comm::allgather(ch, b.gate, g, (size_t)dspark::kExperts / kRanks * kDim * 2, st);
     b.gate_all = g;
     sp.whole.push_back(g);
+    if (d_sc_on) {
+      const size_t n13 = dsk::scale_code_words(dspark::kExperts, kInterPart, kDim / 32);
+      const size_t n2 = dsk::scale_code_words(dspark::kExperts, kDim, kInterPart / 32);
+      uint32_t* code = dalloc<uint32_t>(2 * n13 + n2);
+      int b1, b3, b2;
+      d_code_share += dsk::scale_code(b.moe.s1, dspark::kExperts, kInterPart, kDim / 32, code, &b1, st) / 3;
+      d_code_share += dsk::scale_code(b.moe.s3, dspark::kExperts, kInterPart, kDim / 32, code + n13, &b3, st) / 3;
+      d_code_share += dsk::scale_code(b.moe.s2, dspark::kExperts, kDim, kInterPart / 32, code + 2 * n13, &b2, st) / 3;
+      b.moe.c1 = {code, (uint32_t)b1 * 0x01010101u};
+      b.moe.c3 = {code + n13, (uint32_t)b3 * 0x01010101u};
+      b.moe.c2 = {code + 2 * n13, (uint32_t)b2 * 0x01010101u};
+      sp.whole.push_back(code);
+      d_code_bytes += (2 * n13 + n2) * 4;
+    }
   }
+  if (d_sc_on && rank == 0)
+    std::printf("dspark: the experts' scale codes, %.1f MiB: %.2f %% of their 32-scale groups coded\n",
+                d_code_bytes / 1048576.0, 100.0 * d_code_share / dspark::kBlocks);
   if (opt.draft_fp8 || opt.draft_head4) {
     uint8_t* q = dalloc<uint8_t>((size_t)dspark::kVocabRank * kDim);
     uint8_t* s = dalloc<uint8_t>((size_t)dspark::kVocabRank * kDim / 1024);
     dspark::head_fp8(dw.head, q, s, st);
     dw.head8 = q, dw.head8_s = s;
-    cert_setup(dw.head, q, s);  // stack4: the certified head's bounds (DSGB10_CERT), while the head is raw
-    if (opt.draft_head4) {  // the MXFP4 head from it, then the FP8 copy goes
+    static const bool force_head8 = getenv("DSGB10_DRAFT_HEAD8") && atoi(getenv("DSGB10_DRAFT_HEAD8")) != 0;
+    if (opt.draft_head4 && !force_head8) {  // the MXFP4 head from it, then the FP8 copy goes
       uint8_t* q4 = dalloc<uint8_t>((size_t)dspark::kVocabRank * kDim / 2);
       uint8_t* s4 = dalloc<uint8_t>((size_t)dspark::kVocabRank * kDim / 32);
       const long moved = dspark::head_fp4(q, s, q4, s4, st);
@@ -721,6 +930,7 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
         std::printf("draft head as MXFP4: %ld of %d groups under a scale above sim_fp4's (its e4m3 rounding)\n",
                     moved, dspark::kVocabRank * kDim / 32);
       dw.head4 = q4, dw.head4_s = s4;
+      cert_setup(dw.head, q, s, q4, s4);  // certified head bounds (FP8 + MXFP4), while head is still raw BF16
       // stack4: DSGB10_HEAD4_C1=1 keeps the FP8 copy for the batch passes (dspark.cu draft_batch_head): the MXFP4 head
       // then serves one-session drafts only, and steps of several sessions draft as without --draft-head4
       static const bool keep8 = getenv("DSGB10_HEAD4_C1") && atoi(getenv("DSGB10_HEAD4_C1")) != 0;
@@ -736,6 +946,7 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
       }
       sp.whole.push_back(q4), sp.whole.push_back(s4);
     } else {
+      cert_setup(dw.head, q, s);
       sp.whole.push_back(q), sp.whole.push_back(s);
     }
   }
@@ -852,6 +1063,22 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
       std::fprintf(stderr, "spec: coupled drafts for sessions on the Gumbel path (DSGB10_GCOUPLE): Td %.3g %.3g %.3g %.3g %.3g %.3g %.3g\n",
                    td[0], td[1], td[2], td[3], td[4], td[5], td[6]);
   }
+  if (in_d) sp.draft->set_samp(reinterpret_cast<const dspark::NoiseSamp*>(in_d->samp));
+  // Conditional exact-Gumbel top-2 draft switcher (DSGB10_TOP2=a95,b95,d95,a10,b10,d10; default off)
+  if (const char* e = getenv("DSGB10_TOP2"); e && *e && strcmp(e, "0") != 0 && strcmp(e, "off") != 0) {
+    dspark::Top2Cfg cfg{};
+    cfg.on = 1;
+    if (strcmp(e, "1") != 0) {
+      const int got = std::sscanf(e, "%f,%f,%f,%f,%f,%f", &cfg.a_p95, &cfg.b_p95, &cfg.dmax_p95, &cfg.a_p10, &cfg.b_p10,
+                                  &cfg.dmax_p10);
+      if (got != 6) die("spec: DSGB10_TOP2=%s (0, 1, or a95,b95,d95,a10,b10,d10)", e);
+    }
+    if (!in_d) die("spec: DSGB10_TOP2 before step input exists");
+    sp.draft->set_top2(reinterpret_cast<const dspark::NoiseSamp*>(in_d->samp), cfg);
+    if (rank == 0)
+      std::fprintf(stderr, "spec: exact-Gumbel top-2 draft switcher (DSGB10_TOP2): p95(%.2f,%.2f,%.2f) p10(%.2f,%.2f,%.2f)\n",
+                   cfg.a_p95, cfg.b_p95, cfg.dmax_p95, cfg.a_p10, cfg.b_p10, cfg.dmax_p10);
+  }
   static_assert(kDecodeRows <= dspark::kMaxHidden, "a batch spec step's rows fit the draft module's main_hidden tap");
   sp.mh = dalloc<uint16_t>((size_t)kMaxRows * dspark::kMainK);
   if (const char* e = getenv("DSGB10_MH_DUMP"); e && *e && rank == (getenv("DSGB10_MH_RANK") ? atoi(getenv("DSGB10_MH_RANK")) : 3))
@@ -867,6 +1094,13 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
   sp.bent = dalloc<int>(ops::kMaxSess);
   sp.pstab = dalloc<int>((size_t)ops::kMaxSess * ops::kDrafts);
   sp.mism = dalloc<unsigned>(1);
+  sp.ab_src = dalloc<int>(kMaxRows);
+  sp.ab_pos = dalloc<int>(kMaxRows);
+  sp.ab_slot = dalloc<int>(kMaxRows);
+  sp.ab_csrc = dalloc<int>(16);
+  sp.ab_cpos = dalloc<int>(16);
+  sp.ab_cslot = dalloc<int>(16);
+  sp.ab_meta = dalloc<int>(4);
   if (sp.bents >= 2) sp.draft->enable_batch();
   sp.copy = spec_copy_env() && sp.bents >= 2;  // copy drafts (spec.h)
   if (sp.copy) {
@@ -968,12 +1202,14 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
   const auto mode = cudaStreamCaptureModeThreadLocal;
   cudaGraph_t g, cap;
   CUDA_CHECK(cudaGraphCreate(&g, 0));
-  cudaGraphConditionalHandle h;
+  cudaGraphConditionalHandle h, h_head, h_fb{};
   CUDA_CHECK(cudaGraphConditionalHandleCreate(&h, g, 0, 0));
-  // the step's rows, and the switch's value
+  CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_head, g, 0, 0));
+  const int cert_bodies = cert.on && head_coded ? kMaxSessRows : 0;  // stack4 + neon (greedy + Gumbel + top-p)
+  if (cert_bodies > 0) CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_fb, g, 0, 0));
+  // the step's rows, and the body/head switches' values
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, nullptr, nullptr, 0, mode));
-  const int cert_bodies = cert.on && head_coded ? kMaxSessRows : 0;  // stack4
-  k_spec_in<<<1, 128, 0, st>>>(in_h, in_ctr, sp.ss, in_d, h, cert_bodies);
+  k_spec_in<<<1, 128, 0, st>>>(in_h, in_ctr, sp.ss, in_d, h, h_head, h_fb, cert_bodies, cert.active, cert.fb_flag);
   CUDA_CHECK(cudaGetLastError());
   cudaStreamCaptureStatus cs;
   const cudaGraphNode_t* deps = nullptr;
@@ -981,45 +1217,84 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
   CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
   const std::vector<cudaGraphNode_t> head(deps, deps + nd);
   CUDA_CHECK(cudaStreamEndCapture(st, &cap));
-  // the switch: body R - 1 runs R rows. One session's step has at most kMaxSessRows rows (next_in: a given
-  // step's, from serve's small turns of up to --small-rows; a verify step's 1 + kDrafts), so that many bodies,
-  // whatever kMaxRows (B4: the batch steps of several sessions have graphs of their own).
+  // 40-layer body switch (shared between plain and certified heads: saves ~0.24 GiB VRAM)
   constexpr int kBodies = kMaxSessRows;
   static_assert(kBodies <= ops::kLowRows && kBodies >= 1 + ops::kDrafts, "the spec switch's bodies");
   cudaGraphNodeParams cp{};
   cp.type = cudaGraphNodeTypeConditional;
   cp.conditional.handle = h;
   cp.conditional.type = cudaGraphCondTypeSwitch;
-  cp.conditional.size = kBodies + cert_bodies;
+  cp.conditional.size = kBodies;
   cudaGraphNode_t sw;
   CUDA_CHECK(cudaGraphAddNode(&sw, g, head.data(), nullptr, head.size(), &cp));
   mh_on = true;
-  for (int i = 0; i < kBodies + cert_bodies; ++i) {  // stack4: bodies kBodies.. are the certified ones of R = i - kBodies + 1
-    const int R = i % kBodies + 1;
-    cert_cap = i >= kBodies;
+  for (int i = 0; i < kBodies; ++i) {
     CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, cp.conditional.phGraph_out[i], nullptr, nullptr, 0, mode));
-    forward_rows(R, ctx, 0, nullptr, 0);
+    forward_body(i + 1, ctx, 0, nullptr, 0);
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
-    cert_cap = false;
   }
   mh_on = false;
-  size_t nodes = 0;
+  // LM head switch: 0..kBodies-1 plain head, kBodies..2*kBodies-1 certified head
+  cudaGraphNodeParams hp{};
+  hp.type = cudaGraphNodeTypeConditional;
+  hp.conditional.handle = h_head;
+  hp.conditional.type = cudaGraphCondTypeSwitch;
+  hp.conditional.size = kBodies + cert_bodies;
+  cudaGraphNode_t hsw_node;
+  CUDA_CHECK(cudaGraphAddNode(&hsw_node, g, &sw, nullptr, 1, &hp));
   for (int i = 0; i < kBodies + cert_bodies; ++i) {
+    const int R = i % kBodies + 1;
+    CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, hp.conditional.phGraph_out[i], nullptr, nullptr, 0, mode));
+    forward_head(R, i >= kBodies, 0, nullptr, 0);
+    CUDA_CHECK(cudaStreamEndCapture(st, &cap));
+  }
+  size_t nodes = 0;
+  for (int i = 0; i < kBodies; ++i) {
     size_t k = 0;
     CUDA_CHECK(cudaGraphGetNodes(cp.conditional.phGraph_out[i], nullptr, &k));
     nodes += k;
   }
+  for (int i = 0; i < kBodies + cert_bodies; ++i) {
+    size_t k = 0;
+    CUDA_CHECK(cudaGraphGetNodes(hp.conditional.phGraph_out[i], nullptr, &k));
+    nodes += k;
+  }
   sp.nodes = nodes;
-  // the verdicts (the sampler's grid of kLowRows blocks: the bodies hold at most that many rows), the draft
-  // module, the next step's rows, the publication
-  CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, &sw, nullptr, 1, mode));
-  ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, ops::kLowRows);
+  // the verdicts (with certified top-p tail check), optional exact fallback If node, then draft pass
+  CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, &hsw_node, nullptr, 1, mode));
+  ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, ops::kLowRows,
+              cert_bodies > 0 ? cert_sample_ctx(h_fb, true, false, dsk::kLowRows) : ops::CertSample{});
+  std::vector<cudaGraphNode_t> after_samp;
+  if (cert_bodies > 0) {
+    CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
+    after_samp.assign(deps, deps + nd);
+    CUDA_CHECK(cudaStreamEndCapture(st, &cap));
+    cudaGraphNodeParams fbp{};
+    fbp.type = cudaGraphNodeTypeConditional;
+    fbp.conditional.handle = h_fb;
+    fbp.conditional.type = cudaGraphCondTypeIf;
+    fbp.conditional.size = 1;
+    cudaGraphNode_t fbnode;
+    CUDA_CHECK(cudaGraphAddNode(&fbnode, g, after_samp.data(), nullptr, after_samp.size(), &fbp));
+    CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, fbp.conditional.phGraph_out[0], nullptr, nullptr, 0, mode));
+    static const bool reuse_hfin = !getenv("DSGB10_CERT_REUSE_HFIN") || atoi(getenv("DSGB10_CERT_REUSE_HFIN")) != 0;
+    if (reuse_hfin)
+      dsk::gemv_bf16x_masked(hfin, kMaxSessRows, this->head, kVocabPart, kDim, logits, chead, cert.mask, st, 1,
+                             &in_d->rows, false);
+    else
+      dsk::gemv_bf16x_norm_masked(yraw, norm_w, kNormEps, kMaxSessRows, this->head, kVocabPart, kDim, logits, chead,
+                                  cert.mask, st, 1, &in_d->rows, false);
+    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, ops::kLowRows);
+    CUDA_CHECK(cudaStreamEndCapture(st, &cap));
+    CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, &fbnode, nullptr, 1, mode));
+  }
   if (sp.mhd) k_mh_dump<<<kMaxSessRows, 256, 0, st>>>(sp.mh, in_d, sp.mhd);  // stack4: data collection
   // the step's session's windows (every entry of its slot table holds its slot)
   const int* slot = nunits > 1 ? in_d->slot : nullptr;
   sp.draft->accept(sp.mh, &sp.ss->count, &sp.ss->pos0, st, slot);
   static const int dynL = getenv("DSGB10_DRAFT_DYN") ? atoi(getenv("DSGB10_DRAFT_DYN")) : 0;
-  if (dynL > 0 && dspark::draft_rows() > dspark::kDraftModel) {  // blk7: a switch over two draft passes (5 rows / the long block)
+  static const int draft_lo = getenv("DSGB10_DRAFT_LO") ? atoi(getenv("DSGB10_DRAFT_LO")) : dspark::kDraftModel;
+  if (dynL > 0 && dspark::draft_rows() > draft_lo) {  // blk7: a switch over two draft passes (draft_lo / the long block)
     cudaGraphConditionalHandle hd;
     CUDA_CHECK(cudaGraphConditionalHandleCreate(&hd, g, 0, 0));
     k_spec_dyn<<<1, 32, 0, st>>>(sp.ss, hd, dynL);
@@ -1038,11 +1313,11 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
     CUDA_CHECK(cudaGraphAddNode(&dsw, g, dtail.data(), nullptr, dtail.size(), &dp));
     for (int b = 0; b < 2; ++b) {
       CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, dp.conditional.phGraph_out[b], nullptr, nullptr, 0, mode));
-      sp.draft->draft(&sp.ss->bonus, st, slot, b ? dspark::draft_rows() : dspark::kDraftModel);
+      sp.draft->draft(&sp.ss->bonus, st, slot, b ? dspark::draft_rows() : draft_lo);
       CUDA_CHECK(cudaStreamEndCapture(st, &cap));
     }
     CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, &dsw, nullptr, 1, mode));
-    if (rank == 0 && !sp.quiet) std::printf("spec: draft pass by step (DSGB10_DRAFT_DYN=%d): %d rows after %d accepted drafts, else %d\n", dynL, dspark::draft_rows(), dynL, dspark::kDraftModel);
+    if (rank == 0 && !sp.quiet) std::printf("spec: draft pass by step (DSGB10_DRAFT_DYN=%d): %d rows after %d accepted drafts, else %d\n", dynL, dspark::draft_rows(), dynL, draft_lo);
   } else {
     sp.draft->draft(&sp.ss->bonus, st, slot);
   }
@@ -1050,7 +1325,8 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
     sp.draft->probe(in_d->probe, st);
     k_probe_out<<<1, 128, 0, st>>>(in_d, sp.draft->probe_out(), out_h);
   }
-  k_spec_next<<<1, 32, 0, st>>>(in_d, sp.ss, sp.draft->tokens(), sp.draft->survival(), out_h, sp.draft->cf_raw());
+  k_spec_next<<<1, 32, 0, st>>>(in_d, sp.ss, sp.draft->tokens(), sp.draft->survival(), out_h, sp.draft->cf_raw(),
+                               sp.draft->gcand());
   CUDA_CHECK(cudaGetLastError());
   CUDA_CHECK(cudaStreamEndCapture(st, &cap));
   cudaGraphExec_t e;
@@ -1091,8 +1367,9 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
   const auto mode = cudaStreamCaptureModeThreadLocal;
   cudaGraph_t g, cap;
   CUDA_CHECK(cudaGraphCreate(&g, 0));
-  cudaGraphConditionalHandle hsw, hpass;
+  cudaGraphConditionalHandle hsw, h_head, h_fb{}, hpass;
   CUDA_CHECK(cudaGraphConditionalHandleCreate(&hsw, g, 0, 0));
+  CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_head, g, 0, 0));
   CUDA_CHECK(cudaGraphConditionalHandleCreate(&hpass, g, 0, 0));
   // DIAGNOSTICS (the batch graph's first instantiation failed on the ring, 2026-10-13): --bgraph-bodies N
   // captures N switch bodies only; --bgraph-noif runs the entries' accepts without if nodes (every entry's,
@@ -1109,45 +1386,66 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
   int xbodies = 0, xrows[ops::kNumWideBuckets] = {};
   for (int i = 0; i < ops::kNumWideBuckets; ++i)
     if ((xmask >> i) & 1) xrows[xbodies++] = ops::wide_bucket_rows(i);
+  const int cert_b = (cert.on && head_coded && !cg) ? std::min(pb, kDecodeRows) : 0;
+  const int cert_base = pb + xbodies;
+  if (cert_b > 0) CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_fb, g, 0, 0));
   const bool noif = opt.bgraph_noif, check = opt.bgraph_check;
+  const bool batch_acc = !copyt && !noif;  // neon: batched accept_batch() replaces 16 sequential If-node accepts
   IfHandles hif{}, hchk{};
-  hif.n = noif ? 0 : sp.bents;  // a handle per if node, no more: a handle no node uses is an error at instantiate
+  hif.n = (noif || batch_acc) ? 0 : sp.bents;  // a handle per if node, no more: a handle no node uses is an error at instantiate
   for (int k = 0; k < hif.n; ++k) CUDA_CHECK(cudaGraphConditionalHandleCreate(&hif.h[k], g, 0, 0));
   hchk.n = check ? sp.bents : 0;
   for (int k = 0; k < hchk.n; ++k) CUDA_CHECK(cudaGraphConditionalHandleCreate(&hchk.h[k], g, 0, 0));
-  // the step's rows, the switch's value, the ifs' and the passes' switch's
+  // the step's rows, the switches' values, the ifs' and the passes' switch's
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, nullptr, nullptr, 0, mode));
-  k_spec_in_batch<<<1, 128, 0, st>>>(in_h, in_ctr, sp.ss, in_d, sp.row0, sp.stab, sp.bent, sp.pstab, hsw, hif, hpass,
-                                     hchk, dspark::draft_rows_batch(), xmask, pb, cg ? 1 : 0);
+  k_spec_in_batch<<<1, 128, 0, st>>>(in_h, in_ctr, sp.ss, in_d, sp.row0, sp.stab, sp.bent, sp.pstab, hsw, h_head, h_fb,
+                                     hif, hpass, hchk, dspark::draft_rows_batch(), xmask, pb, cg ? 1 : 0, cert_b,
+                                     cert_base, cert.active, cert.fb_flag);
   CUDA_CHECK(cudaGetLastError());
   cudaStreamCaptureStatus cs;
   const cudaGraphNode_t* deps = nullptr;
   size_t nd = 0;
   CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
-  const std::vector<cudaGraphNode_t> head(deps, deps + nd);
+  const std::vector<cudaGraphNode_t> head_deps(deps, deps + nd);
   CUDA_CHECK(cudaStreamEndCapture(st, &cap));
-  // the switch: body R - 1 runs R rows (the one-session step's bodies, captured again)
+  // 40-layer body switch (shared between plain and certified heads)
   cudaGraphNodeParams cp{};
   cp.type = cudaGraphNodeTypeConditional;
   cp.conditional.handle = hsw;
   cp.conditional.type = cudaGraphCondTypeSwitch;
   cp.conditional.size = pb + xbodies;
   cudaGraphNode_t sw;
-  CUDA_CHECK(cudaGraphAddNode(&sw, g, head.data(), nullptr, head.size(), &cp));
+  CUDA_CHECK(cudaGraphAddNode(&sw, g, head_deps.data(), nullptr, head_deps.size(), &cp));
   mh_on = true;
-  for (int b = 0; b < pb + xbodies; ++b) {  // body b: b + 1 rows, or a wide bucket's rows (pad rows past the step's)
+  for (int b = 0; b < pb + xbodies; ++b) {
     const int R = b >= pb ? xrows[b - pb] : b < kDecodeRows ? b + 1 : ops::wide_bucket_rows(b - kDecodeRows);
     CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, cp.conditional.phGraph_out[b], nullptr, nullptr, 0, mode));
     g_xbody = b >= pb;  // copy drafts: the exact wide kernels in these bodies only (norm_nt)
     g_ctail = copyt;
-    forward_rows(R, ctx, 0, nullptr, 0);
+    forward_body(R, ctx, 0, nullptr, 0);
     g_xbody = false, g_ctail = false;
-    // the verdicts, per entry: the sampler's grid by the body's rows (16 rows: the launch of before wide64)
-    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss,
-                R > kDecodeRows ? kMaxRows : kDecodeRows);
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
   }
   mh_on = false;
+  // LM head + sample switch: 0..pb+xbodies-1 plain/wide, cert_base..cert_base+cert_b-1 certified R=1..16
+  cudaGraphNodeParams hp{};
+  hp.type = cudaGraphNodeTypeConditional;
+  hp.conditional.handle = h_head;
+  hp.conditional.type = cudaGraphCondTypeSwitch;
+  hp.conditional.size = pb + xbodies + cert_b;
+  cudaGraphNode_t hsw_node;
+  CUDA_CHECK(cudaGraphAddNode(&hsw_node, g, &sw, nullptr, 1, &hp));
+  for (int b = 0; b < pb + xbodies + cert_b; ++b) {
+    const bool is_cert = b >= cert_base;
+    const int R = is_cert ? (b - cert_base + 1)
+                          : (b >= pb ? xrows[b - pb] : b < kDecodeRows ? b + 1 : ops::wide_bucket_rows(b - kDecodeRows));
+    CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, hp.conditional.phGraph_out[b], nullptr, nullptr, 0, mode));
+    forward_head(R, is_cert, 0, nullptr, 0);
+    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss,
+                R > kDecodeRows ? kMaxRows : kDecodeRows,
+                is_cert ? cert_sample_ctx(h_fb, true, true, R) : ops::CertSample{});
+    CUDA_CHECK(cudaStreamEndCapture(st, &cap));
+  }
   size_t nodes = 0;
   if (xbodies && rank == 0 && gmap.empty()) {
     std::fprintf(stderr, "model: DSGB10_EXACT_SOLO=%d: %d exact bodies (", xmask, xbodies);
@@ -1160,10 +1458,45 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     CUDA_CHECK(cudaGraphGetNodes(cp.conditional.phGraph_out[b], nullptr, &k));
     nodes += k;
   }
-  CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, &sw, nullptr, 1, mode));
-  CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
-  std::vector<cudaGraphNode_t> tail(deps, deps + nd);
-  CUDA_CHECK(cudaStreamEndCapture(st, &cap));
+  for (int b = 0; b < pb + xbodies + cert_b; ++b) {
+    size_t k = 0;
+    CUDA_CHECK(cudaGraphGetNodes(hp.conditional.phGraph_out[b], nullptr, &k));
+    nodes += k;
+  }
+  std::vector<cudaGraphNode_t> tail(1, hsw_node);
+  // Certified top-p fallback switch (0: skip, 1: R<=8 masked invert, 2: R=9..16 masked invert)
+  if (cert_b > 0) {
+    cudaGraphNodeParams fbp{};
+    fbp.type = cudaGraphNodeTypeConditional;
+    fbp.conditional.handle = h_fb;
+    fbp.conditional.type = cudaGraphCondTypeSwitch;
+    fbp.conditional.size = 3;
+    cudaGraphNode_t fbnode;
+    CUDA_CHECK(cudaGraphAddNode(&fbnode, g, tail.data(), nullptr, tail.size(), &fbp));
+    // branch 0: empty (fast path)
+    static const bool reuse_hfin = !getenv("DSGB10_CERT_REUSE_HFIN") || atoi(getenv("DSGB10_CERT_REUSE_HFIN")) != 0;
+    // branch 1: R <= 8 exact fallback
+    CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, fbp.conditional.phGraph_out[1], nullptr, nullptr, 0, mode));
+    if (reuse_hfin)
+      dsk::gemv_bf16x_masked(hfin, dsk::kLowRows, head, kVocabPart, kDim, logits, chead, cert.mask, st, 1, &in_d->rows,
+                             false);
+    else
+      dsk::gemv_bf16x_norm_masked(yraw, norm_w, kNormEps, dsk::kLowRows, head, kVocabPart, kDim, logits, chead, cert.mask,
+                                  st, 1, &in_d->rows, false);
+    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, kDecodeRows);
+    CUDA_CHECK(cudaStreamEndCapture(st, &cap));
+    // branch 2: R = 9..16 exact fallback
+    CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, fbp.conditional.phGraph_out[2], nullptr, nullptr, 0, mode));
+    if (reuse_hfin)
+      dsk::gemv_bf16x_masked(hfin, kDecodeRows, head, kVocabPart, kDim, logits, chead, cert.mask, st, 1, &in_d->rows,
+                             true);
+    else
+      dsk::gemv_bf16x_norm_masked(yraw, norm_w, kNormEps, kDecodeRows, head, kVocabPart, kDim, logits, chead, cert.mask,
+                                  st, 1, &in_d->rows, true);
+    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, kDecodeRows);
+    CUDA_CHECK(cudaStreamEndCapture(st, &cap));
+    tail.assign(1, fbnode);
+  }
   // copy drafts (spec.h): the entries' accepts and the loop's first chunk; a wide step's carries
   cudaGraphConditionalHandle hw{};
   if (copyt) {
@@ -1181,9 +1514,56 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     tail.assign(deps, deps + nd);
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
   }
-  // the entries' accepts, each under its if: entry k's final rows from its row0 into its slot's windows,
-  // its anchor into the draft module's batch_start()[k] (what the pass reads)
+  // the entries' accepts: batched (1 pass for <=16 accepted rows) when !copyt && !noif, else per-entry If nodes
   std::vector<cudaGraph_t> ifbody;
+  if (batch_acc) {
+    cudaGraphConditionalHandle h_acc_sw, h_acc_wh;
+    CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_acc_sw, g, 0, 0));
+    CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_acc_wh, g, 0, 0));
+    CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, tail.data(), nullptr, tail.size(), mode));
+    k_accept_batch_init<<<1, 32, 0, st>>>(in_d, sp.ss, sp.row0, sp.draft->batch_start(), sp.ab_src, sp.ab_pos,
+                                          sp.ab_slot, sp.ab_csrc, sp.ab_cpos, sp.ab_cslot, sp.ab_meta, h_acc_sw,
+                                          h_acc_wh);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
+    tail.assign(deps, deps + nd);
+    CUDA_CHECK(cudaStreamEndCapture(st, &cap));
+    // First chunk: Switch(0: 8 rows when N<=8, 1: 16 rows when N>8)
+    cudaGraphNodeParams ap{};
+    ap.type = cudaGraphNodeTypeConditional;
+    ap.conditional.handle = h_acc_sw;
+    ap.conditional.type = cudaGraphCondTypeSwitch;
+    ap.conditional.size = 2;
+    cudaGraphNode_t asw;
+    CUDA_CHECK(cudaGraphAddNode(&asw, g, tail.data(), nullptr, tail.size(), &ap));
+    for (int m = 0; m < 2; ++m) {
+      CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, ap.conditional.phGraph_out[m], nullptr, nullptr, 0, mode));
+      sp.draft->accept_batch(sp.mh, sp.ab_csrc, sp.ab_cpos, sp.ab_cslot, sp.ab_meta + 2, m == 0 ? 8 : 16, st);
+      CUDA_CHECK(cudaStreamEndCapture(st, &cap));
+      size_t kn = 0;
+      CUDA_CHECK(cudaGraphGetNodes(ap.conditional.phGraph_out[m], nullptr, &kn));
+      nodes += kn;
+    }
+    tail.assign(1, asw);
+    // Remaining chunks (only when N > 16, i.e., wide C=8/C=16 steps)
+    cudaGraphNodeParams awp{};
+    awp.type = cudaGraphNodeTypeConditional;
+    awp.conditional.handle = h_acc_wh;
+    awp.conditional.type = cudaGraphCondTypeWhile;
+    awp.conditional.size = 1;
+    cudaGraphNode_t awn;
+    CUDA_CHECK(cudaGraphAddNode(&awn, g, tail.data(), nullptr, tail.size(), &awp));
+    CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, awp.conditional.phGraph_out[0], nullptr, nullptr, 0, mode));
+    k_accept_batch_next<<<1, 32, 0, st>>>(sp.ab_src, sp.ab_pos, sp.ab_slot, sp.ab_csrc, sp.ab_cpos, sp.ab_cslot,
+                                          sp.ab_meta, h_acc_wh);
+    CUDA_CHECK(cudaGetLastError());
+    sp.draft->accept_batch(sp.mh, sp.ab_csrc, sp.ab_cpos, sp.ab_cslot, sp.ab_meta + 2, 16, st);
+    CUDA_CHECK(cudaStreamEndCapture(st, &cap));
+    size_t kn = 0;
+    CUDA_CHECK(cudaGraphGetNodes(awp.conditional.phGraph_out[0], nullptr, &kn));
+    nodes += kn;
+    tail.assign(1, awn);
+  } else {
   for (int k = 0; k < sp.bents; ++k) {
     cudaGraph_t body = nullptr;
     cudaGraphNode_t node = nullptr;
@@ -1217,6 +1597,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
       tail.assign(deps, deps + nd);
       CUDA_CHECK(cudaStreamEndCapture(st, &cap));
     }
+  }
   }
   // copy drafts: the loop over the final rows before the entries' last kMaxAcc, a chunk an iteration
   if (copyt) {
@@ -1490,6 +1871,9 @@ void Model::Impl::spec_fill_batch(ops::StepIn& in, int mode, const SpecBatch& b)
     std::copy(b.copy, b.copy + ops::kCopyWin, in.copy);
     std::copy(b.copy_tok, b.copy_tok + ops::kCopyTok, in.copy_tok);
   }
+  in.batch_global_r16 = b.global_r16;
+  in.batch_lambda_q = b.lambda_q;
+  std::memcpy(in.batch_cost_us, b.cost_us, sizeof(in.batch_cost_us));
 }
 
 // The checks a batch spec step needs (every rank passes the same): the entries on, each in a slot of its

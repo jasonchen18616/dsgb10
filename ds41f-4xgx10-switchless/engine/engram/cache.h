@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -129,15 +130,22 @@ class ClockIndex {
   }
   size_t slots() const { return cap_; }
 
-  // The slot holding `key`, marked referenced, or kNoSlot.
-  uint32_t find(uint64_t key) {
+  // The slot holding `key`, marked referenced (1-bit or 2-bit phase-aware CLOCK), or kNoSlot.
+  uint32_t find(uint64_t key, bool decode = true) {
     if (!cap_) return kNoSlot;
     const uint32_t s = table_.find(key, [this](uint32_t i) { return keys_[i]; });
-    if (s != kNoSlot) ref_[s] = 1;
+    if (s != kNoSlot) {
+      if (clock_bits_ >= 2) {
+        const uint8_t lim = decode ? 3u : 2u;
+        if (ref_[s] < lim) ++ref_[s];
+      } else {
+        ref_[s] = 1;
+      }
+    }
     return s;
   }
   // A slot for a new key (evicting by CLOCK if full); `evicted` says whether a row was dropped.
-  uint32_t insert(uint64_t key, bool* evicted) {
+  uint32_t insert(uint64_t key, bool* evicted, bool decode = false) {
     *evicted = false;
     if (!cap_) return kNoSlot;
     uint32_t s;
@@ -146,7 +154,7 @@ class ClockIndex {
       hand_ = hand_ + 1 == cap_ ? 0 : hand_ + 1;
       if (keys_[s] == kNoKey) break;
       if (ref_[s]) {
-        ref_[s] = 0;
+        ref_[s] = clock_bits_ >= 2 ? uint8_t(ref_[s] - 1) : 0;
         continue;
       }
       table_.erase(keys_[s], [this](uint32_t i) { return keys_[i]; });
@@ -154,7 +162,7 @@ class ClockIndex {
       break;
     }
     keys_[s] = key;
-    ref_[s] = 0;
+    ref_[s] = (clock_bits_ >= 2 && decode) ? 1 : 0;
     table_.insert(key, s);
     return s;
   }
@@ -163,6 +171,10 @@ class ClockIndex {
   size_t cap_ = 0, hand_ = 0;
   uint64_t* keys_ = nullptr;
   uint8_t* ref_ = nullptr;
+  int clock_bits_ = [] {
+    const char* e = std::getenv("DSGB10_CLOCK_BITS");
+    return e ? std::atoi(e) : 2;
+  }();
   SlotTable table_;
 };
 

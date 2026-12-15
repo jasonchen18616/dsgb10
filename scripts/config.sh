@@ -65,8 +65,8 @@ fi
 : "${OEA:=off}"                       # off = strictly lossless multi-user MoE; set 4,12,9 for +15-16% c16 tok/s
 : "${END_EARLY:=1}"                 # 1 = send DONE on the step a request finishes (DSGB10_END_EARLY=1, lossless)
 : "${COPY_DRAFTS:=1}"
-: "${GSAMPLE:=1}"
-: "${GCOUPLE:=0.8}"
+: "${GSAMPLE:=2}"
+: "${GCOUPLE:=0}"
 : "${CF_MLP_FILE:=~/cfmlp_cml.bin}"
 : "${ENGINE_EXTRA_ARGS:=}"
 : "${FRONT_EXTRA_ARGS:=}"

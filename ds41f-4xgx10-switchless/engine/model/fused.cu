@@ -320,6 +320,22 @@ __global__ void __launch_bounds__(kWideThreads)
       if (t < 25) reinterpret_cast<float*>(sb + moff)[rb * kMixStride + t] = chunk_sum(chunks, nchunks, R, rb, t);
   comm::post_grid(ch, s, (uint32_t)(moff + (kMixes ? (size_t)R * kMixStride * 4 : 0)));
   launch_dependents();
+  // Preload the first iteration's residual stream (and mixes when !kMixes) while RDMA packets are in flight.
+  const int i0 = t - 32;
+  const bool has0 = i0 >= 0 && i0 < nitems;
+  Vec xin0[kHc];
+  float po0[kHc], pr0[kHc], cb0[kHc * kHc];
+  if (has0) {
+    const int r0 = i0 / kItems, d00 = blockIdx.x * kArCols + (i0 % kItems) * N;
+#pragma unroll
+    for (int c = 0; c < kHc; ++c) xin0[c] = *reinterpret_cast<const Vec*>(res + (size_t)r0 * kHcDim + (size_t)c * kDim + d00);
+    if constexpr (!kMixes) {
+#pragma unroll
+      for (int j = 0; j < kHc; ++j) po0[j] = post[r0 * kHc + j], pr0[j] = yraw ? pre[r0 * kHc + j] : 0.f;
+#pragma unroll
+      for (int j = 0; j < kHc * kHc; ++j) cb0[j] = comb[r0 * kHc * kHc + j];
+    }
+  }
   if constexpr (kMixes) {
     comm::wait_all(ch, s, [&] {
       for (int w = warp; w < R; w += kNW) {
@@ -346,13 +362,23 @@ __global__ void __launch_bounds__(kWideThreads)
     const size_t off = ((size_t)r * kDim + d0) * ES;
     Vec xin[kHc];
     float po[kHc], pr[kHc], cb[kHc * kHc];
+    if (i == i0) {
 #pragma unroll
-    for (int c = 0; c < kHc; ++c) xin[c] = *reinterpret_cast<const Vec*>(res + (size_t)r * kHcDim + (size_t)c * kDim + d0);
+      for (int c = 0; c < kHc; ++c) xin[c] = xin0[c];
+    } else {
+#pragma unroll
+      for (int c = 0; c < kHc; ++c) xin[c] = *reinterpret_cast<const Vec*>(res + (size_t)r * kHcDim + (size_t)c * kDim + d0);
+    }
     if (kMixes) {
 #pragma unroll
       for (int j = 0; j < kHc; ++j) po[j] = __ldcg(post + r * kHc + j), pr[j] = __ldcg(pre + r * kHc + j);
 #pragma unroll
       for (int j = 0; j < kHc * kHc; ++j) cb[j] = __ldcg(comb + r * kHc * kHc + j);
+    } else if (i == i0) {
+#pragma unroll
+      for (int j = 0; j < kHc; ++j) po[j] = po0[j], pr[j] = pr0[j];
+#pragma unroll
+      for (int j = 0; j < kHc * kHc; ++j) cb[j] = cb0[j];
     } else {
 #pragma unroll
       for (int j = 0; j < kHc; ++j) po[j] = post[r * kHc + j], pr[j] = yraw ? pre[r * kHc + j] : 0.f;

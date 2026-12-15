@@ -48,6 +48,10 @@ struct Spec {
   int* bent = nullptr;   // device [kMaxSess]: the entries on, in order (spec_batch_passes)
   int* pstab = nullptr;  // device [kMaxSess][ops::kDrafts]: the passes' slot tables, by the entries on
   unsigned* mism = nullptr;  // device: --bgraph-check's count of words a pass's drafts differ from draft()'s
+  // neon: batched accept metadata for spec_batch_graph (!copyt): compacts all active entries' accepted rows
+  int *ab_src = nullptr, *ab_pos = nullptr, *ab_slot = nullptr;      // [kMaxRows]
+  int *ab_csrc = nullptr, *ab_cpos = nullptr, *ab_cslot = nullptr;   // [16] current chunk
+  int* ab_meta = nullptr;                                             // [4]: total_n, next_off, chunk_cnt, pad
   // Copy drafts (DSGB10_COPY, ops.h CopyWin; the batch graph only, and only when on at its capture): an entry's
   // rows may then pass kSessTok, so its final rows go to the draft module's windows dspark::kMaxAcc at a time (acc:
   // each entry's accept under its if, its last kMaxAcc final rows; clp: the loop over the ones before them), and a

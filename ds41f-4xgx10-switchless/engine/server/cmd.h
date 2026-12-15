@@ -99,13 +99,13 @@ struct Cmd {
   int32_t spec = 0;
   int32_t spec_drafts = 5;   // drafts verified per step, at most
   float spec_thresh = -1.f;  // verify d_j while survival[j - 1] >= this; < 0: lambda * dC (SpecRate)
-  float spec_cost[3] = {19.4f, 3.6f, 3.3f};  // ms: a step of one row, each further row (dC), a draft pass
+  float spec_cost[3] = {16.4f, 2.9f, 2.9f};  // ms: a step of one row (19.3 = 16.4+2.9), each further row (2.9), draft pass
   int32_t spec_force = -1;   // kCmdRows: draft from this token, not the sampled one (teacher-forced checks)
   int32_t spec_probe[model::ops::kDrafts] = {-1, -1, -1, -1, -1, -1, -1};  // kCmdRows, EXPERIMENT: SpecCfg::probe
   // the gate (model::ops kGate*): kGateThresh uses spec_thresh / spec_cost, the others spec_row_ms, the
   // ms of a step verifying 0..5 drafts with its draft pass (measured at 1k of context, docs/engine.md)
   int32_t spec_gate = model::ops::kGateThresh;
-  float spec_row_ms[model::ops::kDrafts + 1] = {21.10f, 25.38f, 29.26f, 32.76f, 35.61f, 38.70f, 41.70f, 44.70f};
+  float spec_row_ms[model::ops::kDrafts + 1] = {18.80f, 21.90f, 25.00f, 27.60f, 30.80f, 33.10f, 35.80f, 38.20f};
   // kCmdDecode: the drafts' rate (SpecRate) to start from: a request decoded in slices goes on with the
   // last slice's (DecodeEnd::spec_tok, spec_ms)
   double spec_tok = 1, spec_ms = 0;
@@ -145,7 +145,7 @@ uint64_t run_rows(model::Model& m, const Cmd& c);
 // before it ends with its rows left to the device. Stops act per token: what follows a stop token in
 // its step is dropped.
 // kEndSwitch: inside decode_loop only (copy drafts: the request goes on in the other kind of step)
-enum : uint32_t { kEndStop, kEndLength, kEndCancel, kEndContext, kEndPause, kEndSwitch };
+enum : uint32_t { kEndStop, kEndLength, kEndCancel, kEndContext, kEndPause, kEndSwitch, kEndNumerical };
 struct DecodeEnd {
   int sampled = 0;     // tokens sampled: tok_1 .. tok_sampled
   int fed = 0;         // positions pos0 .. pos0 + fed - 1 hold the KV of tok_0 .. tok_{fed-1} now

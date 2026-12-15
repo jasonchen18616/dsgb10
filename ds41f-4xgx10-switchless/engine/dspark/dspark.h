@@ -107,6 +107,7 @@ long head_fp4(const uint8_t* head8, const uint8_t* head8_s, uint8_t* q, uint8_t*
 // stack4 (the certified head): per vocabulary row n of the slice, acc[3n .. 3n + 2] += the sums over k of
 // (w - w8)^2, w^2 and w8^2 (w the bf16 head, w8 the FP8 copy's value): acc [3 * kVocabRank] doubles, zeroed by the caller.
 void head_fp8_bound(const uint8_t* head, const uint8_t* q, const uint8_t* s, double* acc, cudaStream_t st);
+void head_fp4_bound(const uint8_t* head, const uint8_t* q4, const uint8_t* s4, double* acc, cudaStream_t st);
 // Weights::markov8 from the bf16 Markov head slice (L2 tiles): sim_fp8_l2's values (e4m3 under a power-of-two
 // scale per 32x32 block, amax / 448 rounded up), each group of 8 rows as markov_kernel's lanes read it ([4]
 // [32 lanes][16 B]: lane l's piece p, row l / 4's k = 64p + 8(l % 4) + i, then 64p + 32 + 8(l % 4) + i,
@@ -156,6 +157,30 @@ struct Cand {
   float v;
   int id;
 };
+// Top-2 distinct (score, id) candidates across all 4 ranks (16 bytes = 1 uint4, 16-byte aligned).
+struct alignas(16) Cand2 {
+  float v1, v2;
+  int id1, id2;
+};
+// 16-byte fused Markov packet: local top-2 logits, local sum exp(v - v1), packed 15-bit local IDs + validity bits.
+struct alignas(16) MarkovPkt {
+  float v1, v2, sumexp;
+  uint32_t packed;
+};
+static_assert(sizeof(MarkovPkt) == 16 && alignof(MarkovPkt) == 16 && kVocabRank <= 32768, "MarkovPkt");
+// Conditional exact-Gumbel top-2 draft switcher (DSGB10_TOP2): evaluates shared Gumbel noise ONLY on (id1, id2).
+// Switches id1 -> id2 iff d = v1 - v2 < dmax and G(id2) - G(id1) > (a * d + b) / T.
+struct Top2Cfg {
+  int on = 0;
+  float a_p95 = 1.6f, b_p95 = 0.8f, dmax_p95 = 2.0f;
+  float a_p10 = 1.3f, b_p10 = 0.2f, dmax_p10 = 3.0f;
+};
+// Gumbel-aware residual hazard calibrator applied on top of cfmlp_cml.bin for coupled T > 0 sessions.
+struct CfRes {
+  int on = 0;
+  float w_lg = 1.f, w_gm = 0.f, w_loggm = 0.f, w_gap = 0.f, w_gaps = 0.f, w_mode = 0.f, w_pgap = 0.f;
+  float b[kDraft] = {};
+};
 // Several matrices gathered in one collective: every rank's rows of src (width bytes each) side by side in rank
 // order, dst + r * dst_ld + q * width <- rank q's src + r * src_ld (bytes; rows of the same r on every rank).
 struct GatherSeg {
@@ -175,12 +200,27 @@ class Comm {
   virtual void all_gather(const GatherSeg* segs, int n, cudaStream_t s) = 0;
   // dst [n] = bf16(the fp32 sum over the ranks of src [n], in rank order); src bf16 (f32 false) or fp32 partials
   virtual void all_reduce(const void* src, bool f32, uint16_t* dst, size_t n, cudaStream_t s) = 0;
+  // Optional fused all_reduce + attn::hc_post: returns true if executed (dst [rows][4][kDim], optional sub [rows][kDim]).
+  virtual bool all_reduce_hc(const void* src, bool f32, int rows, const uint16_t* res, const float* post,
+                             const float* comb, uint16_t* dst, uint16_t* sub, cudaStream_t s) {
+    return false;
+  }
   // dst = the largest candidate over the ranks (ties: the lowest id)
   virtual void argmax(const Cand* src, Cand* dst, cudaStream_t s) = 0;
   // The same for `rows` candidates at once (dst[r] from src[r] of every rank, rows independent; a batch pass's
   // entries): by default one argmax() per row, in order; the runner's ring does them in one collective.
   virtual void argmax_rows(const Cand* src, Cand* dst, int rows, cudaStream_t s) {
     for (int r = 0; r < rows; ++r) argmax(src + r, dst + r, s);
+  }
+  virtual void argmax2(const Cand2* src, Cand2* dst, cudaStream_t s, Cand2* raw4 = nullptr) {
+    argmax2_rows(src, dst, 1, s, raw4);
+  }
+  virtual void argmax2_rows(const Cand2* src, Cand2* dst, int rows, cudaStream_t s, Cand2* raw4 = nullptr) = 0;
+  // Optional fused 16-byte MarkovPacket collective: returns true if handled (populates cand_dst + cf_grec directly).
+  virtual bool has_markov_pkt() const { return false; }
+  virtual bool markov_reduce_rows(const MarkovPkt* src, Cand2* cand_dst, float* cf_grec_dst, int cf_nd, int cf_step,
+                                  int rows, cudaStream_t s) {
+    return false;
   }
   // the one-session draft pass's L2 prefetch (dsk::l2pf_draft; DSGB10_L2PF "d:" budgets). At `site`
   // the pass names the weights it reads next; the runner may prefetch them on a side stream that starts when the
@@ -259,6 +299,10 @@ class Draft {
   // draft()'s (a batch step's entry k: batch_start() + k, which draft_batch() reads).
   void accept(const uint16_t* mh, const int* count, const int* pos0, cudaStream_t s, const int* slot = nullptr,
               const int* row0 = nullptr, int* start_out = nullptr);
+  // Batched accept over compacted rows across multiple sessions (max_rows = 8 or 16): reads main_proj and 3x wkv
+  // once for up to max_rows accepted rows and scatters each row r < *count to (slot[r], pos[r]).
+  void accept_batch(const uint16_t* mh, const int* src_rows, const int* pos, const int* slot, const int* count,
+                    int max_rows, cudaStream_t s);
   // The draft after the anchor p: *token (the token at p + 1) and four noise tokens at positions p + 1 .. p + 5
   // through the blocks and the head; then tokens() holds d1..d5, greedy drafts for positions p + 2 .. p + 6.
   // `slot` as accept()'s (kDraft entries, all the anchor's session's).
@@ -304,7 +348,10 @@ class Draft {
   // step's sessions' sampling (entry k's at samp[k]; draft() reads samp[0]), td [kDraft] the drafter temperature
   // factor per depth (> 0). Never called: the passes are today's (no kernel reads samp).
   void set_couple(const NoiseSamp* samp, const float* td);
+  void set_top2(const NoiseSamp* samp, Top2Cfg cfg) { top2_samp_ = samp, top2_cfg_ = cfg; }
+  void set_samp(const NoiseSamp* samp) { samp_ = samp; }
   const float* cf_raw() const { return cf_w_ ? cf_raw_ : nullptr; }  // device [16]: the MLP's inputs of the last draft()
+  const Cand2* gcand() const;  // device [kDraft]: global top-2 clean candidates of the last draft()
 
   // EXPERIMENT, bench only (docs/engine.md, "Draft trees"; ProbeOut): enable_probe() once, before any capture
   // of probe(). After draft(), probe(path) runs the Markov chain again along path (kDraft tokens on the device,
@@ -348,9 +395,13 @@ class Draft {
   int cf_dbg_ = 0;
   int nd_cur_ = 0;  // blk7: the rows of the draft() being captured (mix())
   const NoiseSamp* cpl_ = nullptr;  // couple: null = off
+  const NoiseSamp* samp_ = nullptr; // always points to StepIn::samp when bound
+  const NoiseSamp* top2_samp_ = nullptr;
+  Top2Cfg top2_cfg_{};
   CoupleTd cpl_td_{};
   float cpl_cf_[2] = {1.f, 0.f}, cpl_cfb_[2] = {1.f, 0.f};  // couple: the gate's logit for coupled drafts, A lg + B
   bool cpl_cf_on_ = false, cpl_cfb_on_ = false;
+  CfRes cf_res_{};
   float cf_tail_[2] = {1.f, 0.f};  // blk7 (DSGB10_CF_TAIL): the gate's logit of drafts past the MLP's depths, A c + B
   Buf* b_;
   int* ids_;

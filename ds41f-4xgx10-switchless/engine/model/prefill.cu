@@ -66,6 +66,8 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   p.ysum = dalloc<float>((size_t)q_rows(mf) * kDim);
   p.gl = dalloc<float>((size_t)Q * kExperts);
   p.wpf = dalloc<float>((size_t)Q * kIdxHeads);
+  p.wpf_all = dalloc<float>((size_t)M4 * kIdxHeads);
+  p.wpf_s = dalloc<float>((size_t)Q * kIdxHeads);
   p.iq = dalloc<bf16>((size_t)Q * kIdxQ);
   p.part = dalloc<bf16>((size_t)M4 * kDim);
   p.qa = dalloc<bf16>((size_t)M4 * kQLora);
@@ -81,6 +83,8 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   p.ys = dalloc<uint8_t>((size_t)M4 * kDim / 32);
   p.qq = dalloc<uint8_t>((size_t)M * kQLora);
   p.qs = dalloc<uint8_t>((size_t)M * kQLora / 32);
+  p.qq_s = dalloc<uint8_t>((size_t)Q * kQLora);
+  p.qs_s = dalloc<uint8_t>((size_t)Q * kQLora / 32);
   p.oq = dalloc<uint8_t>((size_t)M * kOPart);
   p.os = dalloc<uint8_t>((size_t)M * kOPart / 32);
   p.oqa = dalloc<uint8_t>((size_t)M4 * kOPart);
@@ -90,6 +94,7 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   p.lin_sc = dalloc<uint8_t>((size_t)(M + 127) * kHead / 32);
   p.tok = dalloc<int>(M);
   p.pos = dalloc<int>(M);
+  p.pos_s = dalloc<int>(Q);
   p.ridx = dalloc<int>((size_t)M4 * kTopK);
   p.counters = dalloc<int>(Q);
   p.topk_mine = dalloc<int>((size_t)Q * kIdxTopk);
@@ -363,19 +368,95 @@ void Model::Impl::boundary_p(int M, const bf16* sub, const bf16* res, const floa
 
 // ---- row-split pieces ------------------------------------------------------------------------------
 
-// An index layer's top-k (layer 20: also the candidate pool) for this rank's rows, all-gathered into
-// the layer's slot. On entry qq/qs hold every row's queries' act_quant and y this rank's normed input.
-void Model::Impl::index_p(int L, int a, int M) {
-  NVTX_RANGE("index L%02d", L);
+// Strided causal load balancing for encoder prefill index_p (L < 20):
+// rank r processes interleaved rows row = 4*i + r so every rank sees identical causal scan lengths.
+__global__ void __launch_bounds__(160) k_idx_gather(const uint8_t* __restrict__ qq, const uint8_t* __restrict__ qs,
+                                                    const float* __restrict__ wpf_all, const int* __restrict__ pos,
+                                                    uint8_t* __restrict__ qq_s, uint8_t* __restrict__ qs_s,
+                                                    float* __restrict__ wpf_s, int* __restrict__ pos_s, int rank) {
+  const int i = blockIdx.x, t = threadIdx.x;
+  const int row = i * kRanks + rank;
+  // kQLora = 1280 bytes = 160 * 8 bytes (uint2 per thread)
+  reinterpret_cast<uint2*>(qq_s + (size_t)i * kQLora)[t] =
+      reinterpret_cast<const uint2*>(qq + (size_t)row * kQLora)[t];
+  if (t < kQLora / 32) qs_s[(size_t)i * (kQLora / 32) + t] = qs[(size_t)row * (kQLora / 32) + t];
+  if (t < kIdxHeads) wpf_s[(size_t)i * kIdxHeads + t] = wpf_all[(size_t)row * kIdxHeads + t];
+  if (t == 0) pos_s[i] = pos[row];
+}
+
+__global__ void __launch_bounds__(128) k_idx_unperm(const int* __restrict__ src, int* __restrict__ dst, int Q) {
+  const int row = blockIdx.x, t = threadIdx.x;
+  const int r = row & (kRanks - 1), i = row >> 2;
+  // kIdxTopk = 512 ints = 128 uint4s
+  reinterpret_cast<uint4*>(dst + (size_t)row * kIdxTopk)[t] =
+      reinterpret_cast<const uint4*>(src + (size_t)(r * Q + i) * kIdxTopk)[t];
+}
+
+// Query preparation for index_p (p_wproj, ix_wqb, index_q_prep): depends only on p.y, p.qq/p.qs, and p.pos,
+// so attention_p can run it on st before rs_join to overlap with ring_copy + kv_write + compressor_emit_p on p.cs.
+void Model::Impl::index_prep_p(int L, int M, bool wpf_ready) {
+  NVTX_RANGE("index_prep L%02d", L);
   Prefill& p = *pf;
   const LayerW& w = lw[L];
   const int Q = p.rq, r0 = p.r0, n = p.n;
-  const int ratio = ratio_of(L), slot = idx_slot(L);
+  static const bool idx_stride = !std::getenv("DSGB10_PF_IDX_STRIDE") || std::atoi(std::getenv("DSGB10_PF_IDX_STRIDE")) != 0;
+  if (idx_stride && L < 20 && !reindex(L) && M >= 512) {
+    if (!wpf_ready) {
+      if (n > 0) {
+        dsk::gemm_bf16_p(p.y, n, w.p_wproj, kIdxHeads, kDim, p.wpf, st);
+        ops::round_bf16(p.wpf, (size_t)n * kIdxHeads, st);
+      }
+      comm::allgather(ch, p.wpf, p.wpf_all, (size_t)Q * kIdxHeads * 4, st);
+    }
+    const int ns = rank < M ? (M - 1 - rank) / kRanks + 1 : 0;
+    if (ns > 0) {
+      k_idx_gather<<<ns, 160, 0, st>>>(p.qq, p.qs, p.wpf_all, p.pos, p.qq_s, p.qs_s, p.wpf_s, p.pos_s, rank);
+      CUDA_CHECK(cudaGetLastError());
+      const dsk::Fp8Seg qs{w.ix_wqb, w.ix_sqb, p.iq, kIdxQ};
+      dsk::gemm_fp8_p(p.qq_s, p.qs_s, ns, &qs, 1, kQLora, st);
+      const attn::IndexQ q{p.iqf, p.iqsc, p.iqw};
+      attn::index_q_prep(U(p.iq), p.wpf_s, p.pos_s, rope_yarn, q, nullptr, ns, st);
+    }
+    return;
+  }
   if (n > 0) {
     const dsk::Fp8Seg qs{w.ix_wqb, w.ix_sqb, p.iq, kIdxQ};
     dsk::gemm_fp8_p(p.qq + (size_t)r0 * kQLora, p.qs + (size_t)r0 * kQLora / 32, n, &qs, 1, kQLora, st);
     dsk::gemm_bf16_p(p.y, n, w.p_wproj, kIdxHeads, kDim, p.wpf, st);
     ops::round_bf16(p.wpf, (size_t)n * kIdxHeads, st);  // a bf16 F.linear, as the decode step's
+    if (!reindex(L)) {
+      const attn::IndexQ q{p.iqf, p.iqsc, p.iqw};
+      attn::index_q_prep(U(p.iq), p.wpf, p.pos + r0, rope_yarn, q, nullptr, n, st);
+    }
+  }
+}
+
+// An index layer's top-k (layer 20: also the candidate pool) for this rank's rows, all-gathered into
+// the layer's slot. On entry qq/qs hold every row's queries' act_quant and y this rank's normed input.
+void Model::Impl::index_p(int L, int a, int M, bool prepped, bool wpf_ready) {
+  NVTX_RANGE("index L%02d", L);
+  Prefill& p = *pf;
+  const int Q = p.rq, r0 = p.r0, n = p.n;
+  const int ratio = ratio_of(L), slot = idx_slot(L);
+  static const bool idx_stride = !std::getenv("DSGB10_PF_IDX_STRIDE") || std::atoi(std::getenv("DSGB10_PF_IDX_STRIDE")) != 0;
+  if (!prepped) index_prep_p(L, M, wpf_ready);
+  if (idx_stride && L < 20 && !reindex(L) && M >= 512) {
+    const int ns = rank < M ? (M - 1 - rank) / kRanks + 1 : 0;
+    if (ns > 0) {
+      const attn::IndexKeys ik = kvs[kv_slot(kv_source(L))].keys();
+      const int max_scan =
+          std::min(kstride, ((a + M) / ratio + attn::kScoreAlign) / attn::kScoreAlign * attn::kScoreAlign);
+      const attn::IndexQ q{p.iqf, p.iqsc, p.iqw};
+      dsk::index_topk_p(q, p.pos_s, ns, ratio, ik, max_scan, kIdxBatch, p.keys, kstride, kIdxTopk, p.topk_mine,
+                        p.topkey, nullptr, kPoolBlocks, p.pool, p.poolkey, st);
+    }
+    int* tmp = p.topk[kIdxSlots - 1];  // layer 36's slot is unused during L < 20 encoder chunks
+    comm::allgather(ch, p.topk_mine, tmp, (size_t)Q * kIdxTopk * 4, st);
+    k_idx_unperm<<<M, 128, 0, st>>>(tmp, p.topk[slot], Q);
+    CUDA_CHECK(cudaGetLastError());
+    return;
+  }
+  if (n > 0) {
     const attn::IndexKeys ik = kvs[kv_slot(kv_source(L))].keys();
     if (reindex(L)) {  // layer 20's pool: a CTA per (2048 positions, row)
       attn::IndexScan sc;
@@ -388,7 +469,6 @@ void Model::Impl::index_p(int L, int a, int M) {
       const int max_scan =
           std::min(kstride, ((a + M) / ratio + attn::kScoreAlign) / attn::kScoreAlign * attn::kScoreAlign);
       const attn::IndexQ q{p.iqf, p.iqsc, p.iqw};
-      attn::index_q_prep(U(p.iq), p.wpf, p.pos + r0, rope_yarn, q, nullptr, n, st);
       dsk::index_topk_p(q, p.pos + r0, n, ratio, ik, max_scan, kIdxBatch, p.keys, kstride, kIdxTopk, p.topk_mine,
                         p.topkey, L == 20 ? p.bkeys : nullptr, kPoolBlocks, p.pool, p.poolkey, st);
     }
@@ -398,8 +478,9 @@ void Model::Impl::index_p(int L, int a, int M) {
 
 // ---- the window ------------------------------------------------------------------------------------
 
-void Model::Impl::ring_copy(int L, int p0, int p1, int base, bool to_lin) {
+void Model::Impl::ring_copy(int L, int p0, int p1, int base, bool to_lin, cudaStream_t s) {
   Prefill& p = *pf;
+  const cudaStream_t stream = s ? s : st;
   constexpr size_t kv = kHead, sc = kHead / 32;
   for (int q = p0; q < p1;) {
     const int slot = q & (attn::kRing - 1), n = std::min(p1 - q, attn::kRing - slot);
@@ -407,8 +488,8 @@ void Model::Impl::ring_copy(int L, int p0, int p1, int base, bool to_lin) {
     uint8_t* rs = ring_sc[L] + slot * sc;
     uint8_t* lk = p.lin_kv + (size_t)(q - base) * kv;
     uint8_t* ls = p.lin_sc + (size_t)(q - base) * sc;
-    CUDA_CHECK(cudaMemcpyAsync(to_lin ? lk : rk, to_lin ? rk : lk, n * kv, cudaMemcpyDeviceToDevice, st));
-    CUDA_CHECK(cudaMemcpyAsync(to_lin ? ls : rs, to_lin ? rs : ls, n * sc, cudaMemcpyDeviceToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(to_lin ? lk : rk, to_lin ? rk : lk, n * kv, cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(to_lin ? ls : rs, to_lin ? rs : ls, n * sc, cudaMemcpyDeviceToDevice, stream));
     q += n;
   }
 }
@@ -439,8 +520,11 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   const LayerW& w = lw[L];
   const PLayer& g = p.pl[L];
   const int Q = p.rq, r0 = p.r0, n = p.n;
-  // this rank's rows of wq_a, wkv and the compressor (all of each), then every row by one all-gather
+  // this rank's rows of wq_a, wkv, compressor, and (on encoder strided index layers) wproj, then one all-gather
   const int ncomp = kv_src(L) && win_lo < 0 ? (ratio_of(L) > 1 ? 2 : 1) : 0;
+  static const bool idx_stride = !std::getenv("DSGB10_PF_IDX_STRIDE") || std::atoi(std::getenv("DSGB10_PF_IDX_STRIDE")) != 0;
+  static const bool pf_wpf_fuse = std::getenv("DSGB10_PF_WPF_FUSE") && std::atoi(std::getenv("DSGB10_PF_WPF_FUSE")) != 0;
+  const bool fuse_wpf = pf_wpf_fuse && idx_stride && idx_src(L) && L < 20 && !reindex(L) && M >= 512;
   if (n > 0) {
     const dsk::Fp8Seg seg[2] = {{g.wqa, g.sqa, p.qa + (size_t)r0 * kQLora, kQLora},
                                 {g.wkv, g.skv, p.kvx + (size_t)r0 * kHead, kHead}};
@@ -450,41 +534,55 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
       if (ncomp > 1) dsk::gemm_bf16_p(p.y, n, g.cgate, kHead, kDim, p.cscf + (size_t)r0 * kHead, st);
       else ops::round_bf16(p.ckvf + (size_t)r0 * kHead, (size_t)n * kHead, st);  // ratio 1: model.py projects in bf16
     }
+    if (fuse_wpf) {
+      dsk::gemm_bf16_p(p.y, n, w.p_wproj, kIdxHeads, kDim, p.wpf, st);
+      ops::round_bf16(p.wpf, (size_t)n * kIdxHeads, st);
+    }
   }
-  const comm::AgSeg ag[4] = {{p.qa + (size_t)r0 * kQLora, p.qa, (size_t)Q * kQLora * 2},
-                             {p.kvx + (size_t)r0 * kHead, p.kvx, (size_t)Q * kHead * 2},
-                             {p.ckvf + (size_t)r0 * kHead, p.ckvf, (size_t)Q * kHead * 4},
-                             {p.cscf + (size_t)r0 * kHead, p.cscf, (size_t)Q * kHead * 4}};
-  comm::allgather_multi(ch, ag, 2 + ncomp, st);
-  // the window: the 127 positions before the chunk (none in the replay), then the chunk's own keys
+  comm::AgSeg ag[5] = {{p.qa + (size_t)r0 * kQLora, p.qa, (size_t)Q * kQLora * 2},
+                       {p.kvx + (size_t)r0 * kHead, p.kvx, (size_t)Q * kHead * 2},
+                       {p.ckvf + (size_t)r0 * kHead, p.ckvf, (size_t)Q * kHead * 4},
+                       {p.cscf + (size_t)r0 * kHead, p.cscf, (size_t)Q * kHead * 4},
+                       {}};
+  int nag = 2 + ncomp;
+  if (fuse_wpf) ag[nag++] = {p.wpf, p.wpf_all, (size_t)Q * kIdxHeads * 4};
+  comm::allgather_multi(ch, ag, nag, st);
+  // the window: the 127 positions before the chunk (none in the replay), then the chunk's own keys.
+  // Overlap ring_copy + kv_write + tensor-core compressor_emit_p on p.cs with q_norm + act_quant + wq_b on st.
   const int base = win_lo >= 0 ? win_lo : std::max(0, a - 127);
   const float2* tab = L < 2 ? rope_plain : rope_yarn;
   const attn::Window win{p.lin_kv, p.lin_sc, -1, base};
-  ring_copy(L, base, a, base, true);
-  attn::kv_write(U(p.kvx), U(w.kv_norm), p.pos, tab, win, nullptr, M, st);
+  cs_after(p, st, 0);
+  ring_copy(L, base, a, base, true, p.cs);
+  attn::kv_write(U(p.kvx), U(w.kv_norm), p.pos, tab, win, nullptr, M, p.cs);
   if (ncomp) {
     const KvSrc& k = kvs[kv_slot(L)];
     const attn::CompressorWeights cw{ratio_of(L), nullptr, nullptr, U(w.c_norm), U(w.c_wk), U(w.c_knorm)};
-    attn::compressor_emit(p.ckvf, p.cscf, p.pos, M, cw, attn::CompressorCarry{k.carry_kv, k.carry_sc}, rope_yarn,
-                          k.compressed(), k.keys(), nullptr, 0, st);
+    dsk::compressor_emit_p(p.ckvf, p.cscf, p.pos, M, cw, attn::CompressorCarry{k.carry_kv, k.carry_sc}, rope_yarn,
+                           k.compressed(), k.keys(), p.cs);
   }
-  // queries: q_norm, act_quant, wq_b; the index layers' top-k
+  // queries: q_norm, act_quant, wq_b (+ pure-compute index query prep overlapped with p.cs); then join p.cs
   attn::q_norm(U(p.qa), U(w.q_norm), U(p.qr), M, st);
   dsk::act_quant(p.qr, M, kQLora, p.qq, p.qs, st);
   const dsk::Fp8Seg qseg{w.wqb, w.sqb, p.q, kQ};
   dsk::gemm_fp8_p(p.qq, p.qs, M, &qseg, 1, kQLora, st);
-  if (idx_src(L)) index_p(L, a, M);
+  static const bool pf_idx_ov = std::getenv("DSGB10_PF_IDX_OVERLAP") && std::atoi(std::getenv("DSGB10_PF_IDX_OVERLAP")) != 0;
+  const bool do_idx_prep = pf_idx_ov && idx_src(L);
+  if (do_idx_prep) index_prep_p(L, M, fuse_wpf);
+  rs_join(p, st);
+  if (idx_src(L)) index_p(L, a, M, do_idx_prep, fuse_wpf);
   // attention over the window and the selected compressed entries
   const int kmax = L < 2 ? 0 : kIdxTopk;
   const int* tk = L < 2 ? nullptr : p.topk[idx_slot(index_source(L))];
   const attn::Compressed ckv = L < 2 ? attn::Compressed{nullptr, nullptr, 0} : kvs[kv_slot(kv_source(L))].compressed();
   dsk::sparse_attn_p(U(p.q), p.pos, M, tab, win, ckv, tk, kmax, w.sink, U(p.o), st, std::max(win_lo, 0));
-  // the window's last 256 positions back into the ring; snapshots of it inside the chunk
-  ring_copy(L, std::max(base, a + M - attn::kRing), a + M, base, false);
+  // Overlap ring writeback + snapshot copies on p.cs with gemm_woa_p on st; alltoall_rows follows on p.cs.
+  cs_after(p, st, 0);
+  ring_copy(L, std::max(base, a + M - attn::kRing), a + M, base, false, p.cs);
   for (const auto& sn : snaps) {
     const size_t off = (size_t)(sn.first - kSnapRows - base);
-    CUDA_CHECK(cudaMemcpyAsync(snap_kv(sn.second, L), p.lin_kv + off * kHead, kSnapKv, cudaMemcpyDeviceToDevice, st));
-    CUDA_CHECK(cudaMemcpyAsync(snap_sc(sn.second, L), p.lin_sc + off * (kHead / 32), kSnapSc, cudaMemcpyDeviceToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(snap_kv(sn.second, L), p.lin_kv + off * kHead, kSnapKv, cudaMemcpyDeviceToDevice, p.cs));
+    CUDA_CHECK(cudaMemcpyAsync(snap_sc(sn.second, L), p.lin_sc + off * (kHead / 32), kSnapSc, cudaMemcpyDeviceToDevice, p.cs));
   }
   // output projections: wo_a on every row (this rank's heads); then wo_b on this rank's rows with every
   // rank's slice of it, whose inputs (every rank's wo_a outputs for these rows) an all-to-all brings on
@@ -492,7 +590,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   // the sums a reduce-scatter of every row's partials gives, for a fifth of its traffic. Then the
   // boundary on this rank's rows: mid and the FFN's input
   dsk::gemm_woa_p(p.o, M, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, p.oq, p.os, st);
-  cs_after(p, st, 0);
+  cs_after(p, st, 1);
   const comm::A2aSeg oa[2] = {{p.oq, kOPart, p.oqa, kOPart, kOPart},
                               {p.os, kOPart / 32, p.osa, kOPart / 32, kOPart / 32}};
   comm::alltoall_rows(ch, oa, 2, Q, p.cs, kRsBlocks);
@@ -533,6 +631,11 @@ void Model::Impl::ffn_p(int L, int M) {
   Prefill& p = *pf;
   const LayerW& w = lw[L];
   const int Q = p.rq, r0 = p.r0, n = p.n;
+  // Overlap the 99% payload all-gather (yq, ys, ready on entry) on p.cs with gate + router_topk on st.
+  cs_after(p, st, 0);
+  const comm::AgSeg ag_y[2] = {{p.yq + (size_t)r0 * kDim, p.yq, (size_t)Q * kDim},
+                               {p.ys + (size_t)r0 * (kDim / 32), p.ys, (size_t)Q * (kDim / 32)}};
+  comm::allgather_multi(ch, ag_y, 2, p.cs, kRsBlocks);
   if (n > 0) {
     dsk::gemm_bf16_p(p.y, n, w.gate, kExperts, kDim, p.gl, st);
     dsk::router_topk(p.gl, w.gate_bias, n, kExperts, p.ridx + (size_t)r0 * kTopK, p.rwts + (size_t)r0 * kTopK,
@@ -543,34 +646,55 @@ void Model::Impl::ffn_p(int L, int M) {
                          p.ridx + (size_t)(r0 + i0) * kTopK, p.rwts + (size_t)(r0 + i0) * kTopK, kRouteScale, st);
       });
   }
-  // every row's act_quant and routes for the MoE
-  const comm::AgSeg ag[4] = {{p.yq + (size_t)r0 * kDim, p.yq, (size_t)Q * kDim},
-                             {p.ys + (size_t)r0 * (kDim / 32), p.ys, (size_t)Q * (kDim / 32)},
-                             {p.ridx + (size_t)r0 * kTopK, p.ridx, (size_t)Q * kTopK * 4},
-                             {p.rwts + (size_t)r0 * kTopK, p.rwts, (size_t)Q * kTopK * 4}};
-  comm::allgather_multi(ch, ag, 4, st);
+  rs_join(p, st);
+  static const bool pf_sh_ov = std::getenv("DSGB10_PF_SH_OVERLAP") && std::atoi(std::getenv("DSGB10_PF_SH_OVERLAP")) != 0;
+  dsk::MoePCfg mc;
+  if (pf_sh_ov) {
+    // Launch shared expert on p.cs right after ag_y finishes (needs only p.yq/p.ys), overlapping ag_r + bucketing + routed up!
+    mc.phases = 2;
+    dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, p.cs, mc);
+  }
+  // gather the small router outputs (ridx, rwts)
+  const comm::AgSeg ag_r[2] = {{p.ridx + (size_t)r0 * kTopK, p.ridx, (size_t)Q * kTopK * 4},
+                               {p.rwts + (size_t)r0 * kTopK, p.rwts, (size_t)Q * kTopK * 4}};
+  comm::allgather_multi(ch, ag_r, 2, st);
 #ifdef DSGB10_NVTX
   if (route_dump_dir() && rank == 0) dump_routes(p, L, M, st);
 #endif
-  // the MoE (bucketing, shared expert, up), then down in column groups. Each group's combine and its
+  // the MoE (bucketing, shared expert overlapped on p.cs, up), then down in column groups. Each group's combine and its
   // reduce-scatter by rows (fp32 sums in rank order, rounded to bf16) run as one kernel on the comm
   // stream under the next group's down; for chunks whose combine runs inside the down kernel
   // (moe_prefill_fuses), each group's fp32 outputs are reduce-scattered instead
-  dsk::MoePCfg mc;
-  mc.phases = 1 | 2 | 4;
-  dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, st, mc);
-  const bool fuses = dsk::moe_prefill_fuses(M);
-  for (int c = 0; c < kColGroups; ++c) {
-    mc.phases = fuses ? 8 | 16 : 8, mc.col0 = c * kGroupCols, mc.cols = kGroupCols;
+  if (pf_sh_ov) {
+    mc.phases = 1 | 4;
+    mc.side = nullptr;
     dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, st, mc);
-    cs_after(p, st, c);
-    if (fuses)
-      comm::reduce_scatter_rows_f32(ch, p.ymoe + mc.col0, kDim, p.ysum + mc.col0, kDim, Q, kGroupCols, p.cs,
-                                    pf_rsb()[2]);
-    else
-      dsk::moe_combine_rs(ch, p.moe_ws, M, kExperts, Q, mc.col0, kGroupCols, p.sub, kDim, p.cs, pf_rsb()[1]);
+    rs_join(p, st);
+  } else {
+    mc.phases = 1 | 2 | 4;
+    mc.side = p.cs;
+    dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, st, mc);
+    mc.side = nullptr;
   }
-  rs_join(p, st);
+  const bool fuses = dsk::moe_prefill_fuses(M);
+  static const int pf_sm = std::getenv("DSGB10_PF_SMALL") ? std::atoi(std::getenv("DSGB10_PF_SMALL")) : 1;
+  if (pf_sm && fuses && M <= 256) {
+    mc.phases = 8 | 16, mc.col0 = 0, mc.cols = kDim;
+    dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, st, mc);
+    comm::reduce_scatter_rows_f32(ch, p.ymoe, kDim, p.ysum, kDim, Q, kDim, st, kCombRsBlocks);
+  } else {
+    for (int c = 0; c < kColGroups; ++c) {
+      mc.phases = fuses ? 8 | 16 : 8, mc.col0 = c * kGroupCols, mc.cols = kGroupCols;
+      dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, st, mc);
+      cs_after(p, st, c);
+      if (fuses)
+        comm::reduce_scatter_rows_f32(ch, p.ymoe + mc.col0, kDim, p.ysum + mc.col0, kDim, Q, kGroupCols, p.cs,
+                                      pf_rsb()[2]);
+      else
+        dsk::moe_combine_rs(ch, p.moe_ws, M, kExperts, Q, mc.col0, kGroupCols, p.sub, kDim, p.cs, pf_rsb()[1]);
+    }
+    rs_join(p, st);
+  }
   if (n == 0) return;
   if (fuses) ops::f32_to_bf16(p.ysum, p.sub, n * kDim, st);
   // the boundary: x and the next layer's attention input, unless Engram changes x first; after the last
@@ -617,8 +741,8 @@ void Model::Impl::ced_project(int M) {
   comm::allgather_multi(ch, &ag, 1, st);
   const KvSrc& k = kvs[kv_slot(L)];
   const attn::CompressorWeights cw{ratio_of(L), nullptr, nullptr, U(w.c_norm), U(w.c_wk), U(w.c_knorm)};
-  attn::compressor_emit(p.ckvf, p.cscf, p.pos, M, cw, attn::CompressorCarry{k.carry_kv, k.carry_sc}, rope_yarn,
-                        k.compressed(), k.keys(), nullptr, 0, st);
+  dsk::compressor_emit_p(p.ckvf, p.cscf, p.pos, M, cw, attn::CompressorCarry{k.carry_kv, k.carry_sc}, rope_yarn,
+                         k.compressed(), k.keys(), st);
 }
 
 // After an encoder chunk [a, a + M): the layer-20 input of its last kReplay positions (this rank's rows

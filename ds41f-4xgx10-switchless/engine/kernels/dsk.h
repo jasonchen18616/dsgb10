@@ -145,10 +145,16 @@ void gemv_bf16x(const __nv_bfloat16* x, int M, const uint8_t* X, int N, int K, f
                 cudaStream_t st);
 void gemv_bf16x_norm(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* X, int N, int K,
                      float* yf, __nv_bfloat16* yb, GemvCfg cfg, cudaStream_t st);
-// stack4 (the certified head): gemv_bf16x_norm (mt 2, M <= 8, fp32 out) for the CTAs (cfg.wn * 16 output rows each) whose
-// byte of mask is non-zero: those outputs are gemv_bf16x_norm's bits; the other CTAs touch nothing.
+// stack4 (the certified head): gemv_bf16x_norm (mt 2, M <= 16, fp32 out) for the CTAs (cfg.wn * 16 output rows each) whose
+// byte of mask is non-zero (or zero when invert != 0): those outputs are gemv_bf16x_norm's bits; the other CTAs touch nothing.
+// When M_ptr is non-null, the row count is read from device memory (force_r16 picks the 9..16 kernel).
 void gemv_bf16x_norm_masked(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* X, int N,
-                            int K, float* yf, GemvCfg cfg, const uint8_t* mask, cudaStream_t st);
+                            int K, float* yf, GemvCfg cfg, const uint8_t* mask, cudaStream_t st, uint8_t invert = 0,
+                            const int* M_ptr = nullptr, bool force_r16 = false);
+// Pre-normed masked BF16X head (NORM=false): consumes 512-thread hfin directly (8-16 KB SMEM vs 90 KB, zero per-CTA RMSNorm).
+void gemv_bf16x_masked(const __nv_bfloat16* x, int M, const uint8_t* X, int N, int K, float* yf, GemvCfg cfg,
+                       const uint8_t* mask, cudaStream_t st, uint8_t invert = 0, const int* M_ptr = nullptr,
+                       bool force_r16 = false);
 // wide64, the coded-head GEMM: gemv_bf16x_norm (coded) / gemv_bf16_norm over M <= 64 rows, fp32 out, the weights read
 // once for every group of 16 rows; the bits of calls of 16 rows in row order (M <= 16: that call).
 void gemv_bf16_norm_rows(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* W,
@@ -189,10 +195,25 @@ void gemv_fp4w_f32(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_
 // its GemvCfg) the outputs are that kernel's normed rows bit for bit; with D / 8 the 1/rms may differ in its last bit.
 void rmsnorm(const __nv_bfloat16* x, const __nv_bfloat16* w, int M, int D, float eps, __nv_bfloat16* y, uint8_t* q,
              uint8_t* s, cudaStream_t st, int threads = 0);
+// Precomputed sorted union of M <= kMaxRows (16) rows' top-kTopK (6) router picks,
+// written by single-CTA router_topk_union() and read directly by moe_up / moe_down (skipping per-CTA build_union).
+struct alignas(16) RouteUnion {
+  int n;
+  int id[kMaxUnion];
+  uint32_t rows[kMaxUnion];          // bit m: row m picked union expert u
+  uint64_t ord_pk[kMaxUnion];        // 4 bits per row m (bits [4m..4m+3]): ascending-ID ordinal 0..5 of u in row m
+  float rw[kMaxUnion][kMaxRows];     // routing weight of union expert u for row m
+};
+
 // Router selection from fp32 logits [M][E] (E <= 512): scores sqrt(softplus(l)), top-6 of
 // scores + bias (descending), weights = scores / (sum + 1e-20) * route_scale.
+// pdl=false disables PDL on the incoming gate->router edge (preserving SM separation) while allowing
+// the downstream moe_up to overlap its independent shared-expert weight loads via PDL.
 void router_topk(const float* logits, const float* bias, int M, int E, int* idx, float* wts, float route_scale,
-                 cudaStream_t st);
+                 cudaStream_t st, bool pdl = true);
+// Single-CTA router selection + sorted union & per-row ordinal precomputation for M <= kMaxRows (16).
+void router_topk_union(const float* logits, const float* bias, int M, int E, int* idx, float* wts, RouteUnion* u,
+                       float route_scale, cudaStream_t st, bool pdl = false);
 // wide64: the same with batch-aware re-routing (moe_routed's DSGB10_OEA): every row keeps its top k0, its other
 // picks prefer the step's core (the union of every row's top k0) among its top kp. One CTA. Lossy.
 void router_topk_oea(const float* logits, const float* bias, int M, int E, int* idx, float* wts, float route_scale, int k0,
@@ -247,6 +268,9 @@ struct MoeCfg {
                          // measured the same as the static schedule in the decode chain (docs/engine.md).
   int up16 = 4, down16 = 2;  // 9..16 rows: variants from moe.cu's run_moe16 lists (tensor cores only); the
                              // fastest pair at 9, 12 and 16 rows (README, 9-16 rows)
+  bool compact = false;      // true: main-model top-6 distinct experts (7-slot single-fold k_moe_down + live_u gating)
+  bool compact3 = false;     // true: DSpark top-3 distinct experts (4-slot single-fold k_moe_down + live_u gating)
+  const RouteUnion* route_u = nullptr;  // precomputed union from router_topk_union (skips per-CTA build_union)
 };
 
 size_t moe_workspace_bytes();
@@ -268,7 +292,7 @@ void moe(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const floa
 // (c1 / c3, c2; the same bits either way).
 size_t moe_rows_workspace_bytes();
 void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, const MoeWeights& w, void* ws,
-              float* y, cudaStream_t st, int gq = 0);
+              float* y, cudaStream_t st, int gq = 0, bool top3 = false);
 // The same with the router's selection fused in: both kernels run router_topk's selection on the
 // gate's logits [M][E] (fp32, E <= 512) themselves, so no top-k launch sits between gate and MoE;
 // idx_out/wts_out [M][6] (optional) receive it.

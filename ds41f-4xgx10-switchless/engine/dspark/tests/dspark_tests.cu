@@ -202,6 +202,25 @@ __global__ void argmax4_kernel(const Cand* a, const Cand* b, const Cand* c, cons
   }
   *dst = best;
 }
+__global__ void argmax2_4_kernel(const dspark::Cand2* a, const dspark::Cand2* b, const dspark::Cand2* c, const dspark::Cand2* d, dspark::Cand2* dst, int rows) {
+  const dspark::Cand2* src[4] = {a, b, c, d};
+  auto better = [](float va, int ia, float vb, int ib) { return va > vb || (va == vb && ia < ib); };
+  for (int r = threadIdx.x; r < rows; r += blockDim.x) {
+    dspark::Cand2 best{-INFINITY, -INFINITY, 1 << 30, 1 << 30};
+    for (int q = 0; q < 4; ++q) {
+      const dspark::Cand2 o = src[q][r];
+      if (better(o.v1, o.id1, best.v1, best.id1)) {
+        float pv = best.v1; int pi = best.id1;
+        best = o;
+        if (pi != best.id1 && better(pv, pi, best.v2, best.id2)) best.v2 = pv, best.id2 = pi;
+      } else {
+        if (o.id1 != best.id1 && better(o.v1, o.id1, best.v2, best.id2)) best.v2 = o.v1, best.id2 = o.id1;
+        if (o.id2 != best.id1 && better(o.v2, o.id2, best.v2, best.id2)) best.v2 = o.v2, best.id2 = o.id2;
+      }
+    }
+    dst[r] = best;
+  }
+}
 
 struct Shared {
   std::barrier<> bar{kRanks};
@@ -238,6 +257,18 @@ class EmuComm final : public dspark::Comm {
     sh_->bar.arrive_and_wait();
     argmax4_kernel<<<1, 1, 0, s>>>(static_cast<const Cand*>(sh_->src[0]), static_cast<const Cand*>(sh_->src[1]),
                                    static_cast<const Cand*>(sh_->src[2]), static_cast<const Cand*>(sh_->src[3]), dst);
+    CUDA_CHECK(cudaStreamSynchronize(s));
+    sh_->bar.arrive_and_wait();
+  }
+  void argmax2_rows(const dspark::Cand2* src, dspark::Cand2* dst, int rows, cudaStream_t s,
+                    dspark::Cand2* raw4 = nullptr) override {
+    (void)raw4;
+    CUDA_CHECK(cudaStreamSynchronize(s));
+    sh_->src[r_] = src;
+    sh_->bar.arrive_and_wait();
+    argmax2_4_kernel<<<1, 32, 0, s>>>(static_cast<const dspark::Cand2*>(sh_->src[0]), static_cast<const dspark::Cand2*>(sh_->src[1]),
+                                      static_cast<const dspark::Cand2*>(sh_->src[2]), static_cast<const dspark::Cand2*>(sh_->src[3]),
+                                      dst, rows);
     CUDA_CHECK(cudaStreamSynchronize(s));
     sh_->bar.arrive_and_wait();
   }

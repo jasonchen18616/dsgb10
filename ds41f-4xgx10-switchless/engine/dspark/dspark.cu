@@ -9,6 +9,7 @@
 #include "attn/attn_common.cuh"
 #include "attn/launch.h"
 #include "common/check.h"
+#include "dspark/cf_gumbel_weights.h"
 #include "weights/loader.h"
 
 namespace dspark {
@@ -39,8 +40,23 @@ int nd_env(const char* name) {
   const char* e = getenv(name);
   if (!e || !*e) return kDraftModel;
   const int v = atoi(e);
-  if (v < kDraftModel || v > kDraft) die("%s=%s: %d..%d", name, e, kDraftModel, kDraft);
+  if (v < 3 || v > kDraft) die("%s=%s: 3..%d", name, e, kDraft);
   return v;
+}
+int head4_max_r() {
+  static const int v = getenv("DSGB10_HEAD4_MAX_R") ? atoi(getenv("DSGB10_HEAD4_MAX_R")) : 32;
+  return v;
+}
+void draft_mt_cfg(int& qb_mt, int& ob_mt) {
+  static const std::pair<int, int> mt = [] {
+    int a = 2, b = 2;
+    if (const char* e = getenv("DSGB10_DRAFT_MT"); e && *e) {
+      if (std::sscanf(e, "%d,%d", &a, &b) != 2 || (a != 1 && a != 2) || (b != 1 && b != 2))
+        die("DSGB10_DRAFT_MT=%s (expected 1|2,1|2)", e);
+    }
+    return std::make_pair(a, b);
+  }();
+  qb_mt = mt.first, ob_mt = mt.second;
 }
 
 __nv_bfloat16* bf(uint16_t* p) { return reinterpret_cast<__nv_bfloat16*>(p); }
@@ -87,6 +103,19 @@ __global__ void __launch_bounds__(256) accept_prep_kernel(const uint16_t* mh, co
   const int n = *count, off = row0 ? *row0 : 0;
   if (r == 0 && c == 0) *start = *pos0 + n - 1;
   const float v = r < n ? bf2f(mh[(size_t)(r + off) * kMainK + c]) : 0.f;
+  const float sc = attn::fp8_block_scale(attn::warp_max(fabsf(v)));
+  hq[(size_t)r * kMainK + c] = attn::fp8_code(v, sc);
+  if ((threadIdx.x & 31) == 0) hs[(size_t)r * (kMainK / 32) + c / 32] = attn::f_to_ue8m0(sc);
+}
+
+// accept_batch, kernel 1: quantizes up to max_rows compacted rows mh[src_rows[r]] (r < *count, else 0) into hq/hs.
+__global__ void __launch_bounds__(256) accept_batch_prep_kernel(const uint16_t* mh, const int* src_rows,
+                                                                const int* count, uint8_t* hq, uint8_t* hs) {
+  pdl_trigger();
+  pdl_wait();
+  const int r = blockIdx.y, c = blockIdx.x * 256 + threadIdx.x;
+  const int n = *count;
+  const float v = r < n ? bf2f(mh[(size_t)src_rows[r] * kMainK + c]) : 0.f;
   const float sc = attn::fp8_block_scale(attn::warp_max(fabsf(v)));
   hq[(size_t)r * kMainK + c] = attn::fp8_code(v, sc);
   if ((threadIdx.x & 31) == 0) hs[(size_t)r * (kMainK / 32) + c / 32] = attn::f_to_ue8m0(sc);
@@ -206,15 +235,92 @@ __global__ void __launch_bounds__(32 * kDraft) router3_kernel(const float* logit
 // and emb, its ids (ids + 8 ent[q]), column q of the pass's candidates [j][4] (gcand, cand), its own CTA
 // candidates and counter: the chain of each entry as alone, in the same order. Without BATCH every offset is
 // zero and the kernel is the one-session one.
+__device__ __forceinline__ Cand2 merge_cand2(Cand2 a, Cand2 b) {
+  if (better(b.v1, b.id1, a.v1, a.id1)) {
+    Cand2 t = a;
+    a = b;
+    b = t;
+  }
+  if (b.id1 != a.id1 && better(b.v1, b.id1, a.v2, a.id2)) {
+    a.v2 = b.v1;
+    a.id2 = b.id1;
+  }
+  if (b.id2 != a.id1 && better(b.v2, b.id2, a.v2, a.id2)) {
+    a.v2 = b.v2;
+    a.id2 = b.id2;
+  }
+  return a;
+}
+__device__ __forceinline__ Cand2 shfl_xor_cand2(Cand2 a, int o) {
+  Cand2 b;
+  b.v1 = __shfl_xor_sync(0xffffffffu, a.v1, o);
+  b.v2 = __shfl_xor_sync(0xffffffffu, a.v2, o);
+  b.id1 = __shfl_xor_sync(0xffffffffu, a.id1, o);
+  b.id2 = __shfl_xor_sync(0xffffffffu, a.id2, o);
+  return b;
+}
+__device__ __forceinline__ int pick_top2(const Cand2& gc, const NoiseSamp* nz, int en, int pos, Top2Cfg cfg) {
+  if (!cfg.on || !nz || gc.id2 >= kVocab || gc.id2 < 0) return gc.id1;
+  const NoiseSamp sp = nz[en];
+  if (!(sp.temperature > 0.f) || sp.top_k <= 0 || !(sp.top_k & kNoiseGumbel)) return gc.id1;
+  const float d = gc.v1 - gc.v2;
+  const bool p10 = sp.top_p >= 1.f;
+  const float dmax = p10 ? cfg.dmax_p10 : cfg.dmax_p95;
+  if (!(d < dmax)) return gc.id1;
+  const float a = p10 ? cfg.a_p10 : cfg.a_p95;
+  const float b = p10 ? cfg.b_p10 : cfg.b_p95;
+  const float g1 = nz_gumbel(sp.seed, pos, gc.id1);
+  const float g2 = nz_gumbel(sp.seed, pos, gc.id2);
+  return (g2 - g1) > (a * d + b) / sp.temperature ? gc.id2 : gc.id1;
+}
+__device__ __forceinline__ int pick_top8(const Cand2* raw4, const Cand2& gc, const NoiseSamp* nz, int en, int pos,
+                                         Top2Cfg cfg) {
+  if (!raw4) return pick_top2(gc, nz, en, pos, cfg);
+  if (!cfg.on || !nz || gc.id2 >= kVocab || gc.id2 < 0) return gc.id1;
+  const NoiseSamp sp = nz[en];
+  if (!(sp.temperature > 0.f) || sp.top_k <= 0 || !(sp.top_k & kNoiseGumbel)) return gc.id1;
+  const float d2 = gc.v1 - gc.v2;
+  const bool p10 = sp.top_p >= 1.f;
+  const float dmax = p10 ? cfg.dmax_p10 : cfg.dmax_p95;
+  if (!(d2 < dmax)) return gc.id1;
+  const float a = p10 ? cfg.a_p10 : cfg.a_p95;
+  const float b = p10 ? cfg.b_p10 : cfg.b_p95;
+  const float invT = 1.f / sp.temperature;
+  const float g0 = nz_gumbel(sp.seed, pos, gc.id1);
+  int best_id = gc.id1;
+  float best_margin = b * invT;
+#pragma unroll
+  for (int k = 0; k < kRanks; ++k) {
+    const Cand2 r = raw4[k];
+    const float vs[2] = {r.v1, r.v2};
+    const int ids[2] = {r.id1, r.id2};
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const int cid = ids[i];
+      if (cid == gc.id1 || cid < 0 || cid >= kVocab) continue;
+      const float d = gc.v1 - vs[i];
+      if (!(d < dmax)) continue;
+      const float m = (nz_gumbel(sp.seed, pos, cid) - g0) - (a * d) * invT;
+      if (m > best_margin || (m == best_margin && best_id != gc.id1 && cid < best_id)) {
+        best_margin = m;
+        best_id = cid;
+      }
+    }
+  }
+  return best_id;
+}
+
 template <bool F8, bool BATCH>
-__global__ void __launch_bounds__(256) markov_kernel(int j, const int* ids, const Cand* gcand, const int* forced,
-                                                     const uint16_t* membed, const uint8_t* mhead,
+__global__ void __launch_bounds__(256) markov_kernel(int j, const int* ids, const Cand2* gcand, const Cand2* graw4,
+                                                     const int* forced, const uint16_t* membed, const uint8_t* mhead,
                                                      const uint8_t* mscale, const float* logits, float* dl,
-                                                     float* bias_out, uint16_t* emb, Cand* cta, Cand* cand,
+                                                     float* bias_out, uint16_t* emb, Cand2* cta, Cand2* cand,
                                                      unsigned* counter, int vbase, const int* ent,
-                                                     const NoiseSamp* nz, const int* start, CoupleTd ctd) {
+                                                     const NoiseSamp* nz, const int* start, CoupleTd ctd,
+                                                     const NoiseSamp* t2_nz, Top2Cfg t2) {
   __shared__ float e[kMarkov];
-  __shared__ Cand red[8];
+  __shared__ Cand2 red[8];
+  __shared__ int s_tok;
   __shared__ bool last;
   pdl_trigger();
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -239,7 +345,15 @@ __global__ void __launch_bounds__(256) markov_kernel(int j, const int* ids, cons
       w[kc] = __ldg(reinterpret_cast<const uint4*>(mhead + (size_t)g * 4096 + kc * 512 + lane * 16));
   }
   pdl_wait();
-  const int tok = forced ? forced[j] : j == 0 ? ids[0] : gcand[(j - 1) * cs + q].id;
+  if (threadIdx.x == 0) {
+    const int idx_prev = (j - 1) * cs + q;
+    s_tok = forced ? forced[j]
+                   : j == 0 ? ids[0]
+                            : pick_top8(graw4 ? graw4 + idx_prev * kRanks : nullptr, gcand[idx_prev], t2_nz, en,
+                                        start ? start[en] + j : 0, t2);
+  }
+  __syncthreads();
+  const int tok = s_tok;
   if (threadIdx.x < kMarkov / 2) {
     const uint32_t v = reinterpret_cast<const uint32_t*>(membed + (size_t)tok * kMarkov)[threadIdx.x];
     e[2 * threadIdx.x] = bf2f(v & 0xFFFF);
@@ -273,28 +387,25 @@ __global__ void __launch_bounds__(256) markov_kernel(int j, const int* ids, cons
   acc += __shfl_xor_sync(0xffffffffu, acc, 2);
   const int row = g * 8 + (lane >> 2);
   float v = __fadd_rn(logits[(size_t)jr * kVocabRank + row], acc);
-  if ((lane & 3) == 0) {
+  const bool owner = (lane & 3) == 0;
+  if (owner) {
     dl[(size_t)jr * kVocabRank + row] = v;
     if (bias_out) bias_out[(size_t)jr * kVocabRank + row] = acc;
   }
-  int id = vbase + row;
+  const int id = vbase + row;
   if (nz) {  // couple: a sampled entry on the Gumbel path picks by its own noise (the lanes that reach the reduction)
     const NoiseSamp sp = nz[en];
-    if (sp.temperature > 0.f && sp.top_k > 0 && (sp.top_k & kNoiseGumbel) && (lane & 3) == 0)
+    if (sp.temperature > 0.f && sp.top_k > 0 && (sp.top_k & kNoiseGumbel) && owner)
       v = v * (ctd.inv[j] / sp.temperature) + nz_gumbel(sp.seed, start[en] + 1 + j, id);
   }
+  Cand2 cur = owner ? Cand2{v, -INFINITY, id, 1 << 30} : Cand2{-INFINITY, -INFINITY, 1 << 30, 1 << 30};
 #pragma unroll
-  for (int o = 16; o >= 4; o >>= 1) {
-    const float ov = __shfl_xor_sync(0xffffffffu, v, o);
-    const int oid = __shfl_xor_sync(0xffffffffu, id, o);
-    if (better(ov, oid, v, id)) v = ov, id = oid;
-  }
-  if (lane == 0) red[warp] = {v, id};
+  for (int o = 16; o >= 4; o >>= 1) cur = merge_cand2(cur, shfl_xor_cand2(cur, o));
+  if (lane == 0) red[warp] = cur;
   __syncthreads();
   if (threadIdx.x == 0) {
-    Cand b = red[0];
-    for (int i = 1; i < 8; ++i)
-      if (better(red[i].v, red[i].id, b.v, b.id)) b = red[i];
+    Cand2 b = red[0];
+    for (int i = 1; i < 8; ++i) b = merge_cand2(b, red[i]);
     cta[blockIdx.x] = b;
     __threadfence();
     last = atomicAdd(counter, 1u) == gridDim.x - 1;
@@ -302,26 +413,470 @@ __global__ void __launch_bounds__(256) markov_kernel(int j, const int* ids, cons
   __syncthreads();
   if (!last) return;
   __threadfence();
-  Cand b{-INFINITY, 1 << 30};
+  Cand2 b{-INFINITY, -INFINITY, 1 << 30, 1 << 30};
   for (int i = threadIdx.x; i < (int)gridDim.x; i += blockDim.x) {
-    const float cv = __ldcg(&cta[i].v);
-    const int ci = __ldcg(&cta[i].id);
-    if (better(cv, ci, b.v, b.id)) b = {cv, ci};
+    const uint4 cw = __ldcg(reinterpret_cast<const uint4*>(&cta[i]));
+    b = merge_cand2(b, Cand2{__uint_as_float(cw.x), __uint_as_float(cw.y), (int)cw.z, (int)cw.w});
   }
 #pragma unroll
-  for (int o = 16; o > 0; o >>= 1) {
-    const float ov = __shfl_xor_sync(0xffffffffu, b.v, o);
-    const int oid = __shfl_xor_sync(0xffffffffu, b.id, o);
-    if (better(ov, oid, b.v, b.id)) b = {ov, oid};
-  }
+  for (int o = 16; o > 0; o >>= 1) b = merge_cand2(b, shfl_xor_cand2(b, o));
   if (lane == 0) red[warp] = b;
   __syncthreads();
   if (threadIdx.x == 0) {
-    for (int i = 1; i < 8; ++i)
-      if (better(red[i].v, red[i].id, b.v, b.id)) b = red[i];
+    for (int i = 1; i < 8; ++i) b = merge_cand2(b, red[i]);
     cand[j * cs + q] = b;
     *counter = 0;
   }
+}
+
+// Register-shared multi-entry FP8 Markov step: loads mhead ONCE per warp and processes all n_ents entries (n_ents <= MAX_Q)
+// simultaneously in registers, bit-identical per entry to markov_kernel<true, true>.
+template <int MAX_Q>
+__global__ void __launch_bounds__(256) markov_batch_kernel(int j, int n_ents, const int* ids, const Cand2* gcand,
+                                                           const Cand2* graw4, const uint16_t* membed,
+                                                           const uint8_t* mhead, const uint8_t* mscale,
+                                                           const float* logits, float* dl, uint16_t* emb, Cand2* cta,
+                                                           Cand2* cand, unsigned* counter, int vbase, const int* ent,
+                                                           const NoiseSamp* nz, const int* start, CoupleTd ctd,
+                                                           const NoiseSamp* t2_nz, Top2Cfg t2) {
+  __shared__ float e[MAX_Q][kMarkov];
+  __shared__ Cand2 red[8];
+  __shared__ int s_tok[MAX_Q];
+  __shared__ bool last;
+  pdl_trigger();
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int g = blockIdx.x * 8 + warp;
+  uint4 w[4];
+#pragma unroll
+  for (int p = 0; p < 4; ++p)
+    w[p] = __ldg(reinterpret_cast<const uint4*>(mhead + (size_t)g * 2048 + p * 512 + lane * 16));
+  const uint2 ws = __ldg(reinterpret_cast<const uint2*>(mscale + (size_t)(g / 4) * 8));
+  pdl_wait();
+  if (threadIdx.x < n_ents) {
+    const int q = threadIdx.x, en = ent[q], idx_prev = (j - 1) * kCandStride + q;
+    s_tok[q] = j == 0 ? ids[8 * en]
+                      : pick_top8(graw4 ? graw4 + idx_prev * kRanks : nullptr, gcand[idx_prev], t2_nz, en,
+                                  start[en] + j, t2);
+  }
+  __syncthreads();
+  for (int q = 0; q < n_ents; ++q) {
+    const int tok = s_tok[q];
+    if (threadIdx.x < kMarkov / 2) {
+      const uint32_t v = reinterpret_cast<const uint32_t*>(membed + (size_t)tok * kMarkov)[threadIdx.x];
+      e[q][2 * threadIdx.x] = bf2f(v & 0xFFFF);
+      e[q][2 * threadIdx.x + 1] = bf2f(v >> 16);
+      if (blockIdx.x == 0) reinterpret_cast<uint32_t*>(emb + (size_t)(q * g_ndb + j) * kMarkov)[threadIdx.x] = v;
+    }
+  }
+  __syncthreads();
+  float acc[MAX_Q];
+#pragma unroll
+  for (int q = 0; q < MAX_Q; ++q) acc[q] = 0.f;
+  const int e0 = (lane & 3) * 8;
+#pragma unroll
+  for (int kc = 0; kc < 8; ++kc) {
+    const float sc = attn::ue8m0_to_f((uint8_t)((kc < 4 ? ws.x : ws.y) >> (8 * (kc & 3))));
+    const uint32_t u[2] = {kc & 1 ? w[kc / 2].z : w[kc / 2].x, kc & 1 ? w[kc / 2].w : w[kc / 2].y};
+    float wf[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      wf[i] = __fmul_rn(attn::e4m3_to_f((uint8_t)(u[i / 4] >> (8 * (i % 4)))), sc);
+    for (int q = 0; q < n_ents; ++q) {
+      const float* eq = &e[q][kc * 32 + e0];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) acc[q] = fmaf(wf[i], eq[i], acc[q]);
+    }
+  }
+  const int row = g * 8 + (lane >> 2);
+  const int id0 = vbase + row;
+  const bool owner = (lane & 3) == 0;
+  for (int q = 0; q < n_ents; ++q) {
+    float a = acc[q];
+    a += __shfl_xor_sync(0xffffffffu, a, 1);
+    a += __shfl_xor_sync(0xffffffffu, a, 2);
+    const int jr = q * g_ndb + j;
+    float v = __fadd_rn(logits[(size_t)jr * kVocabRank + row], a);
+    if (owner) dl[(size_t)jr * kVocabRank + row] = v;
+    if (nz) {
+      const int en = ent[q];
+      const NoiseSamp sp = nz[en];
+      if (sp.temperature > 0.f && sp.top_k > 0 && (sp.top_k & kNoiseGumbel) && owner)
+        v = v * (ctd.inv[j] / sp.temperature) + nz_gumbel(sp.seed, start[en] + 1 + j, id0);
+    }
+    Cand2 cur = owner ? Cand2{v, -INFINITY, id0, 1 << 30} : Cand2{-INFINITY, -INFINITY, 1 << 30, 1 << 30};
+#pragma unroll
+    for (int o = 16; o >= 4; o >>= 1) cur = merge_cand2(cur, shfl_xor_cand2(cur, o));
+    if (lane == 0) red[warp] = cur;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      Cand2 b = red[0];
+      for (int i = 1; i < 8; ++i) b = merge_cand2(b, red[i]);
+      cta[q * kMarkovCtas + blockIdx.x] = b;
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    __threadfence();
+    last = atomicAdd(counter, 1u) == gridDim.x - 1;
+  }
+  __syncthreads();
+  if (!last) return;
+  __threadfence();
+  for (int q = 0; q < n_ents; ++q) {
+    const Cand2* qcta = cta + q * kMarkovCtas;
+    Cand2 b{-INFINITY, -INFINITY, 1 << 30, 1 << 30};
+    for (int i = threadIdx.x; i < (int)gridDim.x; i += blockDim.x) {
+      const uint4 cw = __ldcg(reinterpret_cast<const uint4*>(&qcta[i]));
+      b = merge_cand2(b, Cand2{__uint_as_float(cw.x), __uint_as_float(cw.y), (int)cw.z, (int)cw.w});
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) b = merge_cand2(b, shfl_xor_cand2(b, o));
+    if (lane == 0) red[warp] = b;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      for (int i = 1; i < 8; ++i) b = merge_cand2(b, red[i]);
+      cand[j * kCandStride + q] = b;
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) *counter = 0;
+}
+
+// Compile-time fixed-Q multi-entry FP8 Markov step (Q = 2, 3, 4): eliminates dynamic acc[q] local-memory
+// spills (STACK:0 vs 48 B / 70 LDL+STL) while preserving bit-identical per-entry arithmetic.
+template <int Q>
+__global__ void __launch_bounds__(256) markov_batch_fixed(int j, const int* ids, const Cand2* gcand,
+                                                          const Cand2* graw4, const uint16_t* membed,
+                                                          const uint8_t* mhead, const uint8_t* mscale,
+                                                          const float* logits, float* dl, uint16_t* emb, Cand2* cta,
+                                                          Cand2* cand, unsigned* counter, int vbase, const int* ent,
+                                                          const NoiseSamp* nz, const int* start, CoupleTd ctd,
+                                                          const NoiseSamp* t2_nz, Top2Cfg t2) {
+  __shared__ float e[Q][kMarkov];
+  __shared__ Cand2 red[8];
+  __shared__ int s_tok[Q];
+  __shared__ bool last;
+  pdl_trigger();
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int g = blockIdx.x * 8 + warp;
+  uint4 w[4];
+#pragma unroll
+  for (int p = 0; p < 4; ++p)
+    w[p] = __ldg(reinterpret_cast<const uint4*>(mhead + (size_t)g * 2048 + p * 512 + lane * 16));
+  const uint2 ws = __ldg(reinterpret_cast<const uint2*>(mscale + (size_t)(g / 4) * 8));
+  pdl_wait();
+  if (threadIdx.x < Q) {
+    const int q = threadIdx.x, en = ent[q], idx_prev = (j - 1) * kCandStride + q;
+    s_tok[q] = j == 0 ? ids[8 * en]
+                      : pick_top8(graw4 ? graw4 + idx_prev * kRanks : nullptr, gcand[idx_prev], t2_nz, en,
+                                  start[en] + j, t2);
+  }
+  __syncthreads();
+#pragma unroll
+  for (int q = 0; q < Q; ++q) {
+    const int tok = s_tok[q];
+    if (threadIdx.x < kMarkov / 2) {
+      const uint32_t v = reinterpret_cast<const uint32_t*>(membed + (size_t)tok * kMarkov)[threadIdx.x];
+      e[q][2 * threadIdx.x] = bf2f(v & 0xFFFF);
+      e[q][2 * threadIdx.x + 1] = bf2f(v >> 16);
+      if (blockIdx.x == 0) reinterpret_cast<uint32_t*>(emb + (size_t)(q * g_ndb + j) * kMarkov)[threadIdx.x] = v;
+    }
+  }
+  __syncthreads();
+  float acc[Q];
+#pragma unroll
+  for (int q = 0; q < Q; ++q) acc[q] = 0.f;
+  const int e0 = (lane & 3) * 8;
+#pragma unroll
+  for (int kc = 0; kc < 8; ++kc) {
+    const float sc = attn::ue8m0_to_f((uint8_t)((kc < 4 ? ws.x : ws.y) >> (8 * (kc & 3))));
+    const uint32_t u[2] = {kc & 1 ? w[kc / 2].z : w[kc / 2].x, kc & 1 ? w[kc / 2].w : w[kc / 2].y};
+    float wf[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      wf[i] = __fmul_rn(attn::e4m3_to_f((uint8_t)(u[i / 4] >> (8 * (i % 4)))), sc);
+#pragma unroll
+    for (int q = 0; q < Q; ++q) {
+      const float* eq = &e[q][kc * 32 + e0];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) acc[q] = fmaf(wf[i], eq[i], acc[q]);
+    }
+  }
+  const int row = g * 8 + (lane >> 2);
+  const int id0 = vbase + row;
+  const bool owner = (lane & 3) == 0;
+#pragma unroll
+  for (int q = 0; q < Q; ++q) {
+    float a = acc[q];
+    a += __shfl_xor_sync(0xffffffffu, a, 1);
+    a += __shfl_xor_sync(0xffffffffu, a, 2);
+    const int jr = q * g_ndb + j;
+    float v = __fadd_rn(logits[(size_t)jr * kVocabRank + row], a);
+    if (owner) dl[(size_t)jr * kVocabRank + row] = v;
+    if (nz) {
+      const int en = ent[q];
+      const NoiseSamp sp = nz[en];
+      if (sp.temperature > 0.f && sp.top_k > 0 && (sp.top_k & kNoiseGumbel) && owner)
+        v = v * (ctd.inv[j] / sp.temperature) + nz_gumbel(sp.seed, start[en] + 1 + j, id0);
+    }
+    Cand2 cur = owner ? Cand2{v, -INFINITY, id0, 1 << 30} : Cand2{-INFINITY, -INFINITY, 1 << 30, 1 << 30};
+#pragma unroll
+    for (int o = 16; o >= 4; o >>= 1) cur = merge_cand2(cur, shfl_xor_cand2(cur, o));
+    if (lane == 0) red[warp] = cur;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      Cand2 b = red[0];
+      for (int i = 1; i < 8; ++i) b = merge_cand2(b, red[i]);
+      cta[q * kMarkovCtas + blockIdx.x] = b;
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    __threadfence();
+    last = atomicAdd(counter, 1u) == gridDim.x - 1;
+  }
+  __syncthreads();
+  if (!last) return;
+  __threadfence();
+#pragma unroll
+  for (int q = 0; q < Q; ++q) {
+    const Cand2* qcta = cta + q * kMarkovCtas;
+    Cand2 b{-INFINITY, -INFINITY, 1 << 30, 1 << 30};
+    for (int i = threadIdx.x; i < (int)gridDim.x; i += blockDim.x) {
+      const uint4 cw = __ldcg(reinterpret_cast<const uint4*>(&qcta[i]));
+      b = merge_cand2(b, Cand2{__uint_as_float(cw.x), __uint_as_float(cw.y), (int)cw.z, (int)cw.w});
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) b = merge_cand2(b, shfl_xor_cand2(b, o));
+    if (lane == 0) red[warp] = b;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      for (int i = 1; i < 8; ++i) b = merge_cand2(b, red[i]);
+      cand[j * kCandStride + q] = b;
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) *counter = 0;
+}
+
+// ---- Phase 3A: 16-byte MarkovPacket fused top-2 + local sumexp (zero dl write, zero cf_scan, zero trailing gather) ----
+__device__ __forceinline__ uint32_t pack_pkt_ids(int lid1, int lid2) {
+  const uint32_t v1 = (lid1 >= 0 && lid1 < kVocabRank) ? ((1u << 30) | (uint32_t)lid1) : 0u;
+  const uint32_t v2 = (lid2 >= 0 && lid2 < kVocabRank) ? ((1u << 31) | ((uint32_t)lid2 << 15)) : 0u;
+  return v1 | v2;
+}
+__device__ __forceinline__ int pkt_id1(uint32_t pk) { return (pk & (1u << 30)) ? (int)(pk & 0x7FFFu) : (1 << 30); }
+__device__ __forceinline__ int pkt_id2(uint32_t pk) { return (pk & (1u << 31)) ? (int)((pk >> 15) & 0x7FFFu) : (1 << 30); }
+
+__device__ __forceinline__ MarkovPkt merge_pkt(MarkovPkt a, MarkovPkt b) {
+  const float nm = fmaxf(a.v1, b.v1);
+  const float sa = (a.v1 > -INFINITY) ? (a.sumexp * expf(a.v1 - nm)) : 0.f;
+  const float sb = (b.v1 > -INFINITY) ? (b.sumexp * expf(b.v1 - nm)) : 0.f;
+  const float se = sa + sb;
+  int ai1 = pkt_id1(a.packed), ai2 = pkt_id2(a.packed);
+  int bi1 = pkt_id1(b.packed), bi2 = pkt_id2(b.packed);
+  float av1 = a.v1, av2 = a.v2, bv1 = b.v1, bv2 = b.v2;
+  if (better(bv1, bi1, av1, ai1)) {
+    float tv1 = av1, tv2 = av2; int ti1 = ai1, ti2 = ai2;
+    av1 = bv1, av2 = bv2, ai1 = bi1, ai2 = bi2;
+    bv1 = tv1, bv2 = tv2, bi1 = ti1, bi2 = ti2;
+  }
+  if (bi1 != ai1 && better(bv1, bi1, av2, ai2)) av2 = bv1, ai2 = bi1;
+  if (bi2 != ai1 && better(bv2, bi2, av2, ai2)) av2 = bv2, ai2 = bi2;
+  return MarkovPkt{av1, av2, se, pack_pkt_ids(ai1, ai2)};
+}
+__device__ __forceinline__ MarkovPkt shfl_xor_pkt(MarkovPkt a, int o) {
+  MarkovPkt b;
+  b.v1 = __shfl_xor_sync(0xffffffffu, a.v1, o);
+  b.v2 = __shfl_xor_sync(0xffffffffu, a.v2, o);
+  b.sumexp = __shfl_xor_sync(0xffffffffu, a.sumexp, o);
+  b.packed = __shfl_xor_sync(0xffffffffu, a.packed, o);
+  return b;
+}
+
+// C=1 fused FP8 Markov step producing 16-byte MarkovPkt (top-2 + local sumexp) without writing dl[].
+__global__ void __launch_bounds__(256) markov_pkt_kernel(int j, const int* ids, const Cand2* gcand, const int* forced,
+                                                         const uint16_t* membed, const uint8_t* mhead,
+                                                         const uint8_t* mscale, const float* logits, uint16_t* emb,
+                                                         MarkovPkt* cta, MarkovPkt* pkt_out, unsigned* counter,
+                                                         const int* start, const NoiseSamp* t2_nz, Top2Cfg t2) {
+  __shared__ float e[kMarkov];
+  __shared__ MarkovPkt red[8];
+  __shared__ bool last;
+  pdl_trigger();
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int g = blockIdx.x * 8 + warp;
+  uint4 w[4];
+#pragma unroll
+  for (int p = 0; p < 4; ++p)
+    w[p] = __ldg(reinterpret_cast<const uint4*>(mhead + (size_t)g * 2048 + p * 512 + lane * 16));
+  const uint2 ws = __ldg(reinterpret_cast<const uint2*>(mscale + (size_t)(g / 4) * 8));
+  pdl_wait();
+  const int tok = forced ? forced[j]
+                         : j == 0 ? ids[0]
+                                  : pick_top2(gcand[j - 1], t2_nz, 0, start ? start[0] + j : 0, t2);
+  if (threadIdx.x < kMarkov / 2) {
+    const uint32_t v = reinterpret_cast<const uint32_t*>(membed + (size_t)tok * kMarkov)[threadIdx.x];
+    e[2 * threadIdx.x] = bf2f(v & 0xFFFF);
+    e[2 * threadIdx.x + 1] = bf2f(v >> 16);
+    if (blockIdx.x == 0) reinterpret_cast<uint32_t*>(emb + j * kMarkov)[threadIdx.x] = v;
+  }
+  __syncthreads();
+  float acc = 0.f;
+  const int e0 = (lane & 3) * 8;
+#pragma unroll
+  for (int kc = 0; kc < 8; ++kc) {
+    const float sc = attn::ue8m0_to_f((uint8_t)((kc < 4 ? ws.x : ws.y) >> (8 * (kc & 3))));
+    const uint32_t u[2] = {kc & 1 ? w[kc / 2].z : w[kc / 2].x, kc & 1 ? w[kc / 2].w : w[kc / 2].y};
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      acc = fmaf(__fmul_rn(attn::e4m3_to_f((uint8_t)(u[i / 4] >> (8 * (i % 4)))), sc), e[kc * 32 + e0 + i], acc);
+  }
+  acc += __shfl_xor_sync(0xffffffffu, acc, 1);
+  acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+  const int row = g * 8 + (lane >> 2);
+  const float v = __fadd_rn(logits[(size_t)j * kVocabRank + row], acc);
+  const bool owner = (lane & 3) == 0;
+  Cand2 cur = owner ? Cand2{v, -INFINITY, row, 1 << 30} : Cand2{-INFINITY, -INFINITY, 1 << 30, 1 << 30};
+#pragma unroll
+  for (int o = 16; o >= 4; o >>= 1) cur = merge_cand2(cur, shfl_xor_cand2(cur, o));
+  const float wmax = __shfl_sync(0xffffffffu, cur.v1, 0);
+  float se = (owner && wmax > -INFINITY) ? expf(v - wmax) : 0.f;
+#pragma unroll
+  for (int o = 16; o >= 4; o >>= 1) se += __shfl_xor_sync(0xffffffffu, se, o);
+  if (lane == 0) red[warp] = MarkovPkt{cur.v1, cur.v2, se, pack_pkt_ids(cur.id1, cur.id2)};
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    MarkovPkt b = red[0];
+    for (int i = 1; i < 8; ++i) b = merge_pkt(b, red[i]);
+    cta[blockIdx.x] = b;
+    __threadfence();
+    last = atomicAdd(counter, 1u) == gridDim.x - 1;
+  }
+  __syncthreads();
+  if (!last) return;
+  __threadfence();
+  MarkovPkt b{-INFINITY, -INFINITY, 0.f, 0u};
+  for (int i = threadIdx.x; i < (int)gridDim.x; i += blockDim.x) {
+    const uint4 cw = __ldcg(reinterpret_cast<const uint4*>(&cta[i]));
+    b = merge_pkt(b, MarkovPkt{__uint_as_float(cw.x), __uint_as_float(cw.y), __uint_as_float(cw.z), cw.w});
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) b = merge_pkt(b, shfl_xor_pkt(b, o));
+  if (lane == 0) red[warp] = b;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    b = red[0];
+    for (int i = 1; i < 8; ++i) b = merge_pkt(b, red[i]);
+    pkt_out[j] = b;
+    *counter = 0;
+  }
+}
+
+// Fixed-Q batched fused FP8 Markov step (Q = 1..4): STACK:0, zero bdl[] write, emits MarkovPkt (top-2 + local sumexp).
+template <int Q>
+__global__ void __launch_bounds__(256) markov_batch_pkt_fixed(int j, const int* ids, const Cand2* gcand,
+                                                              const uint16_t* membed, const uint8_t* mhead,
+                                                              const uint8_t* mscale, const float* logits, uint16_t* emb,
+                                                              MarkovPkt* cta, MarkovPkt* pkt_out, unsigned* counter,
+                                                              const int* ent, const int* start, const NoiseSamp* t2_nz,
+                                                              Top2Cfg t2) {
+  __shared__ float e[Q][kMarkov];
+  __shared__ MarkovPkt red[8];
+  __shared__ bool last;
+  pdl_trigger();
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int g = blockIdx.x * 8 + warp;
+  uint4 w[4];
+#pragma unroll
+  for (int p = 0; p < 4; ++p)
+    w[p] = __ldg(reinterpret_cast<const uint4*>(mhead + (size_t)g * 2048 + p * 512 + lane * 16));
+  const uint2 ws = __ldg(reinterpret_cast<const uint2*>(mscale + (size_t)(g / 4) * 8));
+  pdl_wait();
+#pragma unroll
+  for (int q = 0; q < Q; ++q) {
+    const int en = ent[q];
+    const int tok =
+        j == 0 ? ids[8 * en] : pick_top2(gcand[(j - 1) * kCandStride + q], t2_nz, en, start[en] + j, t2);
+    if (threadIdx.x < kMarkov / 2) {
+      const uint32_t v = reinterpret_cast<const uint32_t*>(membed + (size_t)tok * kMarkov)[threadIdx.x];
+      e[q][2 * threadIdx.x] = bf2f(v & 0xFFFF);
+      e[q][2 * threadIdx.x + 1] = bf2f(v >> 16);
+      if (blockIdx.x == 0) reinterpret_cast<uint32_t*>(emb + (size_t)(q * g_ndb + j) * kMarkov)[threadIdx.x] = v;
+    }
+  }
+  __syncthreads();
+  float acc[Q];
+#pragma unroll
+  for (int q = 0; q < Q; ++q) acc[q] = 0.f;
+  const int e0 = (lane & 3) * 8;
+#pragma unroll
+  for (int kc = 0; kc < 8; ++kc) {
+    const float sc = attn::ue8m0_to_f((uint8_t)((kc < 4 ? ws.x : ws.y) >> (8 * (kc & 3))));
+    const uint32_t u[2] = {kc & 1 ? w[kc / 2].z : w[kc / 2].x, kc & 1 ? w[kc / 2].w : w[kc / 2].y};
+    float wf[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      wf[i] = __fmul_rn(attn::e4m3_to_f((uint8_t)(u[i / 4] >> (8 * (i % 4)))), sc);
+#pragma unroll
+    for (int q = 0; q < Q; ++q) {
+      const float* eq = &e[q][kc * 32 + e0];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) acc[q] = fmaf(wf[i], eq[i], acc[q]);
+    }
+  }
+  const int row = g * 8 + (lane >> 2);
+  const bool owner = (lane & 3) == 0;
+#pragma unroll
+  for (int q = 0; q < Q; ++q) {
+    float a = acc[q];
+    a += __shfl_xor_sync(0xffffffffu, a, 1);
+    a += __shfl_xor_sync(0xffffffffu, a, 2);
+    const int jr = q * g_ndb + j;
+    const float v = __fadd_rn(logits[(size_t)jr * kVocabRank + row], a);
+    Cand2 cur = owner ? Cand2{v, -INFINITY, row, 1 << 30} : Cand2{-INFINITY, -INFINITY, 1 << 30, 1 << 30};
+#pragma unroll
+    for (int o = 16; o >= 4; o >>= 1) cur = merge_cand2(cur, shfl_xor_cand2(cur, o));
+    const float wmax = __shfl_sync(0xffffffffu, cur.v1, 0);
+    float se = (owner && wmax > -INFINITY) ? expf(v - wmax) : 0.f;
+#pragma unroll
+    for (int o = 16; o >= 4; o >>= 1) se += __shfl_xor_sync(0xffffffffu, se, o);
+    if (lane == 0) red[warp] = MarkovPkt{cur.v1, cur.v2, se, pack_pkt_ids(cur.id1, cur.id2)};
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      MarkovPkt b = red[0];
+      for (int i = 1; i < 8; ++i) b = merge_pkt(b, red[i]);
+      cta[q * kMarkovCtas + blockIdx.x] = b;
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    __threadfence();
+    last = atomicAdd(counter, 1u) == gridDim.x - 1;
+  }
+  __syncthreads();
+  if (!last) return;
+  __threadfence();
+#pragma unroll
+  for (int q = 0; q < Q; ++q) {
+    const MarkovPkt* qcta = cta + q * kMarkovCtas;
+    MarkovPkt b{-INFINITY, -INFINITY, 0.f, 0u};
+    for (int i = threadIdx.x; i < (int)gridDim.x; i += blockDim.x) {
+      const uint4 cw = __ldcg(reinterpret_cast<const uint4*>(&qcta[i]));
+      b = merge_pkt(b, MarkovPkt{__uint_as_float(cw.x), __uint_as_float(cw.y), __uint_as_float(cw.z), cw.w});
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) b = merge_pkt(b, shfl_xor_pkt(b, o));
+    if (lane == 0) red[warp] = b;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      b = red[0];
+      for (int i = 1; i < 8; ++i) b = merge_pkt(b, red[i]);
+      pkt_out[j * kCandStride + q] = b;
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) *counter = 0;
 }
 
 // The confidence head: conf[j] = [x_j, e_j] . w in fp32 (x_j the head's input before its norm, e_j the Markov
@@ -330,9 +885,10 @@ __global__ void __launch_bounds__(256) markov_kernel(int j, const int* ids, cons
 // candidates [j][4], into entry ent[q]'s ids (ids + 8 ent[q]) and conf (conf + 16 ent[q]).
 template <bool BATCH>
 __global__ void __launch_bounds__(32 * kDraft) conf_kernel(const uint16_t* hx, const uint16_t* emb,
-                                                           const uint16_t* w, const Cand* gcand, int* ids,
-                                                           float* conf, const int* ent, const NoiseSamp* nz, float ca,
-                                                           float cb) {
+                                                           const uint16_t* w, const Cand2* gcand, const Cand2* graw4,
+                                                           int* ids, float* conf, const int* ent, const NoiseSamp* nz,
+                                                           float ca, float cb, const int* start, const NoiseSamp* t2_nz,
+                                                           Top2Cfg t2) {
   __shared__ float c[kDraft];
   pdl_trigger();
   pdl_wait();
@@ -361,7 +917,9 @@ __global__ void __launch_bounds__(32 * kDraft) conf_kernel(const uint16_t* hx, c
   if (lane == 0) {
     c[j] = acc;
     conf[j] = acc;
-    ids[1 + j] = gcand[j * cs + q].id;
+    const int idx_j = j * cs + q;
+    ids[1 + j] = pick_top8(graw4 ? graw4 + idx_j * kRanks : nullptr, gcand[idx_j], t2_nz, en,
+                           start ? start[en] + 1 + j : 0, t2);
   }
   __syncthreads();
   if (threadIdx.x == 0) {
@@ -506,52 +1064,164 @@ __global__ void probe_merge_kernel(const float* grec, const int* path, const flo
   out->rank[j] = rank, out->p_path[j] = pp, out->conf[j] = conf[j], out->lse[j] = lse;
 }
 
-// ---- stack4: the confidence MLP (Draft::enable_cf) -----------------------------------------------------------
-// This rank's record of depth j = blockIdx.x from its biased logits dl[j]: the max, the second (the best below it in
-// better()'s order), and the sum of exp(v - max) in the block's fixed order.
-__global__ void __launch_bounds__(1024) cf_scan_kernel(const float* dl, int vbase, float* rec) {
-  __shared__ float sv[32];
-  __shared__ int si[32];
+// ---- stack4 + neon: single-pass online-softmax + top-2 confidence scan (Gumbel-aware for T > 0) ----------------
+__device__ __forceinline__ void merge_top2(float& m1, int& i1, float& m2, int& i2, float v, int id) {
+  if (better(v, id, m1, i1)) {
+    m2 = m1, i2 = i1;
+    m1 = v, i1 = id;
+  } else if (id != i1 && better(v, id, m2, i2)) {
+    m2 = v, i2 = id;
+  }
+}
+
+__device__ void block_cf_reduce(float& m1, int& i1, float& m2, int& i2, float& s, float* sm1, int* si1, float* sm2,
+                                int* si2, float* ss) {
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    const float om1 = __shfl_xor_sync(0xffffffffu, m1, o);
+    const int oi1 = __shfl_xor_sync(0xffffffffu, i1, o);
+    const float om2 = __shfl_xor_sync(0xffffffffu, m2, o);
+    const int oi2 = __shfl_xor_sync(0xffffffffu, i2, o);
+    const float os = __shfl_xor_sync(0xffffffffu, s, o);
+    const float nm = fmaxf(m1, om1);
+    s = (m1 > -INFINITY ? s * expf(m1 - nm) : 0.f) + (om1 > -INFINITY ? os * expf(om1 - nm) : 0.f);
+    merge_top2(m1, i1, m2, i2, om1, oi1);
+    merge_top2(m1, i1, m2, i2, om2, oi2);
+  }
+  __syncthreads();
+  if (lane == 0) sm1[warp] = m1, si1[warp] = i1, sm2[warp] = m2, si2[warp] = i2, ss[warp] = s;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    m1 = sm1[0], i1 = si1[0], m2 = sm2[0], i2 = si2[0], s = ss[0];
+    for (int w = 1; w < nw; ++w) {
+      const float om1 = sm1[w];
+      const float nm = fmaxf(m1, om1);
+      s = (m1 > -INFINITY ? s * expf(m1 - nm) : 0.f) + (om1 > -INFINITY ? ss[w] * expf(om1 - nm) : 0.f);
+      merge_top2(m1, i1, m2, i2, om1, si1[w]);
+      merge_top2(m1, i1, m2, i2, sm2[w], si2[w]);
+    }
+  }
+}
+
+// This rank's record of depth j = blockIdx.x from its biased logits dl[j]: single-pass (max, second, sum exp).
+// When cf_gumbel is active on a coupled T > 0 entry, scans effective logits dl[i] + (T * Td) * G_i so the MLP sees
+// the actual Gumbel-perturbed margin and probability of the drafted token!
+__global__ void __launch_bounds__(1024) cf_scan_kernel(const float* dl, int vbase, float* rec, const NoiseSamp* nz,
+                                                       const int* start, CoupleTd ctd, bool cf_gumbel) {
+  __shared__ float sm1[32], sm2[32], ss[32];
+  __shared__ int si1[32], si2[32];
   pdl_trigger();
   pdl_wait();
   const int j = blockIdx.x;
   const float* x = dl + (size_t)j * kVocabRank;
-  float m = -INFINITY;
-  int mi = 1 << 30;
-  for (int i = threadIdx.x; i < kVocabRank; i += blockDim.x) {
-    const float v = x[i];
-    if (better(v, vbase + i, m, mi)) m = v, mi = vbase + i;
+  bool cpl = false;
+  float t_td = 0.f;
+  uint64_t seed = 0;
+  int pos = 0;
+  if (cf_gumbel && nz) {
+    const NoiseSamp sp = nz[0];
+    if (sp.temperature > 0.f && sp.top_k > 0 && (sp.top_k & kNoiseGumbel)) {
+      cpl = true;
+      t_td = sp.temperature / ctd.inv[j];
+      seed = sp.seed;
+      pos = start[0] + 1 + j;
+    }
   }
-  block_best(m, mi, sv, si);
-  float s = 0.f;
-  for (int i = threadIdx.x; i < kVocabRank; i += blockDim.x) s += expf(x[i] - m);
-  s = block_sum(s, sv);
-  float m2 = -INFINITY;
-  int m2i = 1 << 30;
+  float m1 = -INFINITY, m2 = -INFINITY, s = 0.f;
+  int i1 = 1 << 30, i2 = 1 << 30;
   for (int i = threadIdx.x; i < kVocabRank; i += blockDim.x) {
-    const float v = x[i];
-    if (vbase + i != mi && better(v, vbase + i, m2, m2i)) m2 = v, m2i = vbase + i;
+    const int id = vbase + i;
+    const float v = cpl ? (x[i] + t_td * nz_gumbel(seed, pos, id)) : x[i];
+    if (v > m1) {
+      s = (m1 > -INFINITY ? s * expf(m1 - v) : 0.f) + 1.f;
+    } else if (m1 > -INFINITY) {
+      s += expf(v - m1);
+    }
+    merge_top2(m1, i1, m2, i2, v, id);
   }
-  block_best(m2, m2i, sv, si);
-  if (threadIdx.x == 0) rec[4 * j] = m, rec[4 * j + 1] = m2, rec[4 * j + 2] = s, rec[4 * j + 3] = 0.f;
+  block_cf_reduce(m1, i1, m2, i2, s, sm1, si1, sm2, si2, ss);
+  if (threadIdx.x == 0) rec[4 * j] = m1, rec[4 * j + 1] = m2, rec[4 * j + 2] = s, rec[4 * j + 3] = 0.f;
 }
+__device__ __forceinline__ float apply_cf_res(float lg, int j, float gm, float gap, float prev_gap, float inv_td_t,
+                                              const CfRes& res) {
+  const float gm_c = fminf(fmaxf(gm, 0.f), 20.f);
+  const float gap_c = fminf(fmaxf(gap, 0.f), 20.f);
+  const float gaps_c = fminf(gap_c * inv_td_t, 20.f);
+  const float is_mode = gap_c <= 1e-5f ? 1.f : 0.f;
+  const float pgap_c = fminf(fmaxf(prev_gap, 0.f), 20.f);
+  float r = __fmaf_rn(res.w_lg, lg, res.b[j]);
+  r = __fmaf_rn(res.w_gm, gm_c, r);
+  r = __fmaf_rn(res.w_loggm, log1pf(gm_c), r);
+  r = __fmaf_rn(res.w_gap, gap_c, r);
+  r = __fmaf_rn(res.w_gaps, gaps_c, r);
+  r = __fmaf_rn(res.w_mode, is_mode, r);
+  r = __fmaf_rn(res.w_pgap, pgap_c, r);
+  return r;
+}
+
+__device__ __forceinline__ float apply_gumbel_mlp(float lg_clean, int j, const Cand2& gc, int d_tok, float gap_12,
+                                                  float neg_log_z, float prev_non_mode, const NoiseSamp& sp, int pos,
+                                                  const GumbelMlpW& W) {
+  const float gd = nz_gumbel(sp.seed, pos, d_tok);
+  const bool is_mode = (d_tok == gc.id1);
+  const float m_minus_vd = is_mode ? 0.f : fmaxf(0.f, gc.v1 - gc.v2);
+  const float rk = is_mode ? 1.f : 2.f;
+  const float z_inv = expf(fminf(0.f, neg_log_z));
+  const float a_mass = fminf(1.f, (1.f + expf(-fmaxf(0.f, gap_12))) * z_inv);
+  float m1 = -20.f;
+  if (gc.id2 >= 0 && gc.id2 < kVocab && gc.id2 != gc.id1) {
+    const float g_other = nz_gumbel(sp.seed, pos, is_mode ? gc.id2 : gc.id1);
+    const float dv = is_mode ? (gc.v2 - gc.v1) : (gc.v1 - gc.v2);
+    m1 = __fmaf_rn(sp.temperature, __fsub_rn(g_other, gd), dv);
+  }
+  const float clamped = fminf(8.f, fmaxf(-8.f, __fadd_rn(lg_clean, gd)));
+  const float race = fmaxf(-16.f, -expf(-clamped));
+  const float f[12] = {lg_clean, gd, gap_12, m_minus_vd, rk, neg_log_z, a_mass, m1, 0.f, prev_non_mode,
+                       (float)(j + 1), race};
+  float xn[12];
+#pragma unroll
+  for (int i = 0; i < 12; ++i) xn[i] = __fmul_rn(__fsub_rn(f[i], W.mu[i]), W.inv_sd[i]);
+  float res = W.b2;
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    float h = W.b1[k];
+#pragma unroll
+    for (int i = 0; i < 12; ++i) h = __fmaf_rn(W.w1[k * 12 + i], xn[i], h);
+    h = fmaxf(h, 0.f);
+    res = __fmaf_rn(W.w2[k], h, res);
+  }
+  // Protect high-confidence code & long-context spans (singleton nucleus at top_p < 1) from negative prose-mean bias.
+  if (sp.top_p < 1.f && (lg_clean > 1.0f || gap_12 > 3.0f) && res < 0.f) res = 0.f;
+  return __fadd_rn(lg_clean, res);
+}
+
 // Every rank's records (gathered in rank order) and the shipped confidence logits -> the MLP's logits in conf[0..4] and
 // their survival in conf[8..12]. One thread, a fixed order of fp32 operations: the same bits on every rank.
-__global__ void cf_mlp_kernel(const float* grec, const float* w, float* conf, int dbg, float* rawout, float tail_a,
-                              float tail_b, const NoiseSamp* nz, float ca, float cb) {
+__global__ void cf_mlp_kernel(const float* grec, const float* w, const Cand2* gcand, const int* ids, float* conf,
+                              int dbg, float* rawout, float tail_a, float tail_b, const NoiseSamp* nz,
+                              const NoiseSamp* samp, const int* start, int gumbel_mlp_on, CoupleTd ctd, float ca,
+                              float cb, CfRes res) {
   pdl_trigger();
   pdl_wait();
   if (threadIdx.x) return;
-  // couple (DSGB10_GCOUPLE_CF): a coupled session's gate logits are A lg + B (the MLP was fitted on argmax drafts)
+  // couple (DSGB10_GCOUPLE_CF / DSGB10_CF_RES): a coupled session's gate logits
   bool cpl = false;
+  float temp = 0.f;
   if (nz) {
     const NoiseSamp sp = nz[0];
     cpl = sp.temperature > 0.f && sp.top_k > 0 && (sp.top_k & kNoiseGumbel);
+    temp = sp.temperature;
   }
-  const int nd = g_nd1;  // blk7: the gathered records are [rank][nd]; the MLP covers the first kCfD depths
-  float x[kCfIn], raw[kCfIn], c[kDraft];
+  const int nd = g_nd1;  // blk7: the gathered records are [rank][nd]; the MLP covers the first min(nd, kCfD) depths
+  const int nd_mlp = nd < kCfD ? nd : kCfD;
+  const float *mu = w, *sd = mu + kCfIn, *w1 = sd + kCfIn, *b1 = w1 + kCfHid * kCfIn, *w2 = b1 + kCfHid,
+              *b2 = w2 + kCfD * kCfHid, *a = b2 + kCfD;
+  float x[kCfIn], raw[kCfIn], c[kDraft], M_arr[kCfD];
+  for (int i = 0; i < kCfIn; ++i) raw[i] = mu[i];  // mean-impute missing depth features when nd < kCfD
+  for (int j = 0; j < kCfD; ++j) c[j] = 0.f, M_arr[j] = 0.f;
   for (int j = kCfD; j < nd; ++j) c[j] = conf[j];
-  for (int j = 0; j < kCfD; ++j) {
+  for (int j = 0; j < nd_mlp; ++j) {
     auto rec = [&](int r) { return grec + (r * nd + j) * 4; };
     float M = -INFINITY;
     for (int r = 0; r < kRanks; ++r) M = fmaxf(M, rec(r)[0]);
@@ -564,12 +1234,11 @@ __global__ void cf_mlp_kernel(const float* grec, const float* w, float* conf, in
       S2 = fmaxf(S2, rec(r)[1]);
       s = __fmaf_rn(rec(r)[2], expf(a - M), s);
     }
+    M_arr[j] = M;
     c[j] = conf[j];
     raw[j] = c[j], raw[kCfD + j] = M - S2, raw[2 * kCfD + j] = -logf(s);
   }
   for (int i = 0; i < kCfIn; ++i) rawout[i] = raw[i];
-  const float *mu = w, *sd = mu + kCfIn, *w1 = sd + kCfIn, *b1 = w1 + kCfHid * kCfIn, *w2 = b1 + kCfHid,
-              *b2 = w2 + kCfD * kCfHid, *a = b2 + kCfD;
   for (int i = 0; i < kCfIn; ++i) x[i] = __fdiv_rn(__fsub_rn(raw[i], mu[i]), sd[i]);
   float out[kCfD];
   for (int j = 0; j < kCfD; ++j) out[j] = b2[j];
@@ -579,14 +1248,43 @@ __global__ void cf_mlp_kernel(const float* grec, const float* w, float* conf, in
     h = fmaxf(h, 0.f);
     for (int j = 0; j < kCfD; ++j) out[j] = __fmaf_rn(w2[j * kCfHid + k], h, out[j]);
   }
-  float p = 1.f;
-  for (int j = 0; j < kCfD; ++j) {
-    float lg = __fmaf_rn(a[j], c[j], out[j]);
-    if (cpl) lg = __fmaf_rn(ca, lg, cb);
+  bool use_gmlp = false;
+  NoiseSamp gsp{};
+  int st_pos = 0;
+  if (gumbel_mlp_on && !cpl && samp && start) {
+    gsp = samp[0];
+    if (gsp.temperature > 0.f && gsp.top_k > 0 && (gsp.top_k & kNoiseGumbel) &&
+        (gumbel_mlp_on == 1 || gsp.top_p >= 0.999f)) {
+      use_gmlp = true;
+      st_pos = start[0];
+    }
+  }
+  float p = 1.f, prev_gap = 0.f, prev_nm = 0.f;
+  for (int j = 0; j < nd_mlp; ++j) {
+    const float lg_clean = __fmaf_rn(a[j], c[j], out[j]);
+    const Cand2 gc = gcand[j];
+    const float gm = gc.v1 - gc.v2;
+    const float gap = M_arr[j] - gc.v1;
+    rawout[15 + j] = lg_clean;
+    rawout[20 + j] = gm;
+    rawout[25 + j] = gap;
+    float lg = lg_clean;
+    if (cpl) {
+      if (res.on) lg = apply_cf_res(lg_clean, j, gm, gap, prev_gap, ctd.inv[j] / temp, res);
+      else lg = __fmaf_rn(ca, lg, cb);
+    } else if (use_gmlp) {
+      const int d_tok = ids[1 + j];
+      const GumbelMlpW& W = (gsp.top_p >= 0.999f) ? kGumbelMlpP10 : kGumbelMlpP95;
+      lg = apply_gumbel_mlp(lg_clean, j, gc, d_tok, raw[kCfD + j], raw[2 * kCfD + j], prev_nm, gsp, st_pos + 1 + j, W);
+      prev_nm = (d_tok == gc.id1) ? 0.f : 1.f;
+    }
+    prev_gap = gap;
     p *= 1.f / (1.f + expf(-lg));
     if (dbg == 0) conf[j] = lg, conf[8 + j] = p;
     else conf[8 + j] = raw[dbg * kCfD + j];
   }
+  rawout[30] = cpl ? temp : 0.f;
+  rawout[31] = 0.f;
   // blk7: the drafts past the MLP's depths: the shipped confidence logit, scaled (DSGB10_CF_TAIL=A,B: A c + B)
   for (int j = kCfD; j < nd; ++j) {
     float lg = __fmaf_rn(tail_a, c[j], tail_b);
@@ -594,6 +1292,138 @@ __global__ void cf_mlp_kernel(const float* grec, const float* w, float* conf, in
     p *= 1.f / (1.f + expf(-lg));
     if (dbg == 0) conf[j] = lg, conf[8 + j] = p;
     else conf[8 + j] = 0.f;
+  }
+  for (int j = nd; j < kDraft; ++j) conf[8 + j] = 0.f;
+}
+
+// Batch confidence MLP scan: block (j, q) reduces entry q's depth j biased logits bdl[q * g_ndb + j] in one pass.
+__global__ void __launch_bounds__(1024) cf_scan_batch_kernel(const float* dl, int vbase, float* rec, const int* ent,
+                                                             const NoiseSamp* nz, const int* start, CoupleTd ctd,
+                                                             bool cf_gumbel) {
+  __shared__ float sm1[32], sm2[32], ss[32];
+  __shared__ int si1[32], si2[32];
+  pdl_trigger();
+  pdl_wait();
+  const int j = blockIdx.x, q = blockIdx.y, nd = g_ndb;
+  const int jr = q * nd + j;
+  const float* x = dl + (size_t)jr * kVocabRank;
+  bool cpl = false;
+  float t_td = 0.f;
+  uint64_t seed = 0;
+  int pos = 0;
+  if (cf_gumbel && nz) {
+    const int en = ent[q];
+    const NoiseSamp sp = nz[en];
+    if (sp.temperature > 0.f && sp.top_k > 0 && (sp.top_k & kNoiseGumbel)) {
+      cpl = true;
+      t_td = sp.temperature / ctd.inv[j];
+      seed = sp.seed;
+      pos = start[en] + 1 + j;
+    }
+  }
+  float m1 = -INFINITY, m2 = -INFINITY, s = 0.f;
+  int i1 = 1 << 30, i2 = 1 << 30;
+  for (int i = threadIdx.x; i < kVocabRank; i += blockDim.x) {
+    const int id = vbase + i;
+    const float v = cpl ? (x[i] + t_td * nz_gumbel(seed, pos, id)) : x[i];
+    if (v > m1) {
+      s = (m1 > -INFINITY ? s * expf(m1 - v) : 0.f) + 1.f;
+    } else if (m1 > -INFINITY) {
+      s += expf(v - m1);
+    }
+    merge_top2(m1, i1, m2, i2, v, id);
+  }
+  block_cf_reduce(m1, i1, m2, i2, s, sm1, si1, sm2, si2, ss);
+  if (threadIdx.x == 0) rec[4 * jr] = m1, rec[4 * jr + 1] = m2, rec[4 * jr + 2] = s, rec[4 * jr + 3] = 0.f;
+}
+
+// Batch confidence MLP evaluation: block q evaluates the MLP for entry ent[q] into bconf + 16 * ent[q].
+__global__ void cf_mlp_batch_kernel(const float* grec, int n_ents, const float* w, const Cand2* bgcand,
+                                    const int* bids, float* bconf, const int* ent, float tail_a, float tail_b,
+                                    const NoiseSamp* nz, const NoiseSamp* samp, const int* start, int gumbel_mlp_on,
+                                    CoupleTd ctd, float ca, float cb, CfRes res) {
+  pdl_trigger();
+  pdl_wait();
+  if (threadIdx.x) return;
+  const int q = blockIdx.x, e = ent[q], nd = g_ndb;
+  float* conf = bconf + 16 * e;
+  bool cpl = false;
+  float temp = 0.f;
+  if (nz) {
+    const NoiseSamp sp = nz[e];
+    cpl = sp.temperature > 0.f && sp.top_k > 0 && (sp.top_k & kNoiseGumbel);
+    temp = sp.temperature;
+  }
+  const int nd_mlp = nd < kCfD ? nd : kCfD;
+  const float *mu = w, *sd = mu + kCfIn, *w1 = sd + kCfIn, *b1 = w1 + kCfHid * kCfIn, *w2 = b1 + kCfHid,
+              *b2 = w2 + kCfD * kCfHid, *a = b2 + kCfD;
+  float x[kCfIn], raw[kCfIn], c[kDraft], M_arr[kCfD];
+  for (int i = 0; i < kCfIn; ++i) raw[i] = mu[i];  // mean-impute missing depth features when nd < kCfD
+  for (int j = 0; j < kCfD; ++j) c[j] = 0.f, M_arr[j] = 0.f;
+  for (int j = kCfD; j < nd; ++j) c[j] = conf[j];
+  for (int j = 0; j < nd_mlp; ++j) {
+    auto rec = [&](int r) { return grec + ((r * n_ents + q) * nd + j) * 4; };
+    float M = -INFINITY;
+    for (int r = 0; r < kRanks; ++r) M = fmaxf(M, rec(r)[0]);
+    float S2 = -INFINITY, s = 0.f;
+    bool skipped = false;
+    for (int r = 0; r < kRanks; ++r) {
+      const float a = rec(r)[0];
+      if (a == M && !skipped) skipped = true;
+      else S2 = fmaxf(S2, a);
+      S2 = fmaxf(S2, rec(r)[1]);
+      s = __fmaf_rn(rec(r)[2], expf(a - M), s);
+    }
+    M_arr[j] = M;
+    c[j] = conf[j];
+    raw[j] = c[j], raw[kCfD + j] = M - S2, raw[2 * kCfD + j] = -logf(s);
+  }
+  for (int i = 0; i < kCfIn; ++i) x[i] = __fdiv_rn(__fsub_rn(raw[i], mu[i]), sd[i]);
+  float out[kCfD];
+  for (int j = 0; j < kCfD; ++j) out[j] = b2[j];
+  for (int k = 0; k < kCfHid; ++k) {
+    float h = b1[k];
+    for (int i = 0; i < kCfIn; ++i) h = __fmaf_rn(w1[k * kCfIn + i], x[i], h);
+    h = fmaxf(h, 0.f);
+    for (int j = 0; j < kCfD; ++j) out[j] = __fmaf_rn(w2[j * kCfHid + k], h, out[j]);
+  }
+  bool use_gmlp = false;
+  NoiseSamp gsp{};
+  int st_pos = 0;
+  if (gumbel_mlp_on && !cpl && samp && start) {
+    gsp = samp[e];
+    if (gsp.temperature > 0.f && gsp.top_k > 0 && (gsp.top_k & kNoiseGumbel) &&
+        (gumbel_mlp_on == 1 || gsp.top_p >= 0.999f)) {
+      use_gmlp = true;
+      st_pos = start[e];
+    }
+  }
+  const int* eids = bids + 8 * e;
+  float p = 1.f, prev_gap = 0.f, prev_nm = 0.f;
+  for (int j = 0; j < nd_mlp; ++j) {
+    const float lg_clean = __fmaf_rn(a[j], c[j], out[j]);
+    const Cand2 gc = bgcand[j * kCandStride + q];
+    const float gm = gc.v1 - gc.v2;
+    const float gap = M_arr[j] - gc.v1;
+    float lg = lg_clean;
+    if (cpl) {
+      if (res.on) lg = apply_cf_res(lg_clean, j, gm, gap, prev_gap, ctd.inv[j] / temp, res);
+      else lg = __fmaf_rn(ca, lg, cb);
+    } else if (use_gmlp) {
+      const int d_tok = eids[1 + j];
+      const GumbelMlpW& W = (gsp.top_p >= 0.999f) ? kGumbelMlpP10 : kGumbelMlpP95;
+      lg = apply_gumbel_mlp(lg_clean, j, gc, d_tok, raw[kCfD + j], raw[2 * kCfD + j], prev_nm, gsp, st_pos + 1 + j, W);
+      prev_nm = (d_tok == gc.id1) ? 0.f : 1.f;
+    }
+    prev_gap = gap;
+    p *= 1.f / (1.f + expf(-lg));
+    conf[j] = lg, conf[8 + j] = p;
+  }
+  for (int j = kCfD; j < nd; ++j) {
+    float lg = __fmaf_rn(tail_a, c[j], tail_b);
+    if (cpl) lg = __fmaf_rn(ca, lg, cb);
+    p *= 1.f / (1.f + expf(-lg));
+    conf[j] = lg, conf[8 + j] = p;
   }
   for (int j = nd; j < kDraft; ++j) conf[8 + j] = 0.f;
 }
@@ -631,6 +1461,11 @@ __global__ void standin_argmax_kernel(const Cand* src, Cand* dst) {
   pdl_wait();
   if (threadIdx.x == 0) *dst = *src;
 }
+__global__ void standin_argmax2_kernel(const Cand2* src, Cand2* dst, int rows) {
+  pdl_trigger();
+  pdl_wait();
+  for (int r = threadIdx.x; r < rows; r += blockDim.x) dst[r] = src[r];
+}
 
 class StandinComm final : public Comm {
  public:
@@ -649,6 +1484,10 @@ class StandinComm final : public Comm {
   }
   void argmax(const Cand* src, Cand* dst, cudaStream_t s) override {
     launch(standin_argmax_kernel, dim3(1), dim3(32), 0, s, true, src, dst);
+  }
+  void argmax2_rows(const Cand2* src, Cand2* dst, int rows, cudaStream_t s, Cand2* raw4 = nullptr) override {
+    (void)raw4;
+    launch(standin_argmax2_kernel, dim3(1), dim3(32), 0, s, true, src, dst, rows);
   }
 };
 
@@ -785,6 +1624,37 @@ __global__ void __launch_bounds__(256) head_fp8_bound_kernel(const uint8_t* head
 
 void head_fp8_bound(const uint8_t* head, const uint8_t* q, const uint8_t* s, double* acc, cudaStream_t st) {
   launch(head_fp8_bound_kernel, dim3(kVocabRank / 32 * (kDim / 32) / 8), dim3(256), 0, st, false, head, q, s, acc);
+}
+
+namespace {
+__global__ void __launch_bounds__(256) head_fp4_bound_kernel(const uint8_t* head, const uint8_t* q4, const uint8_t* s4,
+                                                             double* acc) {
+  constexpr int N = kVocabRank, K = kDim;
+  const int blk = (blockIdx.x * 256 + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+  if (blk >= N / 32 * (K / 32)) return;
+  const int n0 = blk / (K / 32) * 32, k = blk % (K / 32) * 32 + lane, kk = k % 128;
+  for (int i = 0; i < 32; ++i) {
+    const int n = n0 + i;
+    const size_t off = ((size_t)(n / 8) * (2 * K / 64) + k / 32) * 512 + (n % 8) * 64 + (k % 32) * 2;
+    const float v = bf2f(*reinterpret_cast<const uint16_t*>(head + off));
+    const size_t tile = (size_t)(n / 8) * (K / 128) + k / 128;
+    const uint8_t byte = q4[tile * 512 + (n % 8) * 64 + (kk % 64) / 16 * 16 + kk / 64 * 8 + (kk % 16) / 2];
+    const uint32_t code = (lane & 1) ? (byte >> 4) : (byte & 0xFu);
+    const float sc = attn::ue8m0_to_f(s4[tile * 32 + (n % 8) * 4 + kk / 32]);
+    const float w4 = __fmul_rn(attn::e2m1_to_f(code), sc);
+    const float d = __fsub_rn(v, w4);
+    const float d2 = attn::warp_sum(__fmul_rn(d, d)), v2 = attn::warp_sum(__fmul_rn(v, v)), q2 = attn::warp_sum(__fmul_rn(w4, w4));
+    if (lane == 0) {
+      atomicAdd(acc + 3 * (size_t)n, (double)d2);
+      atomicAdd(acc + 3 * (size_t)n + 1, (double)v2);
+      atomicAdd(acc + 3 * (size_t)n + 2, (double)q2);
+    }
+  }
+}
+}  // namespace
+
+void head_fp4_bound(const uint8_t* head, const uint8_t* q4, const uint8_t* s4, double* acc, cudaStream_t st) {
+  launch(head_fp4_bound_kernel, dim3(kVocabRank / 32 * (kDim / 32) / 8), dim3(256), 0, st, false, head, q4, s4, acc);
 }
 
 namespace {
@@ -946,7 +1816,8 @@ struct Draft::Buf {
   float *so, *sml, *lg_r, *lg, *wts, *ymoe, *logits, *dl;
   int* idx;
   void* moe_ws;
-  Cand *cta, *cand, *gcand;
+  Cand2 *cta, *cand, *gcand, *graw4;
+  MarkovPkt *pkt_cta, *pkt_out;
   unsigned* counter;
   int* ids;
   float* conf;
@@ -955,7 +1826,7 @@ struct Draft::Buf {
   int *pr_forced, *pr_ids;
   float *pr_dl, *pr_conf, *pr_rec, *pr_grec;
   uint16_t* pr_emb;
-  Cand* pr_cand;
+  Cand2* pr_cand;
   ProbeOut* pr_out;
   // B3 phase 2a: a batch pass's buffers (enable_batch), draft()'s at kBatchRows rows, in their own arena; per
   // entry its anchor and results (bstart, bids [8], bconf [16]); the Markov chain's candidates [kDraft][4]
@@ -971,8 +1842,13 @@ struct Draft::Buf {
   int* bidx;
   void* bmoe_ws;
   void* bpws;  // wide64: moe_prefill's workspace (the wide pass)
-  Cand *bcta, *bcand, *bgcand;
+  Cand2 *bcta, *bcand, *bgcand, *bgraw4;
+  MarkovPkt *bpkt_cta, *bpkt_out;
   unsigned* bcounter;
+  // neon: batched accept (up to 16 rows) and batch confidence MLP scratch
+  uint8_t *ahq, *ahs, *amx_q, *amx_s;
+  uint16_t *amp_r, *amp, *amx, *amkv_r, *amkv;
+  float *bcf_rec, *bcf_grec;
 };
 
 Draft::Draft(const Weights& w, int rank, Comm* comm, const float2* table, int slots)
@@ -1006,8 +1882,9 @@ Draft::Draft(const Weights& w, int rank, Comm* comm, const float2* table, int sl
     take(b.lg_r, R * 32 * 4), take(b.lg, R * kExperts * 4), take(b.idx, R * kTopKPad * 4), take(b.wts, R * kTopKPad * 4);
     take(b.ymoe, R * kDim * 4), take(b.moe_ws, dsk::moe_workspace_bytes());
     take(b.hx, R * kDim * 2), take(b.hxn, R * kDim * 2), take(b.logits, R * kVocabRank * 4), take(b.dl, R * kVocabRank * 4);
-    take(b.emb, R * kMarkov * 2), take(b.cta, kMarkovCtas * sizeof(Cand)), take(b.cand, 8 * sizeof(Cand));
-    take(b.gcand, 8 * sizeof(Cand)), take(b.counter, 4), take(b.ids, 8 * 4), take(b.conf, 16 * 4);
+    take(b.emb, R * kMarkov * 2), take(b.cta, kMarkovCtas * sizeof(Cand2)), take(b.cand, 8 * sizeof(Cand2));
+    take(b.pkt_cta, kMarkovCtas * sizeof(MarkovPkt)), take(b.pkt_out, 8 * sizeof(MarkovPkt));
+    take(b.gcand, 8 * sizeof(Cand2)), take(b.graw4, 8 * kRanks * sizeof(Cand2)), take(b.counter, 4), take(b.ids, 8 * 4), take(b.conf, 16 * 4);
     if (pass == 0) {
       CUDA_CHECK(cudaMalloc(&b.arena, off));
       CUDA_CHECK(cudaMemset(b.arena, 0, off));
@@ -1043,6 +1920,7 @@ Draft::~Draft() {
 }
 
 const float* Draft::logits() const { return b_->dl; }
+const Cand2* Draft::gcand() const { return b_->gcand; }
 attn::Window Draft::window(int b) const { return win(b, nullptr); }
 
 void Draft::use_slot(int s) {
@@ -1104,6 +1982,38 @@ void Draft::accept(const uint16_t* mh, const int* count, const int* pos0, cudaSt
   attn::kv_write_sets(sets, kMaxAcc, count, pos0, table_, true, s);
 }
 
+void Draft::accept_batch(const uint16_t* mh, const int* src_rows, const int* pos, const int* slot, const int* count,
+                         int max_rows, cudaStream_t s) {
+  Buf& b = *b_;
+  if (!b.batch_arena) die("dspark::Draft: accept_batch() before enable_batch()");
+  if (max_rows != 8 && max_rows != 16) die("dspark::Draft: accept_batch max_rows=%d (expected 8 or 16)", max_rows);
+  dsk::GemvCfg c8{1, 1, 16}, c8k{1, 1, 8};
+  c8.tiled = c8k.tiled = true;
+  launch(accept_batch_prep_kernel, dim3(kMainK / 256, max_rows), dim3(256), 0, s, true, mh, src_rows, count, b.ahq,
+         b.ahs);
+  dsk::gemv_fp8(b.ahq, b.ahs, max_rows, w_.main_proj, w_.main_proj_s, kDim / kRanks, kMainK, bf(b.amp_r), c8, s);
+  const GatherSeg g{b.amp_r, 1280 * 2, b.amp, kDim * 2, 1280 * 2, max_rows};
+  comm_->all_gather(&g, 1, s);
+  dsk::Fp8Seg seg[kBlocks];
+  GatherSeg gk[kBlocks];
+  attn::KvSets sets;
+  sets.n = kBlocks;
+  for (int i = 0; i < kBlocks; ++i) {
+    uint16_t *part = b.amkv_r + (size_t)i * max_rows * 128, *full = b.amkv + (size_t)i * max_rows * 512;
+    seg[i] = {w_.b[i].wkv, w_.b[i].wkv_s, bf(part), 128};
+    gk[i] = {part, 128 * 2, full, 512 * 2, 128 * 2, max_rows};
+    sets.s[i] = {full, w_.b[i].kv_norm, win(i, slot)};
+  }
+  if (max_rows <= 8) {
+    dsk::gemv_fp8_norm(bf(b.amp), bf(w_.main_norm), kEps, max_rows, seg, kBlocks, kDim, c8k, s, bf(b.amx));
+  } else {
+    dsk::rmsnorm(bf(b.amp), bf(w_.main_norm), max_rows, kDim, kEps, bf(b.amx), b.amx_q, b.amx_s, s);
+    dsk::gemv_fp8_multi(b.amx_q, b.amx_s, max_rows, seg, kBlocks, kDim, c8k, s);
+  }
+  comm_->all_gather(gk, kBlocks, s);
+  attn::kv_write_sets(sets, max_rows, count, nullptr, table_, true, s, pos);
+}
+
 // mHC before a sublayer: this rank's projection chunks, gathered (or, with the whole projection, all 40 here),
 // then the mixes, the pre-mix with the previous sublayer's pre (pre_in = pre: read, then overwritten with this
 // sublayer's), the norm and act_quant -> y, xq, xs
@@ -1125,16 +2035,20 @@ void Draft::mix(const uint16_t* x, const float* fn, const float* fn_all, const f
 
 void Draft::draft(const int* token, cudaStream_t s, const int* slot, int rows) {
   Buf& b = *b_;
-  if (rows && (rows < kDraftModel || rows > draft_rows())) die("dspark::Draft: draft() of %d rows", rows);
+  if (rows && (rows < 3 || rows > draft_rows())) die("dspark::Draft: draft() of %d rows", rows);
   const int nd = rows ? rows : draft_rows();
   nd_cur_ = nd;
   if (rows) nd_set1_kernel<<<1, 1, 0, s>>>(nd);  // this body's rows, before its kernels read them
   const size_t stream_bytes = (size_t)nd * kHc * kDim * 2;
-  // wq_b and wo_b with two MMA tiles per warp: half the CTAs, each row's sums as with one (~10 us less per block)
-  dsk::GemvCfg c8k{1, 1, 8}, cqb{2, 1, 8}, cob{2, 1, 16}, cw{1, 4, 4}, cg{1, 1, 8}, ch{2, 1, 16}, ch8{2, 1, 8};
+  // wq_b and wo_b with two MMA tiles per warp (tunable via DSGB10_DRAFT_MT=qb,ob)
+  int qb_mt = 2, ob_mt = 2;
+  draft_mt_cfg(qb_mt, ob_mt);
+  dsk::GemvCfg c8k{1, 1, 8}, cqb{qb_mt, 1, 8}, cob{ob_mt, 1, 16}, cw{1, 4, 4}, cg{1, 1, 8}, ch{2, 1, 16}, ch8{2, 1, 8};
   c8k.tiled = cqb.tiled = cob.tiled = true;
+  static const bool use_compact3 = !getenv("DSGB10_MOE_COMPACT3") || atoi(getenv("DSGB10_MOE_COMPACT3")) != 0;
   dsk::MoeCfg mc{};
   mc.down = 4;
+  mc.compact3 = use_compact3;
   const size_t rows_bytes = (size_t)nd * kDim * 2;
   // the pass's prefetch sites (Comm::prefetch; nothing unless DSGB10_L2PF names "d:" budgets)
   auto pf_attn = [&](int site, const BlockW& w) {  // a block's attention weights, in the order it reads them
@@ -1176,9 +2090,11 @@ void Draft::draft(const int* token, cudaStream_t s, const int* slot, int rows) {
                            (size_t)kDim * 576};
       comm_->prefetch(1, p, n, 4, s);
     }
-    comm_->all_reduce(b.part, false, b.sub, (size_t)nd * kDim, s);  // COLLECTIVE: all-reduce of wo_b's partial
+    if (!comm_->all_reduce_hc(b.part, false, nd, b.xa, b.post, b.comb, b.xb, taps.attn_out[i] ? b.sub : nullptr, s)) {
+      comm_->all_reduce(b.part, false, b.sub, (size_t)nd * kDim, s);  // COLLECTIVE: all-reduce of wo_b's partial
+      attn::hc_post(b.sub, b.xa, b.post, b.comb, nd, b.xb, s, true);
+    }
     tap(taps.attn_out[i], b.sub, rows_bytes, s);
-    attn::hc_post(b.sub, b.xa, b.post, b.comb, nd, b.xb, s, true);
     tap(taps.mid[i], b.xb, stream_bytes, s);
     // ---- FFN sublayer: 128 experts, top-3, and the shared expert
     copy_in(b.xb, inject.mid[i], stream_bytes, s);
@@ -1205,9 +2121,11 @@ void Draft::draft(const int* token, cudaStream_t s, const int* slot, int rows) {
       const size_t n[1] = {w_.head4 ? (size_t)vrows_ * kDim / 2 : w_.head8 ? (size_t)vrows_ * kDim : (size_t)8 << 20};
       comm_->prefetch(3, p, n, 1, s);
     }
-    comm_->all_reduce(b.ymoe, true, b.sub, (size_t)nd * kDim, s);  // COLLECTIVE: all-reduce of the MoE's partial
+    if (!comm_->all_reduce_hc(b.ymoe, true, nd, b.xb, b.post, b.comb, b.xa, taps.ffn_out[i] ? b.sub : nullptr, s)) {
+      comm_->all_reduce(b.ymoe, true, b.sub, (size_t)nd * kDim, s);  // COLLECTIVE: all-reduce of the MoE's partial
+      attn::hc_post(b.sub, b.xb, b.post, b.comb, nd, b.xa, s, true);
+    }
     tap(taps.ffn_out[i], b.sub, rows_bytes, s);
-    attn::hc_post(b.sub, b.xb, b.post, b.comb, nd, b.xa, s, true);
     tap(taps.out[i], b.xa, stream_bytes, s);
   }
   // ---- head: hc_pre with the last pre-mix, norm, the vocab slice; the Markov chain; the confidence head
@@ -1225,23 +2143,43 @@ void Draft::draft(const int* token, cudaStream_t s, const int* slot, int rows) {
   else
     dsk::gemv_bf16(bf(b.hxn), nd, w_.head, kVocabRank, kDim, b.logits, nullptr, ch, false, s);
   tap(taps.logits, b.logits, (size_t)nd * kVocabRank * 4, s);
+  static const bool cf_gumbel = getenv("DSGB10_CF_GUMBEL") && atoi(getenv("DSGB10_CF_GUMBEL")) != 0;
+  static const int cf_gmlp = getenv("DSGB10_CF_GUMBEL_MLP") ? atoi(getenv("DSGB10_CF_GUMBEL_MLP")) : 2;
+  static const bool markov_pkt_env = getenv("DSGB10_MARKOV_PKT") && atoi(getenv("DSGB10_MARKOV_PKT")) != 0;
+  static const bool use_top8 = getenv("DSGB10_TOP8") && atoi(getenv("DSGB10_TOP8")) != 0;
+  const bool use_pkt = markov_pkt_env && comm_->has_markov_pkt() && w_.markov8 && cf_w_ && !cpl_ && !cf_gumbel &&
+                       !taps.bias && !taps.logits && vrows_ == kVocabRank;
+  const Cand2* raw4_ptr = use_top8 ? b.graw4 : nullptr;
   for (int j = 0; j < nd; ++j) {
-    launch(w_.markov8 ? markov_kernel<true, false> : markov_kernel<false, false>, dim3(vrows_ / 64), dim3(256), 0, s,
-           true, j, (const int*)ids_, (const Cand*)b.gcand, inject.ids, w_.markov_embed,
-           w_.markov8 ? w_.markov8 : w_.markov_head, w_.markov8_s, (const float*)b.logits, b.dl, taps.bias, b.emb,
-           b.cta, b.cand, b.counter, kVocabRank * rank_, (const int*)nullptr, cpl_, (const int*)b.start, cpl_td_);
-    comm_->argmax(b.cand + j, b.gcand + j, s);  // COLLECTIVE: argmax over the ranks' candidates
+    if (use_pkt) {
+      launch(markov_pkt_kernel, dim3(vrows_ / 64), dim3(256), 0, s, true, j, (const int*)ids_, (const Cand2*)b.gcand,
+             inject.ids, w_.markov_embed, w_.markov8, w_.markov8_s, (const float*)b.logits, b.emb, b.pkt_cta,
+             b.pkt_out, b.counter, (const int*)b.start, top2_samp_, top2_cfg_);
+      comm_->markov_reduce_rows(b.pkt_out + j, b.gcand + j, cf_grec_, nd, j, 1, s);
+    } else {
+      launch(w_.markov8 ? markov_kernel<true, false> : markov_kernel<false, false>, dim3(vrows_ / 64), dim3(256), 0, s,
+             true, j, (const int*)ids_, (const Cand2*)b.gcand, raw4_ptr, inject.ids, w_.markov_embed,
+             w_.markov8 ? w_.markov8 : w_.markov_head, w_.markov8_s, (const float*)b.logits, b.dl, taps.bias, b.emb,
+             b.cta, b.cand, b.counter, kVocabRank * rank_, (const int*)nullptr, cpl_, (const int*)b.start, cpl_td_,
+             top2_samp_, top2_cfg_);
+      comm_->argmax2(b.cand + j, b.gcand + j, s, use_top8 ? b.graw4 + j * kRanks : nullptr);  // COLLECTIVE (16 B)
+    }
   }
   tap(taps.markov_embed, b.emb, nd * kMarkov * 2, s);
   launch(conf_kernel<false>, dim3(1), dim3(32 * nd), 0, s, true, (const uint16_t*)b.hx, (const uint16_t*)b.emb,
-         w_.conf, (const Cand*)b.gcand, ids_, conf_, (const int*)nullptr, cpl_cfb_on_ ? cpl_ : nullptr, cpl_cfb_[0],
-         cpl_cfb_[1]);
-  if (cf_w_) {  // stack4: the confidence MLP over the chain's scalars
-    launch(cf_scan_kernel, dim3(nd), dim3(1024), 0, s, true, (const float*)b.dl, kVocabRank * rank_, cf_rec_);
-    const GatherSeg g{cf_rec_, (size_t)nd * 16, cf_grec_, (size_t)nd * 16, (size_t)nd * 16, 1};
-    comm_->all_gather(&g, 1, s);  // COLLECTIVE: all-gather of the ranks' (max, second, sum exp) per depth
-    launch(cf_mlp_kernel, dim3(1), dim3(32), 0, s, true, (const float*)cf_grec_, (const float*)cf_w_, conf_, cf_dbg_, cf_raw_,
-           cf_tail_[0], cf_tail_[1], cpl_cf_on_ ? cpl_ : nullptr, cpl_cf_[0], cpl_cf_[1]);
+         w_.conf, (const Cand2*)b.gcand, use_pkt ? (const Cand2*)nullptr : raw4_ptr, ids_, conf_, (const int*)nullptr,
+         cpl_cfb_on_ ? cpl_ : nullptr, cpl_cfb_[0], cpl_cfb_[1], (const int*)b.start, top2_samp_, top2_cfg_);
+  if (cf_w_) {  // stack4 + neon v4: confidence MLP + exact-Gumbel residual survival head
+    if (!use_pkt) {
+      launch(cf_scan_kernel, dim3(nd), dim3(1024), 0, s, true, (const float*)b.dl, kVocabRank * rank_, cf_rec_, cpl_,
+             (const int*)b.start, cpl_td_, cf_gumbel);
+      const GatherSeg g{cf_rec_, (size_t)nd * 16, cf_grec_, (size_t)nd * 16, (size_t)nd * 16, 1};
+      comm_->all_gather(&g, 1, s);  // COLLECTIVE: all-gather of the ranks' (max, second, sum exp) per depth
+    }
+    launch(cf_mlp_kernel, dim3(1), dim3(32), 0, s, true, (const float*)cf_grec_, (const float*)cf_w_,
+           (const Cand2*)b.gcand, (const int*)ids_, conf_, cf_dbg_, cf_raw_, cf_tail_[0], cf_tail_[1],
+           (cpl_cf_on_ || cf_res_.on || cpl_) ? cpl_ : nullptr, samp_, (const int*)b.start, cf_gmlp, cpl_td_,
+           cpl_cf_on_ ? cpl_cf_[0] : 1.f, cpl_cf_on_ ? cpl_cf_[1] : 0.f, cf_res_);
   }
   comm_->prefetch_join(s);
 }
@@ -1261,6 +2199,18 @@ void Draft::set_couple(const NoiseSamp* samp, const float* td) {
   };
   cpl_cf_on_ = ab("DSGB10_GCOUPLE_CF", cpl_cf_);
   cpl_cfb_on_ = ab("DSGB10_GCOUPLE_CFB", cpl_cfb_);
+  if (const char* e = getenv("DSGB10_CF_RES"); e && *e && strcmp(e, "0") != 0 && strcmp(e, "off") != 0) {
+    CfRes r{};
+    const int got = std::sscanf(e, "%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f",
+                                &r.w_lg, &r.w_gm, &r.w_loggm, &r.w_gap, &r.w_gaps, &r.w_mode, &r.w_pgap,
+                                &r.b[0], &r.b[1], &r.b[2], &r.b[3], &r.b[4]);
+    if (got != 12) die("DSGB10_CF_RES=%s: expected 12 floats (w_lg,w_gm,w_loggm,w_gap,w_gaps,w_mode,w_pgap,b0..b4)", e);
+    r.on = 1;
+    cf_res_ = r;
+    if (rank_ == 0)
+      std::fprintf(stderr, "dspark: Gumbel-aware residual hazard calibrator on (DSGB10_CF_RES): w_lg=%.3f w_gm=%.3f w_loggm=%.3f w_gap=%.3f w_gaps=%.3f w_mode=%.3f w_pgap=%.3f b=[%.3f %.3f %.3f %.3f %.3f]\n",
+                   r.w_lg, r.w_gm, r.w_loggm, r.w_gap, r.w_gaps, r.w_mode, r.w_pgap, r.b[0], r.b[1], r.b[2], r.b[3], r.b[4]);
+  }
   if (rank_ == 0 && (cpl_cf_on_ || cpl_cfb_on_))
     std::fprintf(stderr, "dspark: coupled drafts' gate logit A lg + B: one-session MLP %g, %g (DSGB10_GCOUPLE_CF); shipped head %g, %g (DSGB10_GCOUPLE_CFB)\n",
                  cpl_cf_[0], cpl_cf_[1], cpl_cfb_[0], cpl_cfb_[1]);
@@ -1274,8 +2224,8 @@ void Draft::enable_cf(const float* w, int dbg) {
   CUDA_CHECK(cudaMalloc(&cf_grec_, kRanks * kDraft * 16));
   CUDA_CHECK(cudaMemset(cf_rec_, 0, kDraft * 16));
   CUDA_CHECK(cudaMemset(cf_grec_, 0, kRanks * kDraft * 16));
-  CUDA_CHECK(cudaMalloc(&cf_raw_, 16 * 4));
-  CUDA_CHECK(cudaMemset(cf_raw_, 0, 16 * 4));
+  CUDA_CHECK(cudaMalloc(&cf_raw_, 32 * 4));
+  CUDA_CHECK(cudaMemset(cf_raw_, 0, 32 * 4));
   cf_dbg_ = dbg;
   if (const char* e = getenv("DSGB10_CF_TAIL"))
     if (std::sscanf(e, "%f,%f", &cf_tail_[0], &cf_tail_[1]) != 2) die("DSGB10_CF_TAIL=%s: A,B", e);
@@ -1314,9 +2264,17 @@ void Draft::enable_batch() {
     take(b.blg_r, R * 32 * 4), take(b.blg, R * kExperts * 4), take(b.bidx, R * kTopKPad * 4), take(b.bwts, R * kTopKPad * 4);
     take(b.bymoe, R * kDim * 4), take(b.bmoe_ws, dsk::moe_workspace_bytes());
     take(b.bhx, R * kDim * 2), take(b.bhxn, R * kDim * 2), take(b.blogits, R * kVocabRank * 4), take(b.bdl, R * kVocabRank * 4);
-    take(b.bemb, R * kMarkov * 2), take(b.bcta, E * kMarkovCtas * sizeof(Cand)), take(b.bcand, C * sizeof(Cand));
-    take(b.bgcand, C * sizeof(Cand)), take(b.bcounter, E * 4);
-    take(b.bpws, dsk::moe_prefill_workspace_bytes(kWideRows, kExperts));
+    take(b.bemb, R * kMarkov * 2), take(b.bcta, E * kMarkovCtas * sizeof(Cand2)), take(b.bcand, C * sizeof(Cand2));
+    take(b.bpkt_cta, E * kMarkovCtas * sizeof(MarkovPkt)), take(b.bpkt_out, C * sizeof(MarkovPkt));
+    take(b.bgcand, C * sizeof(Cand2)), take(b.bgraw4, C * kRanks * sizeof(Cand2)), take(b.bcounter, E * 4);
+    take(b.bpws, std::max(dsk::moe_prefill_workspace_bytes(kWideRows, kExperts), dsk::moe_rows_workspace_bytes()));
+    // neon: batched accept (16 rows) and batch CF MLP scratch
+    constexpr size_t BA = 16;
+    take(b.ahq, BA * kMainK), take(b.ahs, BA * kMainK / 32);
+    take(b.amp_r, BA * 1280 * 2), take(b.amp, BA * kDim * 2), take(b.amx, BA * kDim * 2);
+    take(b.amx_q, BA * kDim), take(b.amx_s, BA * kDim / 32);
+    take(b.amkv_r, kBlocks * BA * 128 * 2), take(b.amkv, kBlocks * BA * 512 * 2);
+    take(b.bcf_rec, E * kDraft * 16), take(b.bcf_grec, kRanks * E * kDraft * 16);
     if (pass == 0) {
       CUDA_CHECK(cudaMalloc(&b.batch_arena, off));
       CUDA_CHECK(cudaMemset(b.batch_arena, 0, off));
@@ -1358,14 +2316,25 @@ void Draft::draft_batch(const BatchPass& p, cudaStream_t s) {
   if (!b.batch_arena) die("dspark::Draft: draft_batch() before enable_batch()");
   if (p.n < 1 || p.n > kWideEnts || !p.ent || !p.tok || p.tok_stride < 1 || !p.slot)
     die("dspark::Draft: draft_batch of %d entries (1..%d, with tokens and a slot table)", p.n, kWideEnts);
-  if (p.n > batch_ents()) return draft_batch_wide(p, s);
+  static const bool force_wide = getenv("DSGB10_DRAFT_FORCE_WIDE") && atoi(getenv("DSGB10_DRAFT_FORCE_WIDE")) != 0;
+  if (p.n > batch_ents() || (force_wide && p.n >= 2)) return draft_batch_wide(p, s);
   const int ndb = draft_rows_batch();
   const int R = ndb * p.n;
   // draft()'s configs: the same k order, split-K slices and folds per output
-  dsk::GemvCfg c8k{1, 1, 8}, cqb{2, 1, 8}, cob{2, 1, 16}, cw{1, 4, 4}, cg{1, 1, 8}, ch{2, 1, 16}, ch8{2, 1, 8};
+  int qb_mt = 2, ob_mt = 2;
+  draft_mt_cfg(qb_mt, ob_mt);
+  dsk::GemvCfg c8k{1, 1, 8}, cqb{qb_mt, 1, 8}, cob{ob_mt, 1, 16}, cw{1, 4, 4}, cg{1, 1, 8};
   c8k.tiled = cqb.tiled = cob.tiled = true;
+  static const bool use_compact3 = !getenv("DSGB10_MOE_COMPACT3") || atoi(getenv("DSGB10_MOE_COMPACT3")) != 0;
   dsk::MoeCfg mc{};
   mc.down = 4;
+  mc.compact3 = use_compact3;
+  auto pf_attn = [&](int site, const BlockW& w) {
+    const void* const p0[4] = {w.wq_a, w.wkv, w.wq_b, w.wo_a};
+    const size_t n0[4] = {(size_t)320 * kDim, (size_t)128 * kDim, (size_t)8192 * kQLora, (size_t)2048 * 4096};
+    comm_->prefetch(site, p0, n0, 4, s);
+  };
+  pf_attn(0, w_.b[0]);
   launch(draft_prep_batch_kernel, dim3(ndb, p.n), dim3(kDim / 8), 0, s, true, p.ent, p.tok, p.tok_stride,
          (const int*)b.bstart, w_.embed, b.bxa, b.bpos, b.blo, b.bhi, b.bpre, b.bids);
   for (int i = 0; i < kBlocks; ++i) {
@@ -1386,8 +2355,16 @@ void Draft::draft_batch(const BatchPass& p, cudaStream_t s) {
                       b.bo, kSplits, {b.bso, b.bsml, kSplits}, s, true);
     dsk::gemv_woa(bf(b.bo), R, w.wo_a, w.wo_a_s, 2048, 4096, 1024, nullptr, cw, false, s, b.boq, b.bos);
     dsk::gemv_fp8(b.boq, b.bos, R, w.wo_b, w.wo_b_s, kDim, 2048, bf(b.bpart), cob, s);
-    comm_->all_reduce(b.bpart, false, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of wo_b's partial
-    attn::hc_post(b.bsub, b.bxa, b.bpost, b.bcomb, R, b.bxb, s, true);
+    {
+      const void* const pp[4] = {w.gate_all, w.moe.sh_w1, w.moe.sh_w3, w.moe.sh_w2};
+      const size_t nn[4] = {w.gate_all ? (size_t)kExperts * kDim * 2 : 0, (size_t)576 * kDim, (size_t)576 * kDim,
+                            (size_t)kDim * 576};
+      comm_->prefetch(1, pp, nn, 4, s);
+    }
+    if (!comm_->all_reduce_hc(b.bpart, false, R, b.bxa, b.bpost, b.bcomb, b.bxb, nullptr, s)) {
+      comm_->all_reduce(b.bpart, false, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of wo_b's partial
+      attn::hc_post(b.bsub, b.bxa, b.bpost, b.bcomb, R, b.bxb, s, true);
+    }
     // ---- FFN sublayer: 128 experts, top-3 per row, and the shared expert
     bmix(b.bxb, R, w.ffn_fn, w.ffn_fn_all, w.ffn_scale, w.ffn_base, w.ffn_norm, s);
     if (w.gate_all) {
@@ -1400,8 +2377,18 @@ void Draft::draft_batch(const BatchPass& p, cudaStream_t s) {
     launch(router3_kernel<true>, dim3(p.n), dim3(32 * ndb), 0, s, true, (const float*)b.blg, w.gate_bias, b.bidx,
            b.bwts, false);
     dsk::moe(b.bxq, b.bxs, R, b.bidx, b.bwts, w.moe, b.bmoe_ws, b.bymoe, mc, s);
-    comm_->all_reduce(b.bymoe, true, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of the MoE's partial
-    attn::hc_post(b.bsub, b.bxb, b.bpost, b.bcomb, R, b.bxa, s, true);
+    if (i + 1 < kBlocks) {
+      pf_attn(2, w_.b[i + 1]);
+    } else {
+      const bool use4 = w_.head4 && (R <= head4_max_r() || p.n == 1 || !w_.head8);
+      const void* const pp[1] = {use4 ? w_.head4 : w_.head8 ? w_.head8 : w_.head_coded ? w_.head_coded : w_.head};
+      const size_t nn[1] = {use4 ? (size_t)vrows_ * kDim / 2 : w_.head8 ? (size_t)vrows_ * kDim : (size_t)8 << 20};
+      comm_->prefetch(3, pp, nn, 1, s);
+    }
+    if (!comm_->all_reduce_hc(b.bymoe, true, R, b.bxb, b.bpost, b.bcomb, b.bxa, nullptr, s)) {
+      comm_->all_reduce(b.bymoe, true, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of the MoE's partial
+      attn::hc_post(b.bsub, b.bxb, b.bpost, b.bcomb, R, b.bxa, s, true);
+    }
   }
   draft_batch_head(p, R, s);
 }
@@ -1413,12 +2400,14 @@ void Draft::draft_batch_head(const BatchPass& p, int R, cudaStream_t s) {
   const int ndb = draft_rows_batch(), brows = batch_rows();
   dsk::GemvCfg ch{2, 1, 16}, ch8{2, 1, 8};
   attn::hc_pre(b.bxa, b.bpre, R, w_.norm, b.bhxn, b.bhx, s, true);
-  // stack4: with the FP8 copy kept beside the MXFP4 head (DSGB10_HEAD4_C1), passes of several entries read the FP8 copy
-  // once (the paths below) instead of the MXFP4 head once per entry; one-entry passes and draft() read the MXFP4 head
-  if (w_.head4 && (p.n == 1 || !w_.head8)) {  // at most 8 rows a call: each entry's 5, draft()'s call
-    for (int q = 0; q < p.n; ++q)
-      dsk::gemv_fp4w_f32(bf(b.bhxn) + (size_t)q * ndb * kDim, ndb, w_.head4, w_.head4_s, vrows_, kDim,
-                         b.blogits + (size_t)q * ndb * kVocabRank, ch8, s);
+  // Batched HEAD4 (k_gemv_fp4w supports R <= 32 in 1 call: R<=8, R<=16, R<=32) controlled by DSGB10_HEAD4_MAX_R.
+  const bool use4 = w_.head4 && (R <= head4_max_r() || p.n == 1 || !w_.head8);
+  if (use4) {
+    for (int r0 = 0; r0 < R; r0 += 32) {
+      const int m = std::min(32, R - r0);
+      dsk::gemv_fp4w_f32(bf(b.bhxn) + (size_t)r0 * kDim, m, w_.head4, w_.head4_s, vrows_, kDim,
+                         b.blogits + (size_t)r0 * kVocabRank, ch8, s);
+    }
   } else if (w_.head8 && R > brows && vrows_ == kVocabRank) {
     // wide64: the FP8 head as one GEMM over every entry's rows (the head read once, not once per 3 entries)
     dsk::gemm_fp8w_f32_p(bf(b.bhxn), R, w_.head8, w_.head8_s, kVocabRank, kDim, b.blogits, s);
@@ -1432,16 +2421,88 @@ void Draft::draft_batch_head(const BatchPass& p, int R, cudaStream_t s) {
       else dsk::gemv_bf16(hx, m, w_.head, kVocabRank, kDim, lo, nullptr, ch, false, s);
     }
   }
-  const int ncand = (p.n + 1) & ~1;  // the pass's candidates per step, an even count (argmax_rows's 16 bytes)
+  static const bool markov_fixed = !getenv("DSGB10_MARKOV_FIXED") || atoi(getenv("DSGB10_MARKOV_FIXED")) != 0;
+  static const bool cf_batch = !getenv("DSGB10_CF_BATCH") || atoi(getenv("DSGB10_CF_BATCH")) != 0;
+  static const bool cf_gumbel = getenv("DSGB10_CF_GUMBEL") && atoi(getenv("DSGB10_CF_GUMBEL")) != 0;
+  static const int cf_gmlp = getenv("DSGB10_CF_GUMBEL_MLP") ? atoi(getenv("DSGB10_CF_GUMBEL_MLP")) : 2;
+  static const bool markov_pkt_env = getenv("DSGB10_MARKOV_PKT") && atoi(getenv("DSGB10_MARKOV_PKT")) != 0;
+  static const bool use_top8 = getenv("DSGB10_TOP8") && atoi(getenv("DSGB10_TOP8")) != 0;
+  const bool use_bpkt = markov_pkt_env && comm_->has_markov_pkt() && w_.markov8 && cf_w_ && cf_batch && !cpl_ &&
+                        !cf_gumbel && vrows_ == kVocabRank && p.n >= 1 && p.n <= 4;
+  const Cand2* braw4_ptr = use_top8 ? b.bgraw4 : nullptr;
   for (int j = 0; j < ndb; ++j) {
-    launch(w_.markov8 ? markov_kernel<true, true> : markov_kernel<false, true>, dim3(vrows_ / 64, p.n), dim3(256), 0,
-           s, true, j, (const int*)b.bids, (const Cand*)b.bgcand, (const int*)nullptr, w_.markov_embed,
-           w_.markov8 ? w_.markov8 : w_.markov_head, w_.markov8_s, (const float*)b.blogits, b.bdl, (float*)nullptr,
-           b.bemb, b.bcta, b.bcand, b.bcounter, kVocabRank * rank_, p.ent, cpl_, (const int*)b.bstart, cpl_td_);
-    comm_->argmax_rows(b.bcand + j * kCandStride, b.bgcand + j * kCandStride, ncand, s);  // COLLECTIVE
+    if (use_bpkt) {
+      if (p.n == 1)
+        launch(markov_batch_pkt_fixed<1>, dim3(vrows_ / 64), dim3(256), 0, s, true, j, (const int*)b.bids,
+               (const Cand2*)b.bgcand, w_.markov_embed, w_.markov8, w_.markov8_s, (const float*)b.blogits, b.bemb,
+               b.bpkt_cta, b.bpkt_out, b.bcounter, p.ent, (const int*)b.bstart, top2_samp_, top2_cfg_);
+      else if (p.n == 2)
+        launch(markov_batch_pkt_fixed<2>, dim3(vrows_ / 64), dim3(256), 0, s, true, j, (const int*)b.bids,
+               (const Cand2*)b.bgcand, w_.markov_embed, w_.markov8, w_.markov8_s, (const float*)b.blogits, b.bemb,
+               b.bpkt_cta, b.bpkt_out, b.bcounter, p.ent, (const int*)b.bstart, top2_samp_, top2_cfg_);
+      else if (p.n == 3)
+        launch(markov_batch_pkt_fixed<3>, dim3(vrows_ / 64), dim3(256), 0, s, true, j, (const int*)b.bids,
+               (const Cand2*)b.bgcand, w_.markov_embed, w_.markov8, w_.markov8_s, (const float*)b.blogits, b.bemb,
+               b.bpkt_cta, b.bpkt_out, b.bcounter, p.ent, (const int*)b.bstart, top2_samp_, top2_cfg_);
+      else
+        launch(markov_batch_pkt_fixed<4>, dim3(vrows_ / 64), dim3(256), 0, s, true, j, (const int*)b.bids,
+               (const Cand2*)b.bgcand, w_.markov_embed, w_.markov8, w_.markov8_s, (const float*)b.blogits, b.bemb,
+               b.bpkt_cta, b.bpkt_out, b.bcounter, p.ent, (const int*)b.bstart, top2_samp_, top2_cfg_);
+      comm_->markov_reduce_rows(b.bpkt_out + j * kCandStride, b.bgcand + j * kCandStride, b.bcf_grec, ndb, j, p.n, s);
+    } else {
+      if (w_.markov8 && markov_fixed && p.n == 2) {
+        launch(markov_batch_fixed<2>, dim3(vrows_ / 64), dim3(256), 0, s, true, j, (const int*)b.bids,
+               (const Cand2*)b.bgcand, braw4_ptr, w_.markov_embed, w_.markov8, w_.markov8_s, (const float*)b.blogits,
+               b.bdl, b.bemb, b.bcta, b.bcand, b.bcounter, kVocabRank * rank_, p.ent, cpl_, (const int*)b.bstart,
+               cpl_td_, top2_samp_, top2_cfg_);
+      } else if (w_.markov8 && markov_fixed && p.n == 3) {
+        launch(markov_batch_fixed<3>, dim3(vrows_ / 64), dim3(256), 0, s, true, j, (const int*)b.bids,
+               (const Cand2*)b.bgcand, braw4_ptr, w_.markov_embed, w_.markov8, w_.markov8_s, (const float*)b.blogits,
+               b.bdl, b.bemb, b.bcta, b.bcand, b.bcounter, kVocabRank * rank_, p.ent, cpl_, (const int*)b.bstart,
+               cpl_td_, top2_samp_, top2_cfg_);
+      } else if (w_.markov8 && markov_fixed && p.n == 4) {
+        launch(markov_batch_fixed<4>, dim3(vrows_ / 64), dim3(256), 0, s, true, j, (const int*)b.bids,
+               (const Cand2*)b.bgcand, braw4_ptr, w_.markov_embed, w_.markov8, w_.markov8_s, (const float*)b.blogits,
+               b.bdl, b.bemb, b.bcta, b.bcand, b.bcounter, kVocabRank * rank_, p.ent, cpl_, (const int*)b.bstart,
+               cpl_td_, top2_samp_, top2_cfg_);
+      } else if (w_.markov8 && p.n >= 2 && p.n <= 4) {
+        launch(markov_batch_kernel<4>, dim3(vrows_ / 64), dim3(256), 0, s, true, j, p.n, (const int*)b.bids,
+               (const Cand2*)b.bgcand, braw4_ptr, w_.markov_embed, w_.markov8, w_.markov8_s, (const float*)b.blogits,
+               b.bdl, b.bemb, b.bcta, b.bcand, b.bcounter, kVocabRank * rank_, p.ent, cpl_, (const int*)b.bstart,
+               cpl_td_, top2_samp_, top2_cfg_);
+      } else if (w_.markov8 && p.n > 4) {
+        launch(markov_batch_kernel<kWideEnts>, dim3(vrows_ / 64), dim3(256), 0, s, true, j, p.n, (const int*)b.bids,
+               (const Cand2*)b.bgcand, braw4_ptr, w_.markov_embed, w_.markov8, w_.markov8_s, (const float*)b.blogits,
+               b.bdl, b.bemb, b.bcta, b.bcand, b.bcounter, kVocabRank * rank_, p.ent, cpl_, (const int*)b.bstart,
+               cpl_td_, top2_samp_, top2_cfg_);
+      } else {
+        launch(w_.markov8 ? markov_kernel<true, true> : markov_kernel<false, true>, dim3(vrows_ / 64, p.n), dim3(256), 0,
+               s, true, j, (const int*)b.bids, (const Cand2*)b.bgcand, braw4_ptr, (const int*)nullptr, w_.markov_embed,
+               w_.markov8 ? w_.markov8 : w_.markov_head, w_.markov8_s, (const float*)b.blogits, b.bdl, (float*)nullptr,
+               b.bemb, b.bcta, b.bcand, b.bcounter, kVocabRank * rank_, p.ent, cpl_, (const int*)b.bstart, cpl_td_,
+               top2_samp_, top2_cfg_);
+      }
+      comm_->argmax2_rows(b.bcand + j * kCandStride, b.bgcand + j * kCandStride, p.n, s,
+                          use_top8 ? b.bgraw4 + (size_t)j * kCandStride * kRanks : nullptr);  // COLLECTIVE (16 B/entry)
+    }
   }
   launch(conf_kernel<true>, dim3(p.n), dim3(32 * ndb), 0, s, true, (const uint16_t*)b.bhx, (const uint16_t*)b.bemb,
-         w_.conf, (const Cand*)b.bgcand, b.bids, b.bconf, p.ent, cpl_cfb_on_ ? cpl_ : nullptr, cpl_cfb_[0], cpl_cfb_[1]);
+         w_.conf, (const Cand2*)b.bgcand, use_bpkt ? (const Cand2*)nullptr : braw4_ptr, b.bids, b.bconf, p.ent,
+         cpl_cfb_on_ ? cpl_ : nullptr, cpl_cfb_[0], cpl_cfb_[1], (const int*)b.bstart, top2_samp_, top2_cfg_);
+  if (cf_w_ && cf_batch) {
+    if (!use_bpkt) {
+      launch(cf_scan_batch_kernel, dim3(ndb, p.n), dim3(1024), 0, s, true, (const float*)b.bdl, kVocabRank * rank_,
+             b.bcf_rec, p.ent, cpl_, (const int*)b.bstart, cpl_td_, cf_gumbel);
+      const size_t bytes = (size_t)p.n * ndb * 16;
+      const GatherSeg g{b.bcf_rec, bytes, b.bcf_grec, bytes, bytes, 1};
+      comm_->all_gather(&g, 1, s);
+    }
+    launch(cf_mlp_batch_kernel, dim3(p.n), dim3(32), 0, s, true, (const float*)b.bcf_grec, p.n, (const float*)cf_w_,
+           (const Cand2*)b.bgcand, (const int*)b.bids, b.bconf, p.ent, cf_tail_[0], cf_tail_[1],
+           (cpl_cf_on_ || cf_res_.on || cpl_) ? cpl_ : nullptr, samp_, (const int*)b.bstart, cf_gmlp, cpl_td_,
+           cpl_cf_on_ ? cpl_cf_[0] : 1.f, cpl_cf_on_ ? cpl_cf_[1] : 0.f, cf_res_);
+  }
+  comm_->prefetch_join(s);
 }
 
 // wide64, the one-pass drafter: every entry's rows in one pass (up to kWideEnts entries, kWideRows rows), the dense
@@ -1457,16 +2518,31 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
   c8k.tiled = cqb.tiled = cob.tiled = true;
   // DSGB10_DRAFT1_GEMM=0: wq_b, wo_a and wo_b as the narrow pass's GEMV calls too (only the MoE and head wide)
   static const bool gemm = !getenv("DSGB10_DRAFT1_GEMM") || atoi(getenv("DSGB10_DRAFT1_GEMM")) != 0;
+  // DSGB10_DRAFT1_RG: 0=legacy moe_prefill+r0-loops, 1=moe_rows+gemv_*_rows for wq_a/wkv/gate, 2=also wq_b/wo_a/wo_b (default)
+  static const int rg = getenv("DSGB10_DRAFT1_RG") ? atoi(getenv("DSGB10_DRAFT1_RG")) : 2;
+  const bool use_rg = rg >= 1 && R <= 64;
+  const bool use_rg_proj = rg >= 2 && R <= 64;
+  auto pf_attn = [&](int site, const BlockW& w) {
+    const void* const p0[4] = {w.wq_a, w.wkv, w.wq_b, w.wo_a};
+    const size_t n0[4] = {(size_t)320 * kDim, (size_t)128 * kDim, (size_t)8192 * kQLora, (size_t)2048 * 4096};
+    comm_->prefetch(site, p0, n0, 4, s);
+  };
+  pf_attn(0, w_.b[0]);
   launch(draft_prep_batch_kernel, dim3(ndb, p.n), dim3(kDim / 8), 0, s, true, p.ent, p.tok, p.tok_stride,
          (const int*)b.bstart, w_.embed, b.bxa, b.bpos, b.blo, b.bhi, b.bpre, b.bids);
   for (int i = 0; i < kBlocks; ++i) {
     const BlockW& w = w_.b[i];
     bmix(b.bxa, R, w.attn_fn, w.attn_fn_all, w.attn_scale, w.attn_base, w.attn_norm, s);
-    for (int r0 = 0; r0 < R; r0 += brows) {  // small matrices: the narrow pass's GEMV calls (its bits)
-      const int m = std::min(brows, R - r0);
-      const dsk::Fp8Seg seg[2] = {{w.wq_a, w.wq_a_s, bf(b.bqa_r) + (size_t)r0 * 320, 320},
-                                  {w.wkv, w.wkv_s, bf(b.bkvp_r) + (size_t)r0 * 128, 128}};
-      dsk::gemv_fp8_multi(b.bxq + (size_t)r0 * kDim, b.bxs + (size_t)r0 * (kDim / 32), m, seg, 2, kDim, c8k, s);
+    if (use_rg) {
+      const dsk::Fp8Seg seg[2] = {{w.wq_a, w.wq_a_s, bf(b.bqa_r), 320}, {w.wkv, w.wkv_s, bf(b.bkvp_r), 128}};
+      dsk::gemv_fp8_rows(b.bxq, b.bxs, R, seg, 2, kDim, c8k, s);
+    } else {
+      for (int r0 = 0; r0 < R; r0 += brows) {  // small matrices: the narrow pass's GEMV calls (its bits)
+        const int m = std::min(brows, R - r0);
+        const dsk::Fp8Seg seg[2] = {{w.wq_a, w.wq_a_s, bf(b.bqa_r) + (size_t)r0 * 320, 320},
+                                    {w.wkv, w.wkv_s, bf(b.bkvp_r) + (size_t)r0 * 128, 128}};
+        dsk::gemv_fp8_multi(b.bxq + (size_t)r0 * kDim, b.bxs + (size_t)r0 * (kDim / 32), m, seg, 2, kDim, c8k, s);
+      }
     }
     const GatherSeg g[2] = {{b.bqa_r, 320 * 2, b.bqa, kQLora * 2, 320 * 2, R},
                             {b.bkvp_r, 128 * 2, b.bkvp, 512 * 2, 128 * 2, R}};
@@ -1479,7 +2555,10 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
       a.kv_pre = b.bkvp + (size_t)r0 * 512, a.kv_norm = w.kv_norm, a.win = win(i, p.slot + r0);
       attn::decode_prep(a, m, true, s);
     }
-    if (gemm) {
+    if (use_rg_proj) {
+      const dsk::Fp8Seg qb{w.wq_b, w.wq_b_s, bf(b.bqb), 8192};
+      dsk::gemv_fp8_rows(b.bqq, b.bqs, R, &qb, 1, kQLora, cqb, s);
+    } else if (gemm) {
       const dsk::Fp8Seg qb{w.wq_b, w.wq_b_s, bf(b.bqb), 8192};
       dsk::gemm_fp8_p(b.bqq, b.bqs, R, &qb, 1, kQLora, s);
     } else {
@@ -1489,7 +2568,11 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
     }
     attn::sparse_attn(b.bqb, b.bpos, {b.blo, b.bhi}, R, table_, win(i, p.slot), attn::Compressed{}, nullptr, 0, w.sink,
                       b.bo, kSplits, {b.bso, b.bsml, kSplits}, s, true);
-    if (gemm) {
+    if (use_rg_proj) {
+      dsk::gemv_woa_rows(bf(b.bo), R, w.wo_a, w.wo_a_s, 2048, 4096, 1024, nullptr, cw, s, b.boq, b.bos);
+      const dsk::Fp8Seg ob{w.wo_b, w.wo_b_s, bf(b.bpart), kDim};
+      dsk::gemv_fp8_rows(b.boq, b.bos, R, &ob, 1, 2048, cob, s);
+    } else if (gemm) {
       dsk::gemm_woa_p(bf(b.bo), R, w.wo_a, w.wo_a_s, 2048, 4096, 1024, nullptr, b.boq, b.bos, s);
       const dsk::Fp8Seg ob{w.wo_b, w.wo_b_s, bf(b.bpart), kDim};
       dsk::gemm_fp8_p(b.boq, b.bos, R, &ob, 1, 2048, s);
@@ -1502,18 +2585,43 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
                       bf(b.bpart) + (size_t)r0 * kDim, cob, s);
       }
     }
-    comm_->all_reduce(b.bpart, false, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of wo_b's partial
-    attn::hc_post(b.bsub, b.bxa, b.bpost, b.bcomb, R, b.bxb, s, true);
+    {
+      const void* const pp[4] = {w.gate_all, w.moe.sh_w1, w.moe.sh_w3, w.moe.sh_w2};
+      const size_t nn[4] = {w.gate_all ? (size_t)kExperts * kDim * 2 : 0, (size_t)576 * kDim, (size_t)576 * kDim,
+                            (size_t)kDim * 576};
+      comm_->prefetch(1, pp, nn, 4, s);
+    }
+    if (!comm_->all_reduce_hc(b.bpart, false, R, b.bxa, b.bpost, b.bcomb, b.bxb, nullptr, s)) {
+      comm_->all_reduce(b.bpart, false, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of wo_b's partial
+      attn::hc_post(b.bsub, b.bxa, b.bpost, b.bcomb, R, b.bxb, s, true);
+    }
     bmix(b.bxb, R, w.ffn_fn, w.ffn_fn_all, w.ffn_scale, w.ffn_base, w.ffn_norm, s);
     if (!w.gate_all) die("dspark::Draft: the wide pass needs the whole router (gate_all)");
-    for (int r0 = 0; r0 < R; r0 += brows)  // 1.3 MB: the narrow pass's GEMV calls
-      dsk::gemv_bf16(bf(b.by) + (size_t)r0 * kDim, std::min(brows, R - r0), w.gate_all, kExperts, kDim,
-                     b.blg + (size_t)r0 * kExperts, nullptr, cg, false, s);
-    launch(router3_kernel<true>, dim3(p.n), dim3(32 * ndb), 0, s, true, (const float*)b.blg, w.gate_bias, b.bidx,
-           b.bwts, true);
-    dsk::moe_prefill(b.bxq, b.bxs, R, b.bidx, b.bwts, kExperts, w.moe, b.bpws, b.bymoe, s);
-    comm_->all_reduce(b.bymoe, true, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of the MoE's partial
-    attn::hc_post(b.bsub, b.bxb, b.bpost, b.bcomb, R, b.bxa, s, true);
+    if (use_rg) {
+      dsk::gemv_bf16_rows(bf(b.by), R, w.gate_all, kExperts, kDim, b.blg, cg, s);
+      launch(router3_kernel<true>, dim3(p.n), dim3(32 * ndb), 0, s, true, (const float*)b.blg, w.gate_bias, b.bidx,
+             b.bwts, false);
+      dsk::moe_rows(b.bxq, b.bxs, R, b.bidx, b.bwts, w.moe, b.bpws, b.bymoe, s, 0, true);
+    } else {
+      for (int r0 = 0; r0 < R; r0 += brows)  // 1.3 MB: the narrow pass's GEMV calls
+        dsk::gemv_bf16(bf(b.by) + (size_t)r0 * kDim, std::min(brows, R - r0), w.gate_all, kExperts, kDim,
+                       b.blg + (size_t)r0 * kExperts, nullptr, cg, false, s);
+      launch(router3_kernel<true>, dim3(p.n), dim3(32 * ndb), 0, s, true, (const float*)b.blg, w.gate_bias, b.bidx,
+             b.bwts, true);
+      dsk::moe_prefill(b.bxq, b.bxs, R, b.bidx, b.bwts, kExperts, w.moe, b.bpws, b.bymoe, s);
+    }
+    if (i + 1 < kBlocks) {
+      pf_attn(2, w_.b[i + 1]);
+    } else {
+      const bool use4 = w_.head4 && (R <= head4_max_r() || p.n == 1 || !w_.head8);
+      const void* const pp[1] = {use4 ? w_.head4 : w_.head8 ? w_.head8 : w_.head_coded ? w_.head_coded : w_.head};
+      const size_t nn[1] = {use4 ? (size_t)vrows_ * kDim / 2 : w_.head8 ? (size_t)vrows_ * kDim : (size_t)8 << 20};
+      comm_->prefetch(3, pp, nn, 1, s);
+    }
+    if (!comm_->all_reduce_hc(b.bymoe, true, R, b.bxb, b.bpost, b.bcomb, b.bxa, nullptr, s)) {
+      comm_->all_reduce(b.bymoe, true, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of the MoE's partial
+      attn::hc_post(b.bsub, b.bxb, b.bpost, b.bcomb, R, b.bxa, s, true);
+    }
   }
   draft_batch_head(p, R, s);
 }
@@ -1534,7 +2642,7 @@ void Draft::enable_probe() {
     off = 0;
     take(b.pr_forced, 8 * 4), take(b.pr_ids, 8 * 4), take(b.pr_dl, (size_t)kDraft * kVocabRank * 4);
     take(b.pr_conf, 16 * 4), take(b.pr_rec, kProbeBytes), take(b.pr_grec, kRanks * kProbeBytes);
-    take(b.pr_emb, kDraft * kMarkov * 2), take(b.pr_cand, 8 * sizeof(Cand)), take(b.pr_out, sizeof(ProbeOut));
+    take(b.pr_emb, kDraft * kMarkov * 2), take(b.pr_cand, 8 * sizeof(Cand2)), take(b.pr_out, sizeof(ProbeOut));
     if (pass == 0) {
       CUDA_CHECK(cudaMalloc(&b.probe_arena, off));
       CUDA_CHECK(cudaMemset(b.probe_arena, 0, off));
@@ -1555,13 +2663,14 @@ void Draft::probe(const int* path, cudaStream_t s) {
   const int nd = draft_rows();
   for (int j = 0; j < nd; ++j)
     launch(w_.markov8 ? markov_kernel<true, false> : markov_kernel<false, false>, dim3(kMarkovCtas), dim3(256), 0, s,
-           true, j, (const int*)ids_, (const Cand*)b.gcand, (const int*)b.pr_forced, w_.markov_embed,
-           w_.markov8 ? w_.markov8 : w_.markov_head, w_.markov8_s, (const float*)b.logits, b.pr_dl, nullptr,
-           b.pr_emb, b.cta, b.pr_cand, b.counter, vbase, (const int*)nullptr, (const NoiseSamp*)nullptr,
-           (const int*)nullptr, CoupleTd{});
+           true, j, (const int*)ids_, (const Cand2*)b.gcand, (const Cand2*)nullptr, (const int*)b.pr_forced,
+           w_.markov_embed, w_.markov8 ? w_.markov8 : w_.markov_head, w_.markov8_s, (const float*)b.logits, b.pr_dl,
+           nullptr, b.pr_emb, b.cta, b.pr_cand, b.counter, vbase, (const int*)nullptr, (const NoiseSamp*)nullptr,
+           (const int*)nullptr, CoupleTd{}, (const NoiseSamp*)nullptr, Top2Cfg{});
   launch(probe_topk_kernel, dim3(nd), dim3(1024), 0, s, true, (const float*)b.pr_dl, path, vbase, b.pr_rec);
   launch(conf_kernel<false>, dim3(1), dim3(32 * nd), 0, s, true, (const uint16_t*)b.hx, (const uint16_t*)b.pr_emb,
-         w_.conf, (const Cand*)b.pr_cand, b.pr_ids, b.pr_conf, (const int*)nullptr, (const NoiseSamp*)nullptr, 1.f, 0.f);
+         w_.conf, (const Cand2*)b.pr_cand, (const Cand2*)nullptr, b.pr_ids, b.pr_conf, (const int*)nullptr,
+         (const NoiseSamp*)nullptr, 1.f, 0.f, (const int*)nullptr, (const NoiseSamp*)nullptr, Top2Cfg{});
   const GatherSeg g{b.pr_rec, kProbeBytes, b.pr_grec, kProbeBytes, kProbeBytes, 1};
   comm_->all_gather(&g, 1, s);  // COLLECTIVE: all-gather of the ranks' probe records
   launch(probe_merge_kernel, dim3(1), dim3(32), 0, s, true, (const float*)b.pr_grec, path, (const float*)b.pr_conf,

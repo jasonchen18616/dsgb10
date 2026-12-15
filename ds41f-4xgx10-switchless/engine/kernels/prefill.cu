@@ -1178,7 +1178,7 @@ __global__ void __launch_bounds__(128) k_moe_down_p(MoePArgs a) {
 // block, 64-row group) runs its combine. Every output is k_moe_down_p's sum, in its order.
 constexpr int kDownGSmem = kTileRows * kInterP + kTileRows * kKB2P + 32 * (128 + 8) * 2;
 
-template <int D, bool FUSED, bool H>
+template <int D, bool FUSED, bool H, bool CS = false>
 __global__ void __launch_bounds__(128) k_moe_down_g(MoePArgs a) {
   constexpr int LDA = kInterP, LDO = 128 + 8, NS = kP2P;  // 9 steps of 64 k per column block
   static_assert(NS % D == 0, "the ring holds whole steps of a column block");
@@ -1219,18 +1219,33 @@ __global__ void __launch_bounds__(128) k_moe_down_g(MoePArgs a) {
   // this warp's first n16 group of the CTA's first column block; group i of block b is 8 b + i past it
   const uint8_t* w0 = a.w.w2 + (size_t)e * kW2P + ((size_t)(cb1 * 8 + 2 * warp) * kP2P * 32 + lane) * 16;
   const uint8_t* s0 = a.w.s2 + (size_t)e * kS2P + ((size_t)(cb1 * 8 + 2 * warp) * kP2P * 8 + g) * 4;
+  const uint32_t* c0 = CS ? a.w.c2.code + ((size_t)e * kT2P + cb1 * 8 + 2 * warp) * kB2P : nullptr;
+  uint32_t fl_cur[2] = {}, fl_nxt[2] = {};
+  auto load_fl = [&](int b, uint32_t (&fl)[2]) {
+    if constexpr (CS) {
+#pragma unroll
+      for (int i = 0; i < 2; ++i) fl[i] = __ldg(c0 + (size_t)(8 * b + i) * kB2P + kP2P);
+    }
+  };
+  if constexpr (CS) {
+    load_fl(0, fl_cur);
+    if (nb > 1) load_fl(1, fl_nxt);
+  }
   uint4 w[D][2];
   uint32_t s[D][2];
-  auto load = [&](int j, int b, int p) {
+  auto load = [&](int j, int b_l, int p_l, const uint32_t (&fl_l)[2]) {
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
-      const size_t st = (size_t)(8 * b + i) * kP2P + p;
+      const size_t st = (size_t)(8 * b_l + i) * kP2P + p_l;
       w[j][i] = ldg128<H>(w0 + st * 512, pol_w);
-      s[j][i] = ldg32<H>(s0 + st * 32, pol_w);
+      if constexpr (CS)
+        s[j][i] = ldg32_sel<H>(fl_l[i], 1u << p_l, s0 + st * 32, c0 + (size_t)(8 * b_l + i) * kB2P + p_l, pol_w);
+      else
+        s[j][i] = ldg32<H>(s0 + st * 32, pol_w);
     }
   };
 #pragma unroll
-  for (int j = 0; j < D; ++j) load(j, 0, j);
+  for (int j = 0; j < D; ++j) load(j, 0, j, fl_cur);
   cp_async_wait<0>();
   __syncthreads();
   float acc[4][4][4];  // [m16 tile][group 0 lo, hi, group 1 lo, hi][c]
@@ -1243,6 +1258,13 @@ __global__ void __launch_bounds__(128) k_moe_down_g(MoePArgs a) {
     for (int p = 0; p < NS; ++p) {
       constexpr int kD = D;
       const int j = p % kD;
+      uint32_t sw[2];
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        sw[i] = s[j][i];
+        if constexpr (CS)
+          if (!(fl_cur[i] >> p & 1u)) sw[i] = ((sw[i] >> g) & 0x01010101u) + a.w.c2.base4;
+      }
 #pragma unroll
       for (int blk = 0; blk < 2; ++blk) {
         const int unit = 2 * p + blk;
@@ -1263,7 +1285,7 @@ __global__ void __launch_bounds__(128) k_moe_down_g(MoePArgs a) {
           for (int h = 0; h < 2; ++h) {
             const uint32_t word = (&w[j][i].x)[2 * h + blk];
             const uint32_t b0 = e2m1x4_expand(word & 0xFFFFu), b1 = e2m1x4_expand(word >> 16);
-            const uint32_t sfb = (s[j][i] >> (8 * (2 * h + blk))) & 0xFFu;
+            const uint32_t sfb = (sw[i] >> (8 * (2 * h + blk))) & 0xFFu;
 #pragma unroll
             for (int mi = 0; mi < 4; ++mi)
               if (mi < mt)
@@ -1271,7 +1293,13 @@ __global__ void __launch_bounds__(128) k_moe_down_g(MoePArgs a) {
           }
       }
       // the slot's next step: D past this one, in this block or the next
-      if (b + (p + D) / NS < nb) load(j, b + (p + D) / NS, (p + D) % NS);
+      const int db = (p + D) / NS;
+      if (b + db < nb) load(j, b + db, (p + D) % NS, db ? fl_nxt : fl_cur);
+    }
+    if constexpr (CS) {
+      fl_cur[0] = fl_nxt[0];
+      fl_cur[1] = fl_nxt[1];
+      if (b + 2 < nb) load_fl(b + 2, fl_nxt);
     }
     const int ng = cb1 + b;
     // bf16 outputs through shared memory, 32 rows at a time, then 16-byte stores of whole 256-byte
@@ -1465,15 +1493,20 @@ constexpr int kTileOrder = 0;   // tile_pos's k by default (0: descending count)
 constexpr int kUpPrefetch = 0;  // k_moe_up_p's L2 prefetch distance in chunks by default (0: none)
 
 // k_moe_down_g by column groups of G blocks, with g_tune.dring (3 or 9) weight steps in flight
-void launch_down_g(MoePArgs a, int G, int maxt, bool fused, bool h, cudaStream_t st) {
+void launch_down_g(MoePArgs a, int G, int maxt, bool fused, bool h, bool cs, cudaStream_t st) {
   using K = void (*)(MoePArgs);
-  static const K ks[2][2][2] = {{{k_moe_down_g<3, false, false>, k_moe_down_g<3, false, true>},
-                                 {k_moe_down_g<3, true, false>, k_moe_down_g<3, true, true>}},
-                                {{k_moe_down_g<9, false, false>, k_moe_down_g<9, false, true>},
-                                 {k_moe_down_g<9, true, false>, k_moe_down_g<9, true, true>}}};
+  static const K ks[2][2][2][2] = {
+      {{{k_moe_down_g<3, false, false, false>, k_moe_down_g<3, false, false, true>},
+        {k_moe_down_g<3, false, true, false>, k_moe_down_g<3, false, true, true>}},
+       {{k_moe_down_g<3, true, false, false>, k_moe_down_g<3, true, false, true>},
+        {k_moe_down_g<3, true, true, false>, k_moe_down_g<3, true, true, true>}}},
+      {{{k_moe_down_g<9, false, false, false>, k_moe_down_g<9, false, false, true>},
+        {k_moe_down_g<9, false, true, false>, k_moe_down_g<9, false, true, true>}},
+       {{k_moe_down_g<9, true, false, false>, k_moe_down_g<9, true, false, true>},
+        {k_moe_down_g<9, true, true, false>, k_moe_down_g<9, true, true, true>}}}};
   a.gcb = G;
   const int ncg = (a.ncb + G - 1) / G;
-  launch_pdl(ks[g_tune.dring == 9][fused][h], fused ? dim3(maxt, ncg) : dim3(ncg, maxt), dim3(128), kDownGSmem, st,
+  launch_pdl(ks[g_tune.dring == 9][fused][h][cs], fused ? dim3(maxt, ncg) : dim3(ncg, maxt), dim3(128), kDownGSmem, st,
              true, a);
 }
 
@@ -1511,6 +1544,31 @@ void gemm_fp8_any(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* seg
     if (sb == 64) launch_gemm_fp8<32, 64, 32, 32, 4, kEpiBf16>(a, a.tile0[nseg], st);
     else launch_gemm_fp8<32, 32, 32, 16, 4, kEpiBf16>(a, a.tile0[nseg], st);
     return;
+  }
+  static const int pf_sm = std::getenv("DSGB10_PF_SMALL") ? std::atoi(std::getenv("DSGB10_PF_SMALL")) : 1;
+  if (pf_sm && v == 0 && M <= 128) {
+    int total_n = 0;
+    bool all32 = true;
+    for (int i = 0; i < nseg; ++i) {
+      total_n += segs[i].N;
+      all32 &= (segs[i].N % 32 == 0);
+    }
+    if (M <= 32) {
+      // M <= 32: 1 M-tile either way (1x weight read), 4x less M padding, 2x-4x more CTAs (bit-exact K order).
+      const int sb = (all32 && total_n / 32 <= 96) ? 32 : 64;
+      a.tile0[0] = 0;
+      for (int i = 0; i < nseg; ++i) a.tile0[i + 1] = a.tile0[i] + segs[i].N / sb;
+      if (sb == 32) launch_gemm_fp8<32, 32, 32, 16, 4, kEpiBf16>(a, a.tile0[nseg], st);
+      else launch_gemm_fp8<32, 64, 32, 32, 4, kEpiBf16>(a, a.tile0[nseg], st);
+      return;
+    }
+    if (total_n / 128 < 48) {
+      // 32 < M <= 128: 1 M-tile of 128 (1x weight read), BN=64 fills all 48 SMs (e.g. wqb 64 CTAs, sh_w2 80 CTAs).
+      a.tile0[0] = 0;
+      for (int i = 0; i < nseg; ++i) a.tile0[i + 1] = a.tile0[i] + segs[i].N / 64;
+      launch_gemm_fp8<128, 64, 64, 32, 4, kEpiBf16>(a, a.tile0[nseg], st);
+      return;
+    }
   }
   int bn = v == 2 || v == 5 ? 256 : 128;
   for (int i = 0; i < nseg; ++i)
@@ -1551,8 +1609,10 @@ void gemm_fp8_swiglu_p(const uint8_t* xq, const uint8_t* xs, int M, const uint8_
 void gemm_bf16_p(const __nv_bfloat16* x, int M, const uint8_t* W, int N, int K, float* y, cudaStream_t st) {
   if (M < 1 || K % 64 || N % 32) die("gemm_bf16_p: M=%d N=%d K=%d", M, N, K);
   G16Args a{x, K, M, K, W, nullptr, N, N, y, nullptr, nullptr, nullptr};
-  // small-M tiles (the router gate: N = 384 in 12 or 24 CTAs per M tile instead of 3)
-  if ((g_tune.small == 1 || (N == 384 && M <= g_tune.gate_m)) && N % 32 == 0) return launch_gemm16<32, 32, 32, 16, 4, false>(a, st);
+  static const int pf_sm = std::getenv("DSGB10_PF_SMALL") ? std::atoi(std::getenv("DSGB10_PF_SMALL")) : 1;
+  // small-M tiles (the router gate: N = 384 in 12 or 24 CTAs per M tile instead of 3; and M <= 32 replay/short chunks)
+  if ((g_tune.small == 1 || (pf_sm && M <= 32) || (N == 384 && M <= g_tune.gate_m)) && N % 32 == 0)
+    return launch_gemm16<32, 32, 32, 16, 4, false>(a, st);
   if (g_tune.small == 2 && N % 16 == 0) return launch_gemm16<16, 16, 16, 16, 4, false>(a, st);
   if (N % 128 == 0) launch_gemm16<128, 128, 64, 32, 3, false>(a, st);
   else if (N % 64 == 0) launch_gemm16<128, 64, 64, 32, 3, false>(a, st);
@@ -1737,9 +1797,14 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
                dim3(kInterP / 64, maxt), dim3(128), 0, st, true, a);
   if (fork) CUDA_CHECK(cudaStreamWaitEvent(st, ev[1], 0));
   if (cfg.phases & 8) {  // with the combine fused, after the shared expert (above)
-    const int G = g_tune.dgrp >= 0 ? g_tune.dgrp : fused ? kDownGroupF : g_tune.down_m > 0 && M >= g_tune.down_m ? 10 : kDownGroup;
+    static const int pf_sm = std::getenv("DSGB10_PF_SMALL") ? std::atoi(std::getenv("DSGB10_PF_SMALL")) : 1;
+    static const int pf_smg = std::getenv("DSGB10_PF_SMG") ? std::atoi(std::getenv("DSGB10_PF_SMG")) : 10;
+    const int G = g_tune.dgrp >= 0 ? g_tune.dgrp
+                  : fused          ? (pf_sm && M <= 256 ? pf_smg : kDownGroupF)
+                  : g_tune.down_m > 0 && M >= g_tune.down_m ? 10
+                                                            : kDownGroup;
     if (G > 0)
-      launch_down_g(a, G, maxt, fused, h, st);
+      launch_down_g(a, G, maxt, fused, h, cs2, st);
     else if (fused)
       launch_pdl(cs2 ? (h ? k_moe_down_p<true, true, true> : k_moe_down_p<true, false, true>)
                      : (h ? k_moe_down_p<true, true> : k_moe_down_p<true, false>),

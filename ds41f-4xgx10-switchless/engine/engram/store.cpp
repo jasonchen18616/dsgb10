@@ -62,14 +62,14 @@ struct RowCache {
     if (data) munmap(data, idx.slots() * kRowBytes);
   }
   void clear() { idx.clear(); }
-  const uint8_t* find(uint64_t key) {
-    const uint32_t s = idx.find(key);
+  const uint8_t* find(uint64_t key, bool decode = true) {
+    const uint32_t s = idx.find(key, decode);
     return s == kNoSlot ? nullptr : data + size_t(s) * kRowBytes;
   }
   // Returns true if a row was evicted.
-  bool insert(uint64_t key, const uint8_t* rec) {
+  bool insert(uint64_t key, const uint8_t* rec, bool decode = false) {
     bool evicted;
-    const uint32_t s = idx.insert(key, &evicted);
+    const uint32_t s = idx.insert(key, &evicted, decode);
     if (s != kNoSlot) std::memcpy(data + size_t(s) * kRowBytes, rec, kRowBytes);
     return evicted;
   }
@@ -276,7 +276,8 @@ struct Store::Impl {
             dest = r.out + (size_t(a.p) * kCols + a.c) * kRowBytes;
           }
           const uint64_t key = key_of(r.layer, row);
-          if (const uint8_t* hit = cache.find(key)) {
+          const bool decode = r.n_pos <= 64;
+          if (const uint8_t* hit = cache.find(key, decode)) {
             std::memcpy(dest, hit, kRowBytes);
             hits++;
           } else {
@@ -436,7 +437,14 @@ struct Store::Impl {
       rec = tmp;
     }
     Miss& m = misses[s.miss];
-    if (cache.insert(m.key, rec)) st_evictions.fetch_add(1, std::memory_order_relaxed);
+    bool any_decode = false;
+    for (uint32_t wi = m.waiters; wi != kNone; wi = waiters[wi].next) {
+      if (q[waiters[wi].req % kQ].r.n_pos <= 64) {
+        any_decode = true;
+        break;
+      }
+    }
+    if (cache.insert(m.key, rec, any_decode)) st_evictions.fetch_add(1, std::memory_order_relaxed);
     for (uint32_t wi = m.waiters; wi != kNone;) {
       const Waiter w = waiters[wi];
       std::memcpy(w.dest, rec, kRowBytes);

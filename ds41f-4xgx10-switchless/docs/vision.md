@@ -23,7 +23,8 @@ decode: untouched (no flag, no branch, same graphs)
   3.8k patches on GB10); the shim passes contiguous 4D views and gets the flash kernel (0.65 ms), same values to
   bf16 rounding. http(s) URLs are fetched with a size cap and only from public addresses (no SSRF into the LAN).
   The encoder process keeps a bounded in-memory LRU of the encoded span bytes by SHA-256 of the raw image
-  (`--encode-cache-mb`, default 1024; 0 disables). A hit returns the identical bf16 row bytes and counts against
+  (`VISION_CACHE_MIB`, default 1024 here vs upstream 128; `VISION_CACHE_MAX_ENTRY_MIB` default 16; 0 disables;
+  cleared below 4 GiB host MemAvailable). A hit returns the identical bf16 row bytes and counts against
   `--max-rows` exactly like a miss; a miss runs the same measure + ViT/aligner path.
 - **dsfront**: with `--vision-addr HOST:PORT`, `image_url` and `image` parts are accepted (without it they are
   refused as before). The chat encoding already wrote one placeholder per image (encoding.py's rules). An image

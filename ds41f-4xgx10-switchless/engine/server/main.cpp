@@ -309,7 +309,7 @@ struct Args {
   float spec_thresh = -1.f;
   float spec_cost[3] = {19.4f, 3.6f, 3.3f};
   int spec_gate = model::ops::kGateThresh;
-  float spec_row_ms[model::ops::kDrafts + 1] = {21.10f, 25.38f, 29.26f, 32.76f, 35.61f, 38.70f, 41.70f, 44.70f};
+  float spec_row_ms[model::ops::kDrafts + 1] = {18.80f, 21.90f, 25.00f, 27.60f, 30.80f, 33.10f, 35.80f, 38.20f};
 };
 
 Args parse(int argc, char** argv) {

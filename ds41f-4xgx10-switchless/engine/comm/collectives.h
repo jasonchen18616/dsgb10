@@ -97,6 +97,25 @@ struct ArgMax {
 };
 void argmax_rows(const DevChannel& ch, const ArgMax* in, ArgMax* out, int rows, cudaStream_t st);
 
+// Per row, the top-2 distinct (score, id) pairs across all 4 ranks (16 bytes = 1 uint4, always 16-byte aligned).
+struct alignas(16) ArgMax2 {
+  float v1, v2;
+  int i1, i2;
+};
+void argmax2_rows(const DevChannel& ch, const ArgMax2* in, ArgMax2* out, int rows, cudaStream_t st,
+                  ArgMax2* raw4_out = nullptr);
+
+// Fused 16-byte Markov step packet: per-rank clean top-2 logits, local sum exp(v - v1), and packed 15-bit local IDs
+// (bits 0..14 id1_local, bits 15..29 id2_local, bit 30 valid1, bit 31 valid2). Exchanges 16 B/row (same wire payload
+// as ArgMax2), writes global top-2 ArgMax2 to cand_out, and populates cf_grec_out [4][rows][cf_nd][4] directly.
+struct alignas(16) MarkovPkt {
+  float v1, v2, sumexp;
+  uint32_t packed;
+};
+static_assert(sizeof(MarkovPkt) == 16 && alignof(MarkovPkt) == 16, "MarkovPkt");
+void markov_reduce_rows(const DevChannel& ch, const MarkovPkt* in, ArgMax2* cand_out, float* cf_grec_out, int cf_nd,
+                        int cf_step, int rows, int vocab_part, cudaStream_t st);
+
 // Launch shape the collectives use (one 16-byte chunk per thread where possible). All blocks of a
 // kernel that waits must be resident at once, hence at most 48 blocks.
 int grid_for(size_t bytes);

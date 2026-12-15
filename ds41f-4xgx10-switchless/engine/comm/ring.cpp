@@ -725,12 +725,18 @@ bool Ring::Impl::post_chain(Link& l, ibv_send_wr* wrs, int n) {
   }
   ibv_send_wr* bad = nullptr;
   for (;;) {
-    timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC_RAW, &t0);
-    int e = ibv_post_send(l.qp, wrs, &bad);
-    clock_gettime(CLOCK_MONOTONIC_RAW, &t1);
-    st.post_calls++;
-    st.post_ns += (t1.tv_sec - t0.tv_sec) * 1000000000ull + (t1.tv_nsec - t0.tv_nsec);
+    int e;
+    if (stats_s) {
+      timespec t0, t1;
+      clock_gettime(CLOCK_MONOTONIC_RAW, &t0);
+      e = ibv_post_send(l.qp, wrs, &bad);
+      clock_gettime(CLOCK_MONOTONIC_RAW, &t1);
+      st.post_calls++;
+      st.post_ns += (t1.tv_sec - t0.tv_sec) * 1000000000ull + (t1.tv_nsec - t0.tv_nsec);
+    } else {
+      e = ibv_post_send(l.qp, wrs, &bad);
+      st.post_calls++;
+    }
     if (!e) return true;
     if (e != ENOMEM) die("comm: post_send: %s", strerror(e));
     st.post_retries++;
@@ -1094,7 +1100,12 @@ void Ring::Impl::proxy_loop() {
         last_work = t;
         worked = false;
       } else if (t - last_work > backoff_ns) {
-        usleep(opt.idle_poll_us);
+        static const bool deep_idle = !getenv("DSGB10_PROXY_DEEP_IDLE") || atoi(getenv("DSGB10_PROXY_DEEP_IDLE")) != 0;
+        const uint64_t idle_ns = t - last_work;
+        const unsigned sleep_us = (deep_idle && idle_ns > 5 * backoff_ns)
+                                      ? std::min<unsigned>(opt.idle_poll_us * 10u, 5000u)
+                                      : opt.idle_poll_us;
+        usleep(sleep_us);
         rounds = 1023;  // backed off: check after every round
       }
     }

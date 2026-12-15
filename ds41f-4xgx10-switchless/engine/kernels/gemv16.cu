@@ -375,18 +375,35 @@ __global__ void __launch_bounds__(512, 1) k_gemv16_r16(const __nv_bfloat16* __re
   gemv16_body<FMT, MT, false, NORM, kMaxRows>(x, M, W, S, N, K, group_rows, yf, yb, q, qs, wn, wk, nin);
 }
 
-// stack4 (the certified head): k_gemv16 for the CTAs whose mask byte is set; the others return without reading a weight
-// or writing an output. A CTA that runs is gemv16_body, the kernel's own arithmetic for its rows.
+// stack4 (the certified head): k_gemv16 for the CTAs whose mask byte is set (or unset when invert != 0); the others
+// return without reading a weight or writing an output. A CTA that runs is gemv16_body, the kernel's own arithmetic.
 template <int FMT, int MT, bool NORM>
-__global__ void __launch_bounds__(512) k_gemv16_masked(const uint8_t* __restrict__ mask, const __nv_bfloat16* __restrict__ x,
-                                                        int M, const uint8_t* __restrict__ W,
-                                                        const uint8_t* __restrict__ S, int N, int K, int group_rows,
-                                                        float* __restrict__ yf, __nv_bfloat16* __restrict__ yb,
-                                                        uint8_t* __restrict__ q, uint8_t* __restrict__ qs, int wn, int wk,
-                                                        NormIn nin) {
+__global__ void __launch_bounds__(512) k_gemv16_masked(const uint8_t* __restrict__ mask, uint8_t invert,
+                                                       const int* __restrict__ M_ptr, const __nv_bfloat16* __restrict__ x,
+                                                       int M, const uint8_t* __restrict__ W,
+                                                       const uint8_t* __restrict__ S, int N, int K, int group_rows,
+                                                       float* __restrict__ yf, __nv_bfloat16* __restrict__ yb,
+                                                       uint8_t* __restrict__ q, uint8_t* __restrict__ qs, int wn, int wk,
+                                                       NormIn nin) {
   pdl_wait();
-  if (!mask[blockIdx.x]) return;
-  gemv16_body<FMT, MT, false, NORM, kLowRows>(x, M, W, S, N, K, group_rows, yf, yb, q, qs, wn, wk, nin);
+  if ((mask[blockIdx.x] != 0) == (invert != 0)) return;
+  const int rows = M_ptr ? *M_ptr : M;
+  gemv16_body<FMT, MT, false, NORM, kLowRows>(x, rows, W, S, N, K, group_rows, yf, yb, q, qs, wn, wk, nin);
+}
+
+template <int FMT, int MT, bool NORM>
+__global__ void __launch_bounds__(512, 1) k_gemv16_r16_masked(const uint8_t* __restrict__ mask, uint8_t invert,
+                                                              const int* __restrict__ M_ptr,
+                                                              const __nv_bfloat16* __restrict__ x, int M,
+                                                              const uint8_t* __restrict__ W,
+                                                              const uint8_t* __restrict__ S, int N, int K, int group_rows,
+                                                              float* __restrict__ yf, __nv_bfloat16* __restrict__ yb,
+                                                              uint8_t* __restrict__ q, uint8_t* __restrict__ qs, int wn,
+                                                              int wk, NormIn nin) {
+  pdl_wait();
+  if ((mask[blockIdx.x] != 0) == (invert != 0)) return;
+  const int rows = M_ptr ? *M_ptr : M;
+  gemv16_body<FMT, MT, false, NORM, kMaxRows>(x, rows, W, S, N, K, group_rows, yf, yb, q, qs, wn, wk, nin);
 }
 
 template <int FMT, int MT, bool CC, bool NORM, int RB>
@@ -1113,21 +1130,58 @@ void gemv_bf16x_norm(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float 
 }
 
 void gemv_bf16x_norm_masked(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* X, int N,
-                            int K, float* yf, GemvCfg cfg, const uint8_t* mask, cudaStream_t st) {
-  if (M < 1 || M > kLowRows || cfg.mt != 2 || cfg.wn * cfg.wk > 16 || K % 256)
+                            int K, float* yf, GemvCfg cfg, const uint8_t* mask, cudaStream_t st, uint8_t invert,
+                            const int* M_ptr, bool force_r16) {
+  if (M < 1 || M > kMaxRows || cfg.mt != 2 || cfg.wn * cfg.wk > 16 || K % 256)
     die("gemv_bf16x_norm_masked: unsupported call M=%d K=%d mt=%d", M, K, cfg.mt);
   const NormIn nin{x, norm_w, eps, nullptr, nullptr, nullptr};
   const int rows_cta = cfg.wn * 8 * 2;
   if (N % rows_cta) die("gemv_bf16x_norm_masked: N=%d not a multiple of %d", N, rows_cta);
-  const size_t smem = (size_t)std::max(cfg.wk * kLowRows * rows_cta, 256 + kLowRows) * sizeof(float) + (size_t)M * (K + 32) * 2;
+  const bool r16 = force_r16 || M > kLowRows;
+  if (r16) {
+    const size_t smem = (size_t)std::max(cfg.wk * kMaxRows * rows_cta, 256 + kMaxRows) * sizeof(float);
+    static size_t attr16 = 48 * 1024;
+    if (smem > attr16) {
+      CUDA_CHECK(
+          cudaFuncSetAttribute(k_gemv16_r16_masked<kBF16X, 2, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+      attr16 = smem;
+    }
+    launch_pdl(k_gemv16_r16_masked<kBF16X, 2, true>, dim3(N / rows_cta), dim3(32 * cfg.wn * cfg.wk), smem, st, cfg.pdl,
+               mask, invert, M_ptr, (const __nv_bfloat16*)nullptr, M, X, (const uint8_t*)nullptr, N, K, N, yf,
+               (__nv_bfloat16*)nullptr, (uint8_t*)nullptr, (uint8_t*)nullptr, cfg.wn, cfg.wk, nin);
+    return;
+  }
+  const int sm_rows = M_ptr ? kLowRows : M;
+  const size_t smem = (size_t)std::max(cfg.wk * kLowRows * rows_cta, 256 + kLowRows) * sizeof(float) + (size_t)sm_rows * (K + 32) * 2;
   static size_t attr = 48 * 1024;
   if (smem > attr) {
     CUDA_CHECK(cudaFuncSetAttribute(k_gemv16_masked<kBF16X, 2, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
     attr = smem;
   }
   launch_pdl(k_gemv16_masked<kBF16X, 2, true>, dim3(N / rows_cta), dim3(32 * cfg.wn * cfg.wk), smem, st, cfg.pdl, mask,
-             (const __nv_bfloat16*)nullptr, M, X, (const uint8_t*)nullptr, N, K, N, yf, (__nv_bfloat16*)nullptr,
-             (uint8_t*)nullptr, (uint8_t*)nullptr, cfg.wn, cfg.wk, nin);
+             invert, M_ptr, (const __nv_bfloat16*)nullptr, M, X, (const uint8_t*)nullptr, N, K, N, yf,
+             (__nv_bfloat16*)nullptr, (uint8_t*)nullptr, (uint8_t*)nullptr, cfg.wn, cfg.wk, nin);
+}
+
+void gemv_bf16x_masked(const __nv_bfloat16* x, int M, const uint8_t* X, int N, int K, float* yf, GemvCfg cfg,
+                       const uint8_t* mask, cudaStream_t st, uint8_t invert, const int* M_ptr, bool force_r16) {
+  if (M < 1 || M > kMaxRows || cfg.mt != 2 || cfg.wn * cfg.wk > 16 || K % 256)
+    die("gemv_bf16x_masked: unsupported call M=%d K=%d mt=%d", M, K, cfg.mt);
+  const NormIn nin{};
+  const int rows_cta = cfg.wn * 8 * 2;
+  if (N % rows_cta) die("gemv_bf16x_masked: N=%d not a multiple of %d", N, rows_cta);
+  const bool r16 = force_r16 || M > kLowRows;
+  if (r16) {
+    const size_t smem = (size_t)cfg.wk * kMaxRows * rows_cta * sizeof(float);
+    launch_pdl(k_gemv16_r16_masked<kBF16X, 2, false>, dim3(N / rows_cta), dim3(32 * cfg.wn * cfg.wk), smem, st, cfg.pdl,
+               mask, invert, M_ptr, x, M, X, (const uint8_t*)nullptr, N, K, N, yf, (__nv_bfloat16*)nullptr,
+               (uint8_t*)nullptr, (uint8_t*)nullptr, cfg.wn, cfg.wk, nin);
+    return;
+  }
+  const size_t smem = (size_t)cfg.wk * kLowRows * rows_cta * sizeof(float);
+  launch_pdl(k_gemv16_masked<kBF16X, 2, false>, dim3(N / rows_cta), dim3(32 * cfg.wn * cfg.wk), smem, st, cfg.pdl, mask,
+             invert, M_ptr, x, M, X, (const uint8_t*)nullptr, N, K, N, yf, (__nv_bfloat16*)nullptr, (uint8_t*)nullptr,
+             (uint8_t*)nullptr, cfg.wn, cfg.wk, nin);
 }
 
 void gemv_bf16_norm_rows(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* W,

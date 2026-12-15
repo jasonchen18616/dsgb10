@@ -6,11 +6,14 @@
 //! matched to a session for prefix reuse, sent to rank 0, and the streamed ids are decoded, checked
 //! for stop strings and loops, and parsed into reasoning, content and tool calls.
 
-use crate::encoding::{api_tool_name, encode_messages_prompt, Delta, EncodeOptions, EncodedPrompt, Encoding, StreamParser, ThinkingMode};
+use crate::encoding::{
+    api_tool_name, encode_messages_prompt, ControlMarker, Delta, EncodeOptions, EncodedPrompt, Encoding, StreamParser,
+    ThinkingMode, DSML, EOS, THINK_END,
+};
 use crate::engine::{EngineClient, Event as EngineEvent};
 use crate::gate::{Gate, Pass, Refused, RETRY_AFTER_S};
 use crate::guard::{LoopGuard, StopMatcher, LINE_WINDOW_TOKENS};
-use crate::protocol::{DoneReason, Submit, FLAG_KEEP, FLAG_SEED};
+use crate::protocol::{DoneReason, Submit, FLAG_KEEP, FLAG_LOGPROBS, FLAG_SEED};
 use crate::pyjson::truthy;
 use crate::session::{ImageHistory, ImageMark, SessionTable};
 use crate::tokenizer::{StreamDecoder, Tokenizer};
@@ -119,12 +122,15 @@ pub struct App {
     pub tok: Arc<Tokenizer>,
     pub engine: EngineClient,
     pub gate: Arc<Gate>,
+    pub pressure: crate::pressure::PressureMonitor,
     /// vision: the rows held by the image requests in flight (text requests never touch it)
     pub image_rows: Arc<crate::vision::RowsInFlight>,
     /// Anthropic route: the arguments of the tool calls answered, as the model wrote them (anthropic.rs)
     pub tool_memory: crate::anthropic::ToolMemory,
     sessions: Mutex<SessionTable>,
     think_end_id: Option<u32>,
+    eos_id: Option<u32>,
+    dsml_id: Option<u32>,
     counter: AtomicU64,
     completion_metrics: Mutex<CompletionMetrics>,
     /// prompt plus tokens so far, summed over the requests in flight (see `ContextShare`)
@@ -133,20 +139,26 @@ pub struct App {
 
 impl App {
     pub fn new(cfg: ServerConfig, tok: Arc<Tokenizer>, engine: EngineClient) -> Arc<App> {
-        let think_end_id = tok.token_id("</think>");
+        let think_end_id = tok.token_id(THINK_END);
+        let eos_id = tok.token_id(EOS);
+        let dsml_id = tok.token_id(DSML);
         let gate = Gate::new(cfg.hold);
         let image_rows = crate::vision::RowsInFlight::new(cfg.max_image_rows_in_flight);
         let max_sessions = cfg.table_max_sessions.max(1);
         let max_tokens = cfg.table_max_tokens.max(1);
+        let pressure_on = std::env::var("DSGB10_MEMORY_GUARD").map(|v| v != "0").unwrap_or(true);
         Arc::new(App {
             cfg,
             tok,
             engine,
             gate,
+            pressure: crate::pressure::PressureMonitor::new(pressure_on),
             image_rows,
             tool_memory: crate::anthropic::ToolMemory::new(16384, 64 << 20),
             sessions: Mutex::new(SessionTable::new(max_sessions, max_tokens)),
             think_end_id,
+            eos_id,
+            dsml_id,
             counter: AtomicU64::new(0),
             completion_metrics: Mutex::default(),
             context_tokens: Arc::default(),
@@ -445,6 +457,8 @@ pub struct Prepared {
     pub top_p: f32,
     pub top_k: u32,
     pub seed: Option<u64>,
+    pub logprobs: bool,
+    pub top_logprobs: u32,
     pub stops: Vec<String>,
     /// besides EOS, unless ignore_eos
     pub stop_ids: Vec<u32>,
@@ -582,7 +596,7 @@ fn tool_payload(t: &Value) -> Result<Value, String> {
         return Err("each tool function needs a name".into());
     }
     let mut out = Map::new();
-    for k in ["name", "description", "parameters", "strict"] {
+    for k in ["name", "description", "parameters", "strict", "namespace"] {
         if let Some(v) = f.get(k) {
             if !v.is_null() {
                 out.insert(k.into(), v.clone());
@@ -753,6 +767,19 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     }
     let top_k = fnum("top_k")?.map_or(0, |k| if k > 0.0 { k as u32 } else { 0 });
     let seed = r.get("seed").filter(|v| !v.is_null()).map(|v| num_i64(v).map(|s| s as u64).ok_or("seed must be an integer")).transpose()?;
+    let logprobs = truthy(r.get("logprobs"));
+    let top_logprobs = match r.get("top_logprobs").filter(|v| !v.is_null()) {
+        None => 0u32,
+        Some(v) => match num_i64(v) {
+            Some(n) if (0..=20).contains(&n) => {
+                if !logprobs {
+                    return Err("top_logprobs requires logprobs: true".into());
+                }
+                n as u32
+            }
+            _ => return Err("top_logprobs must be an integer in 0..=20".into()),
+        },
+    };
     let stops = match r.get("stop") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::String(s)) => vec![s.clone()],
@@ -778,6 +805,8 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
         top_p,
         top_k,
         seed,
+        logprobs,
+        top_logprobs,
         stops,
         stop_ids,
         ignore_eos,
@@ -847,12 +876,19 @@ pub(crate) struct Gen {
     rx: mpsc::UnboundedReceiver<EngineEvent>,
     stop_ids: Vec<u32>,
     stopper: StopMatcher,
+    stop_in_bytes: usize,
+    stop_out_bytes: usize,
+    pending_markers: Vec<(usize, ControlMarker)>,
     parser: StreamParser,
     dec: StreamDecoder,
     /// every id the engine sent (the session holds these)
     ids: Vec<u32>,
     /// ids that count as output (up to a stop string, a loop or a stop id)
     kept: usize,
+    want_logprobs: bool,
+    n_top_logprobs: usize,
+    token_logprobs: Vec<Value>,
+    stream_logprobs: Vec<Value>,
     gen_bytes: Vec<u8>,
     gen_ends: Vec<usize>,
     stopped: Option<Finish>,
@@ -884,7 +920,7 @@ impl Gen {
                     if let Some(c) = &mut self.context {
                         c.grow(t.ids.len());
                     }
-                    for &id in &t.ids {
+                    for (idx, &id) in t.ids.iter().enumerate() {
                         self.ids.push(id);
                         if self.stopped.is_some() {
                             continue;
@@ -899,18 +935,49 @@ impl Gen {
                             self.stopped = Some(Finish::Stop);
                             continue;
                         }
+                        if self.want_logprobs {
+                            let lp = t.logprobs.as_ref().and_then(|v| v.get(idx).copied()).unwrap_or(0.0);
+                            let mut top_arr = Vec::new();
+                            if self.n_top_logprobs > 0 {
+                                if let Some(top) = &t.top {
+                                    let base = idx * self.n_top_logprobs;
+                                    let end = (base + self.n_top_logprobs).min(top.len());
+                                    for &(tid, tlp) in &top[base..end] {
+                                        let tbytes = self.app.tok.token_bytes(tid);
+                                        top_arr.push(json!({
+                                            "token": String::from_utf8_lossy(tbytes),
+                                            "logprob": tlp,
+                                            "bytes": tbytes,
+                                        }));
+                                    }
+                                }
+                            }
+                            let entry = json!({
+                                "token": String::from_utf8_lossy(tb),
+                                "logprob": lp,
+                                "bytes": tb,
+                                "top_logprobs": top_arr,
+                            });
+                            self.token_logprobs.push(entry.clone());
+                            self.stream_logprobs.push(entry);
+                        }
                         let mut text = String::new();
                         self.dec.push(&self.app.tok, id, &mut text);
-                        let (pass, hit) = self.stopper.push(&text);
-                        self.parser.push(&pass, out);
+                        let marker = if self.app.think_end_id == Some(id) {
+                            Some(ControlMarker::ThinkEnd)
+                        } else if self.app.eos_id == Some(id) {
+                            Some(ControlMarker::Eos)
+                        } else if self.app.dsml_id == Some(id) {
+                            Some(ControlMarker::Dsml)
+                        } else {
+                            None
+                        };
+                        let hit = self.push_stop_text(&text, marker, out);
                         if hit {
                             self.stopped = Some(Finish::Stop);
                             self.cancelled = true;
                             self.app.engine.cancel(self.req_id);
-                        }
-                    }
-                    if self.stopped.is_none() {
-                        if let Some(g) = &self.app.cfg.loop_guard {
+                        } else if let Some(g) = &self.app.cfg.loop_guard {
                             let out_ids = &self.ids[..self.kept];
                             let from = out_ids.len().saturating_sub(LINE_WINDOW_TOKENS);
                             let start = if from == 0 { 0 } else { self.gen_ends[from - 1] };
@@ -1017,15 +1084,52 @@ impl Gen {
         }
     }
 
+    /// Forward decoded text (and optional authenticated control marker) through StopMatcher into
+    /// StreamParser while preserving exact byte offsets across StopMatcher holdback.
+    fn push_stop_text(&mut self, text: &str, marker: Option<ControlMarker>, out: &mut Vec<Delta>) -> bool {
+        if let Some(kind) = marker {
+            if !text.is_empty() {
+                self.pending_markers.push((self.stop_in_bytes, kind));
+            }
+        }
+        self.stop_in_bytes += text.len();
+        let (pass, hit) = self.stopper.push(text);
+        self.emit_passed(&pass, out);
+        if hit {
+            self.pending_markers.clear();
+        }
+        hit
+    }
+
+    fn emit_passed(&mut self, pass: &str, out: &mut Vec<Delta>) {
+        if pass.is_empty() {
+            return;
+        }
+        let start = self.stop_out_bytes;
+        let end = start + pass.len();
+        self.stop_out_bytes = end;
+        let mut local = Vec::new();
+        self.pending_markers.retain(|&(abs_off, kind)| {
+            if abs_off < start {
+                false
+            } else if abs_off < end {
+                local.push((abs_off - start, kind));
+                false
+            } else {
+                true
+            }
+        });
+        self.parser.push_marked(pass, &local, out);
+    }
+
     /// Pass on the text still held by the decoder and the stop matcher.
     fn flush(&mut self, out: &mut Vec<Delta>) {
         let mut rest = String::new();
         self.dec.finish(&mut rest);
-        let (pass, hit) = self.stopper.push(&rest);
-        self.parser.push(&pass, out);
+        let hit = self.push_stop_text(&rest, None, out);
         if !hit {
             let tail = self.stopper.finish();
-            self.parser.push(&tail, out);
+            self.emit_passed(&tail, out);
         }
     }
 
@@ -1171,8 +1275,9 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
         max_new_tokens: max_new,
         flags: FLAG_KEEP
             | if p.seed.is_some() { FLAG_SEED } else { 0 }
+            | if p.logprobs { FLAG_LOGPROBS } else { 0 }
             | if prediction.is_empty() { 0 } else { crate::protocol::FLAG_PREDICTION },
-        n_top_logprobs: 0,
+        n_top_logprobs: p.top_logprobs,
         prefix_hint: plan.reused as u32,
         stop_ids: stop_ids.clone(),
         prompt: plan.ids.clone(),
@@ -1204,10 +1309,17 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
-        parser: StreamParser::with_tools(p.mode, p.tools),
+        stop_in_bytes: 0,
+        stop_out_bytes: 0,
+        pending_markers: Vec::new(),
+        parser: StreamParser::with_tools_provenance(p.mode, p.tools),
         dec: StreamDecoder::default(),
         ids: Vec::new(),
         kept: 0,
+        want_logprobs: p.logprobs,
+        n_top_logprobs: p.top_logprobs as usize,
+        token_logprobs: Vec::new(),
+        stream_logprobs: Vec::new(),
         gen_bytes: Vec::new(),
         gen_ends: Vec::new(),
         stopped: None,
@@ -1296,8 +1408,9 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         max_new_tokens: max_new,
         flags: crate::protocol::FLAG_IMAGES
             | FLAG_KEEP
-            | if p.seed.is_some() { FLAG_SEED } else { 0 },
-        n_top_logprobs: 0,
+            | if p.seed.is_some() { FLAG_SEED } else { 0 }
+            | if p.logprobs { FLAG_LOGPROBS } else { 0 },
+        n_top_logprobs: p.top_logprobs,
         prefix_hint: reused as u32,
         stop_ids: stop_ids.clone(),
         prompt: ids.clone(),
@@ -1332,10 +1445,17 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
-        parser: StreamParser::with_tools(p.mode, p.tools),
+        stop_in_bytes: 0,
+        stop_out_bytes: 0,
+        pending_markers: Vec::new(),
+        parser: StreamParser::with_tools_provenance(p.mode, p.tools),
         dec: StreamDecoder::default(),
         ids: Vec::new(),
         kept: 0,
+        want_logprobs: p.logprobs,
+        n_top_logprobs: p.top_logprobs as usize,
+        token_logprobs: Vec::new(),
+        stream_logprobs: Vec::new(),
         gen_bytes: Vec::new(),
         gen_ends: Vec::new(),
         stopped: None,
@@ -1360,6 +1480,20 @@ pub(crate) struct Admitted {
 /// the prompt rendered, the image budget held, and the gate. `record` is what --dump-dir writes as the
 /// request (the client's own body when the route translated it), by default `req` itself.
 pub(crate) async fn admit(app: &Arc<App>, mut req: Value, record: Option<Value>, received_at: Instant) -> Result<Admitted, ApiError> {
+    let has_media = req.get("messages").and_then(Value::as_array).map_or(false, |ms| {
+        ms.iter().any(|m| {
+            m.get("content").and_then(Value::as_array).map_or(false, |parts| {
+                parts.iter().any(|p| matches!(p.get("type").and_then(Value::as_str), Some("image_url" | "video_url" | "input_image")))
+            })
+        })
+    });
+    if let Err((lvl, avail_mib)) = app.pressure.check_admit(has_media) {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "memory_pressure",
+            format!("server under unified-memory pressure ({}, {avail_mib} MiB available); retry shortly", lvl.as_str()),
+        ));
+    }
     if let Err(e) = crate::video::expand(&mut req, app.cfg.vision_addr.as_deref()).await {
         return Err(if e.starts_with("cannot read") { ApiError::bad_request(e) } else { ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", e) });
     }
@@ -1388,7 +1522,12 @@ pub(crate) async fn collect(gen: &mut Gen) -> Result<(Vec<Delta>, End), ApiError
         match end {
             None => continue,
             Some(Ok(end)) => return Ok((all, end)),
-            Some(Err(e)) => return Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e)),
+            Some(Err(e)) => {
+                if e.starts_with("numerical_corruption") {
+                    return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "numerical_error", e));
+                }
+                return Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e));
+            }
         }
     }
 }
@@ -1442,8 +1581,9 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
     if !calls.is_empty() {
         message["tool_calls"] = Value::Array(calls);
     }
+    let logprobs_val = if p.logprobs { json!({"content": gen.token_logprobs}) } else { Value::Null };
     let body = json!({"id": id, "object": "chat.completion", "created": created, "model": model,
-        "choices": [{"index": 0, "message": message, "logprobs": null, "finish_reason": finish.as_str()}],
+        "choices": [{"index": 0, "message": message, "logprobs": logprobs_val, "finish_reason": finish.as_str()}],
         "usage": usage.json()});
     (StatusCode::OK, [("content-type", "application/json")], body.to_string()).into_response()
 }
@@ -1464,6 +1604,10 @@ pub(crate) trait Wire: Send + 'static {
     fn start(&mut self, prompt_tokens: usize) -> Vec<Event>;
     /// Emitted for each parsed piece of the model's output.
     fn delta(&mut self, d: Delta) -> Vec<Event>;
+    /// Emitted with optional per-token logprobs when the client requested `logprobs: true`.
+    fn delta_with_logprobs(&mut self, d: Delta, _lp: Option<Vec<Value>>) -> Vec<Event> {
+        self.delta(d)
+    }
     /// Emitted when generation ends cleanly.
     fn finish(&mut self, end: &End) -> Vec<Event>;
     /// Emitted if the stream fails while waiting at the gate, starting, or mid-generation.
@@ -1483,18 +1627,21 @@ struct OpenAiWire {
 }
 
 impl OpenAiWire {
-    fn chunk(&self, delta: Value, finish: Option<&str>) -> Event {
+    fn chunk(&self, delta: Value, logprobs: Value, finish: Option<&str>) -> Event {
         let v = json!({"id": self.id, "object": "chat.completion.chunk", "created": self.created, "model": self.app.cfg.model_name,
-                       "choices": [{"index": 0, "delta": delta, "logprobs": null, "finish_reason": finish}]});
+                       "choices": [{"index": 0, "delta": delta, "logprobs": logprobs, "finish_reason": finish}]});
         Event::default().data(v.to_string())
     }
 }
 
 impl Wire for OpenAiWire {
     fn start(&mut self, _prompt_tokens: usize) -> Vec<Event> {
-        vec![self.chunk(json!({"role": "assistant", "content": ""}), None)]
+        vec![self.chunk(json!({"role": "assistant", "content": ""}), Value::Null, None)]
     }
     fn delta(&mut self, d: Delta) -> Vec<Event> {
+        self.delta_with_logprobs(d, None)
+    }
+    fn delta_with_logprobs(&mut self, d: Delta, lp: Option<Vec<Value>>) -> Vec<Event> {
         let delta = match d {
             Delta::Reasoning(s) => json!({"reasoning_content": s}),
             Delta::Content(s) => json!({"content": s}),
@@ -1502,10 +1649,14 @@ impl Wire for OpenAiWire {
                 json!({"tool_calls": [tool_call_json(self.app.cfg.encoding, Some(i), self.app.random_hex(24), &name, args)]})
             }
         };
-        vec![self.chunk(delta, None)]
+        let lp_val = match lp {
+            Some(v) if !v.is_empty() => json!({"content": v}),
+            _ => Value::Null,
+        };
+        vec![self.chunk(delta, lp_val, None)]
     }
     fn finish(&mut self, end: &End) -> Vec<Event> {
-        let mut events = vec![self.chunk(json!({}), Some(end.finish.as_str()))];
+        let mut events = vec![self.chunk(json!({}), Value::Null, Some(end.finish.as_str()))];
         if self.include_usage {
             let v = json!({"id": self.id, "object": "chat.completion.chunk", "created": self.created,
                            "model": self.app.cfg.model_name, "choices": [], "usage": end.usage.json()});
@@ -1571,8 +1722,15 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
         let mut out = Vec::new();
         loop {
             let end = gen.next(&mut out).await;
+            let lp_batch = if gen.want_logprobs && !gen.stream_logprobs.is_empty() {
+                Some(std::mem::take(&mut gen.stream_logprobs))
+            } else {
+                None
+            };
+            let mut lp_once = lp_batch;
             for d in out.drain(..) {
-                if !send_all(&tx, wire.delta(d)).await {
+                let lp = if matches!(d, Delta::Content(_)) { lp_once.take() } else { None };
+                if !send_all(&tx, wire.delta_with_logprobs(d, lp)).await {
                     return; // client gone; dropping gen cancels the request
                 }
             }
@@ -2214,5 +2372,16 @@ pub(crate) mod tests {
         assert_eq!(post_status(4096, 1 << 20).await, 413);
         // the limit follows the setting
         assert_eq!(post_status(2 << 20, 1 << 20).await, 200);
+    }
+
+    #[test]
+    fn tool_payload_preserves_nested_function_namespace() {
+        let t = json!({
+            "type": "function",
+            "function": {"name": "search", "namespace": "web", "description": "Find pages"}
+        });
+        let p = tool_payload(&t).unwrap();
+        assert_eq!(p["function"]["namespace"], json!("web"));
+        assert_eq!(p["function"]["name"], json!("search"));
     }
 }

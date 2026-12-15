@@ -244,7 +244,9 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     std::fwrite(hd, 4, 4, mhf);
   }
   std::vector<int32_t> slog_in{c.tokens[0]};
-  if (slog) std::fprintf(slog, "{\"req\":1,\"pos0\":%d,\"max_new\":%d,\"temp\":%.3f,\"n_top\":%d}\n", c.pos0, c.max_new, c.sp.temperature, c.sp.n_top);
+  if (slog)
+    std::fprintf(slog, "{\"req\":1,\"pos0\":%d,\"max_new\":%d,\"temp\":%.4f,\"top_p\":%.4f,\"seed\":%llu,\"n_top\":%d}\n",
+                 c.pos0, c.max_new, c.sp.temperature, c.sp.top_p, (unsigned long long)c.sp.seed, c.sp.n_top);
   const uint64_t first = m.launch_spec(1, c.pos0, c.tokens, c.sp, cfg);
   int launched = 1, prev_rows = 1;
   const bool sw_on = cs && CopyKnobs::get().sw;  // copy drafts
@@ -274,11 +276,19 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       for (int j = 0; j < kD; ++j) std::fprintf(slog, "%s%d", j ? "," : "", o.drafts[j]);
       std::fprintf(slog, "],\"s\":[");
       for (int j = 0; j < kD; ++j) std::fprintf(slog, "%s%.5f", j ? "," : "", o.survival[j]);
+      std::fprintf(slog, "],\"c1\":[");
+      for (int j = 0; j < kD; ++j) std::fprintf(slog, "%s%d", j ? "," : "", o.draft_c1[j]);
+      std::fprintf(slog, "],\"c2\":[");
+      for (int j = 0; j < kD; ++j) std::fprintf(slog, "%s%d", j ? "," : "", o.draft_c2[j]);
+      std::fprintf(slog, "],\"v1\":[");
+      for (int j = 0; j < kD; ++j) std::fprintf(slog, "%s%.4f", j ? "," : "", o.draft_v1[j]);
+      std::fprintf(slog, "],\"v2\":[");
+      for (int j = 0; j < kD; ++j) std::fprintf(slog, "%s%.4f", j ? "," : "", o.draft_v2[j]);
       std::fprintf(slog, "]");
       static const bool slog_cf = getenv("DSGB10_CF_MLP") != nullptr;
       if (slog_cf) {
         std::fprintf(slog, ",\"cf\":[");
-        for (int j = 0; j < 15; ++j) std::fprintf(slog, "%s%.4f", j ? "," : "", o.cf[j]);
+        for (int j = 0; j < 31; ++j) std::fprintf(slog, "%s%.4f", j ? "," : "", o.cf[j]);
         std::fprintf(slog, "]");
       }
       if (c.sp.n_top > 0) {
@@ -314,7 +324,19 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     bool stop = false;
     int u = 0;
     for (int j = 0; j < o.rows && !stop; ++j) {
+      if (o.row[j].flags & model::ops::kSampNumerical) {
+        std::fprintf(stderr, "ERROR: numerical corruption detected on solo row (pos=%d); quarantining request\n",
+                     o.pos0 + j);
+        stop = true, e.why = kEndNumerical;
+        break;
+      }
       const int32_t t = o.row[j].token;
+      if (o.row[j].flags & model::ops::kSampApprox) {
+        static uint64_t approx_cnt = 0;
+        if (++approx_cnt <= 5 || (approx_cnt & (approx_cnt - 1)) == 0)
+          std::fprintf(stderr, "WARN: published kSampApprox row (total=%llu, pos=%d, tok=%d, T=%.3f, p=%.3f)\n",
+                       (unsigned long long)approx_cnt, o.pos0 + j, t, c.sp.temperature, c.sp.top_p);
+      }
       if (on) on(e.sampled, o, j);
       ++e.sampled, ++u;
       toks.push_back(t);
@@ -836,6 +858,18 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
   // by their count; the first step given (one row per entry), the others verify steps (the rows the step
   // before chose), bound by their rows' last position at most: queued ahead, every draft of the step
   // before accepted and kD more rows after them.
+  // Empirical per-(C, R) step latency table in microseconds (refit post-v3 Phase A+B+C on 4x GB10,
+  // OEA=off, CERT=1, EXT_ROUTE=1..16, MOE_COMPACT=1, DRAFT_MAXB=4, HEAD4_MAX_R=32).
+  // Used deterministically on all 4 ranks for nonlinear global R<=16 allocation and EMA rate estimation.
+  static constexpr uint32_t kBatchCostUs[6][17] = {
+      {0},
+      {0, 18800, 21900, 25000, 27600, 30800, 33100, 35800, 38200, 40500, 42800, 45100, 47400, 49700, 52000, 54300, 56600},
+      {0, 18400, 22900, 26000, 28800, 31700, 34700, 38800, 39300, 40400, 43700, 45300, 47000, 49300, 51600, 53900, 56200},
+      {0, 18600, 22900, 26200, 29400, 32800, 35600, 39000, 40800, 43800, 46100, 48300, 50500, 52700, 54900, 57100, 59300},
+      {0, 18700, 22100, 25700, 31400, 36000, 39200, 42200, 44300, 45300, 48100, 50500, 51600, 54000, 54800, 57500, 59000},
+      {0, 18700, 22100, 25700, 31400, 37000, 40200, 42800, 45600, 46800, 49800, 52200, 53400, 56000, 57200, 59600, 61200},
+  };
+  double btok = 0.0, bms = 0.0;
   auto launch = [&](bool given, bool ahead) {
     model::SpecBatch b;
     Step s;
@@ -857,13 +891,29 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     b.cfg.max_drafts = std::max(0, std::min(kD, c.spec_drafts));
     b.cfg.gate = c.spec_gate;
     std::copy(c.spec_row_ms, c.spec_row_ms + kD + 1, b.cfg.step_ms);
+    // neon v2: nonlinear global R<=16 allocator (DSGB10_BATCH_GLOBAL: 0=flat agg_thresh, 1=myopic etok/cost_us,
+    // 2=Dinkelbach renewal-optimal etok - lambda*cost_us [default]).
+    static const int batch_global = getenv("DSGB10_BATCH_GLOBAL") ? atoi(getenv("DSGB10_BATCH_GLOBAL")) : 2;
+    static const double batch_lam_scale = getenv("DSGB10_BATCH_LAM_SCALE") ? atof(getenv("DSGB10_BATCH_LAM_SCALE")) : 1.0;
+    static const bool batch_gate = !getenv("DSGB10_BATCH_GATE") || atoi(getenv("DSGB10_BATCH_GATE")) != 0;
+    static const double batch_dc = getenv("DSGB10_BATCH_DC") ? atof(getenv("DSGB10_BATCH_DC")) : 2.5;
+    const double cur_lam =
+        bms > 0.0 ? (btok / bms) : ((S * 1.9) / (16.4 + 1.2 * (S - 1) + 2.95 * (2.2 * S)));
+    const float agg_thresh =
+        (batch_gate && S >= 2) ? std::clamp((float)(cur_lam * batch_dc), 0.18f, 0.72f) : 0.f;
+    if (batch_global > 0 && budget && S >= 2 && S <= 5 && rows_cap <= model::kDecodeRows && !(c.spec_thresh >= 0.f)) {
+      b.global_r16 = batch_global;
+      const double lam_eff = std::clamp(cur_lam * batch_lam_scale, 0.02, 0.50);
+      b.lambda_q = (uint32_t)(lam_eff * 1000000.0 + 0.5);
+      std::memcpy(b.cost_us, kBatchCostUs, sizeof(b.cost_us));
+    }
     for (int k = 0; k < n; ++k) {
       b.on[k] = s.on[k] = on_now(k) ? 1 : 0;
       b.slot[k] = e[k].slot, b.sp[k] = e[k].sp, b.cap[k] = cap, b.pos_end[k] = pos_end[k];
       b.token[k] = nx[k].tok[0], b.pos0[k] = nx[k].pos0;
       b.cfg.pos_end = std::max(b.cfg.pos_end, pos_end[k]);
       if (!b.on[k]) continue;
-      b.thresh[k] = rate[k].thresh(c);
+      b.thresh[k] = (batch_gate && S >= 2 && !(c.spec_thresh >= 0.f)) ? agg_thresh : rate[k].thresh(c);
       end[k].gate(b.thresh[k]);
       bound = std::max(bound, ahead ? nx[k].pos0 + run_rows[k] + kD : nx[k].pos0 + nx[k].rows - 1);
       lim = std::min(lim, e[k].limit);
@@ -942,6 +992,26 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       stats.gpu_ms[std::min(prev_R, model::kMaxRows)] += m.gpu_ms(prev_id), ++stats.gpu_n[std::min(prev_R, model::kMaxRows)];
     prev_id = s.id, prev_R = o.step_rows;
     ++stats.steps, stats.rows += o.step_rows;
+    if (i > 0) {
+      int act_s = 0, step_emit = 0;
+      for (int k = 0; k < n; ++k)
+        if (s.on[k] && !ending[k]) ++act_s, step_emit += o.sess_rows[k];
+      if (act_s >= 2) {
+        const double R_d = (double)o.step_rows;
+        const double est_ms =
+            (act_s <= 5 && o.step_rows >= 1 && o.step_rows <= 16)
+                ? (double)kBatchCostUs[act_s][o.step_rows] / 1000.0
+                : (16.4 + 1.2 * (act_s - 1) + 2.95 * R_d + (o.step_rows > 8 ? 2.0 : 0.0));
+        if (bms == 0.0) {
+          btok = (double)step_emit;
+          bms = est_ms;
+        } else {
+          constexpr double a = 1.0 / 16.0;
+          btok += a * ((double)step_emit - btok);
+          bms += a * (est_ms - bms);
+        }
+      }
+    }
     for (int k = 0; k < n; ++k) {
       if (!s.on[k]) continue;
       DecodeEnd& d = end[k];
@@ -974,7 +1044,19 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       int u = 0;
       for (int j = 0; j < er && !stop; ++j) {
         const int r = r0 + j;
+        if (o.row[r].flags & model::ops::kSampNumerical) {
+          std::fprintf(stderr, "ERROR: numerical corruption detected on batch entry %d (pos=%d); quarantining request\n",
+                       k, p0 + j);
+          stop = true, d.why = kEndNumerical;
+          break;
+        }
         const int32_t t = o.row[r].token;
+        if (o.row[r].flags & model::ops::kSampApprox) {
+          static uint64_t approx_bcnt = 0;
+          if (++approx_bcnt <= 5 || (approx_bcnt & (approx_bcnt - 1)) == 0)
+            std::fprintf(stderr, "WARN: published batch kSampApprox row (total=%llu, pos=%d, tok=%d, T=%.3f, p=%.3f)\n",
+                         (unsigned long long)approx_bcnt, p0 + j, t, e[k].sp.temperature, e[k].sp.top_p);
+        }
         if (on) on(k, o, r);
         ++d.sampled, ++u, ++stats.emitted;
         toks[k].push_back(t);

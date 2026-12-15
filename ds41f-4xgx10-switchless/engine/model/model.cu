@@ -141,9 +141,13 @@ int ar_bulk_min(int attn) {
 // 95 = the whole exact wide body, fast. DSGB10_WIDE_EXACT_GQ (0, 2, 4): moe_rows' groups a pass.
 // copy drafts: with DSGB10_EXACT_SOLO (exact_solo(), below) only inside the solo bodies (g_xbody): every other step keeps
 // the kernels of before.
+bool batch_exact() {
+  static const bool v = !getenv("DSGB10_BATCH_EXACT") || atoi(getenv("DSGB10_BATCH_EXACT")) != 0;
+  return v;
+}
 int wide_exact() {
   static const int v = getenv("DSGB10_WIDE_EXACT") ? atoi(getenv("DSGB10_WIDE_EXACT")) : 0;
-  return exact_solo() && !g_xbody ? 0 : v;
+  return (!batch_exact() && exact_solo() && !g_xbody) ? 0 : v;
 }
 int wide_gq() {
   static const int v = getenv("DSGB10_WIDE_EXACT_GQ") ? atoi(getenv("DSGB10_WIDE_EXACT_GQ")) : 0;
@@ -165,7 +169,7 @@ int norm_nt(const dsk::GemvCfg& c, int R) {
   static const bool on = getenv("DSGB10_NORM_EXACT") && atoi(getenv("DSGB10_NORM_EXACT"));
   // copy drafts: a plain wide step keeps D / 8 (the solo bodies only); a 9..16-row step of several entries still takes
   // the fused order, or its rows differ from those of the same sessions alone (issue #18)
-  if (exact_solo() && !g_xbody && R > kDecodeRows) return 0;
+  if (!batch_exact() && exact_solo() && !g_xbody && R > kDecodeRows) return 0;
   return on && (R <= kDecodeRows || wide_exact()) ? 32 * c.wn * c.wk : 0;
 }
 // exact: DSGB10_R16_EXACT=bits runs parts of a 9..16-row step through the kernels of a step of at most 8 rows, in two
@@ -244,6 +248,19 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
       die("model: DSGB10_GATE_SEP=%s (MODE[,LO,HI], MODE 0 or 1)", e);
     if (rank == 0 && gate_sep) std::printf("model: DSGB10_GATE_SEP=%d in steps of %d..%d rows\n", gate_sep, gate_sep_lo, gate_sep_hi);
   }
+  if (const char* e = getenv("DSGB10_EXT_ROUTE")) {
+    int lo = 0, hi = 0, pdl = 0;
+    const int n = std::sscanf(e, "%d,%d,%d", &lo, &hi, &pdl);
+    if (n == 1 && lo == 0) {
+      ext_route_lo = 1 << 30, ext_route_hi = 0, ext_route_pdl = 0;
+    } else if (n >= 2) {
+      ext_route_lo = lo, ext_route_hi = hi, ext_route_pdl = n >= 3 ? pdl : 0;
+    } else {
+      die("model: DSGB10_EXT_ROUTE=%s (0 or LO,HI[,PDL])", e);
+    }
+    if (rank == 0)
+      std::printf("model: DSGB10_EXT_ROUTE=%d..%d (pdl=%d)\n", ext_route_lo, ext_route_hi, ext_route_pdl);
+  }
   if (const char* rd = getenv("DSGB10_ROUTE_DUMP"); rd && rank == 0) {
     route_ring = dalloc<RouteRec>(kRouteRing);
     route_f = fopen(rd, "wb");
@@ -283,6 +300,7 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   gl = dalloc<float>((size_t)R * kExperts);
   ridx = dalloc<int>((size_t)R * kTopK);
   rwts = dalloc<float>((size_t)R * kTopK);
+  route_u = dalloc<dsk::RouteUnion>(1);
   ymoe = dalloc<float>((size_t)R * kDim);
   logits = dalloc<float>((size_t)R * kVocabPart);
   lgath = dalloc<float>((size_t)kRanks * R * kVocabPart);
@@ -954,7 +972,11 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   } else {
     dsk::gemv_bf16_norm(yraw, w.ffn_norm, kNormEps, R, w.gate, kExperts, kDim, gl, nullptr, cgate, st, yq, ys);
   }
-  if (!wide && gate_sep == 1 && R >= gate_sep_lo && R <= gate_sep_hi) k_gate_sep<<<R, 128, 0, st>>>(gl, nullptr);  // WOA
+  static const bool has_oea = getenv("DSGB10_OEA") && *getenv("DSGB10_OEA");
+  const bool use_ext_route = !wide && !((wx | lx) & 8) && !((wx & 72) == 72) && !has_oea && !route_shift &&
+                             R >= ext_route_lo && R <= ext_route_hi;
+  if (!wide && !use_ext_route && gate_sep == 1 && R >= gate_sep_lo && R <= gate_sep_hi)
+    k_gate_sep<<<R, 128, 0, st>>>(gl, nullptr);  // WOA
   if (route_shift) route_rotate<<<R, 128, 0, st>>>(gl, route_shift, route_group);  // bench only
   if ((wx & 72) == 72) {  // exact wide: the decode MoE's sums over the whole step's union, every expert read once
     static const std::pair<int, int> oea = [] {  // the wide step's re-routing (lossy), as the plain wide body below
@@ -1004,10 +1026,25 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       dsk::moe_prefill(yq, ys, R, ridx, rwts, kExperts, w.moe, moe_pws, ymoe, st);
     }
   } else {
+    static const bool use_compact = !getenv("DSGB10_MOE_COMPACT") || atoi(getenv("DSGB10_MOE_COMPACT")) != 0;
+    static const bool use_union = getenv("DSGB10_ROUTER_UNION") && atoi(getenv("DSGB10_ROUTER_UNION")) != 0;
+    static const int down16_env = getenv("DSGB10_DOWN16") ? atoi(getenv("DSGB10_DOWN16")) : 2;
     dsk::MoeCfg mc{};
     mc.down = R == 1 ? 2 : 4;
-    dsk::moe_routed(yq, ys, R, gl, w.gate_bias, kExperts, kRouteScale, w.moe, moe_ws, ymoe, mc, st, ridx, rwts, osess,
-                    &in_d->rows);
+    mc.down16 = down16_env;
+    if (use_ext_route) {
+      mc.compact = use_compact;
+      if (use_union && use_compact) {
+        mc.route_u = route_u;
+        dsk::router_topk_union(gl, w.gate_bias, R, kExperts, ridx, rwts, route_u, kRouteScale, st, ext_route_pdl != 0);
+      } else {
+        dsk::router_topk(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, st, ext_route_pdl != 0);
+      }
+      dsk::moe(yq, ys, R, ridx, rwts, w.moe, moe_ws, ymoe, mc, st);
+    } else {
+      dsk::moe_routed(yq, ys, R, gl, w.gate_bias, kExperts, kRouteScale, w.moe, moe_ws, ymoe, mc, st, ridx, rwts, osess,
+                      &in_d->rows);
+    }
   }
   if (route_ring) k_route_copy<<<1, 128, 0, st>>>(ridx, in_d, L, route_ring);
   l2pf(1, L + 1, R);
@@ -1244,22 +1281,36 @@ void Model::Impl::forward(int R, int ctx, uint32_t flags, Sink* sink, int pos0) 
   ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, nullptr, ops::row_budget(R));
 }
 
-// ---- stack4: the certified head ------------------------------------------------------------------------------------
+// ---- stack4 + neon: the certified head (greedy, untruncated Gumbel-max, and certified top-p; R <= 16) --------------
 namespace {
 constexpr int kCertRowsCta = 16;                       // the head GEMV's output rows per CTA (chead: mt 2, wn 1)
 constexpr int kCertCtas = kVocabPart / kCertRowsCta;
-constexpr int kCertRows = 8;                           // step rows of a certified body, at most (argmax_rows: an even count)
-static_assert(kVocabPart % kCertRowsCta == 0 && kMaxSessRows <= kCertRows, "cert");
+constexpr int kCertRows = kDecodeRows;                 // 16: supports C=1 (1..8) and batch (1..16)
+static_assert(kVocabPart % kCertRowsCta == 0 && kMaxSessRows <= kCertRows && (kCertRows % 2 == 0), "cert");
+
+// Must stay bit-identical to sample.cu's mix64 / gumbel!
+__device__ __forceinline__ uint64_t cert_mix64(uint64_t x) {
+  x ^= x >> 31;
+  x *= 0xBF58476D1CE4E5B9ull;
+  x ^= x >> 29;
+  x *= 0x94D049BB133111EBull;
+  x ^= x >> 32;
+  return x;
+}
+__device__ __forceinline__ float cert_gumbel(uint64_t h) {
+  const float x = fminf(((float)(h >> 32) + 0.5f) * 2.3283064365386963e-10f, 0.99999994f);
+  return -logf(-log1pf(-x));
+}
 
 // Row b = blockIdx.x: xn[b] = an upper bound of ||x_b||_2 (x the normed final hidden); cand[b] = this rank's largest
-// lower bound of a logit, coarse - xn B (B[v]: the row's residual norm plus the rounding slack of both kernels).
+// lower bound of a logit (Mode 0 greedy & Mode 2 top-p) or Gumbel-perturbed logit/T (Mode 1 untruncated Gumbel).
 // Block 0 clears the CTA mask and counts the step.
-__global__ void __launch_bounds__(1024) k_cert_lo(const float* C, const bf16* x, const float* B, int R, int vocab0,
-                                                  float* xn, comm::ArgMax* cand, uint8_t* mask, uint32_t* stats,
-                                                  float bscale) {
-  __shared__ float sv[1024];
-  __shared__ int si[1024];
-  const int b = blockIdx.x, t = threadIdx.x;
+__global__ void __launch_bounds__(1024) k_cert_lo(const float* C, const bf16* x, const float* B, const ops::StepIn* in,
+                                                  int R, int vocab0, float* xn, comm::ArgMax* cand, uint8_t* mask,
+                                                  uint32_t* stats, float bscale) {
+  __shared__ float sv[32];
+  __shared__ int si[32];
+  const int b = blockIdx.x, t = threadIdx.x, warp = t >> 5, lane = t & 31;
   if (b == 0) {
     for (int i = t; i < kCertCtas; i += 1024) mask[i] = 0;
     if (t == 0) stats[0] += 1;
@@ -1273,49 +1324,108 @@ __global__ void __launch_bounds__(1024) k_cert_lo(const float* C, const bf16* x,
     const float v = __bfloat162float(x[(size_t)b * kDim + i]);
     s = fmaf(v, v, s);
   }
-  sv[t] = s;
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+  if (lane == 0) sv[warp] = s;
   __syncthreads();
-  if (t == 0) {
-    float a = 0.f;
-    for (int i = 0; i < 1024; ++i) a += sv[i];
-    si[0] = __float_as_int(sqrtf(a) * 1.001f * bscale);
-    xn[b] = __int_as_float(si[0]);
+  if (warp == 0) {
+    float a = sv[lane];
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+    if (lane == 0) {
+      const float nv = sqrtf(a) * 1.001f * bscale;
+      sv[0] = nv;
+      xn[b] = nv;
+    }
   }
   __syncthreads();
-  const float n = __int_as_float(si[0]);
+  const float n = sv[0];
   __syncthreads();
+  const ops::StepSamp sp = in->samp[min(max(in->sess[b], 0), ops::kMaxSess - 1)];
+  const float temp = sp.temperature;
+  const bool greedy = !(temp > 0.f);
+  const int top_k = sp.top_k > 0 ? (sp.top_k & (ops::kSampGumbel - 1)) : 0;
+  const bool mode1 = !greedy && top_k == 0 && sp.top_p >= 1.f;
+  const float invT = greedy ? 1.f : 1.f / temp;
+  const uint64_t base = cert_mix64(sp.seed) ^ ((uint64_t)(uint32_t)in->pos[b] * 0x9E3779B97F4A7C15ull);
   const float* c = C + (size_t)b * kVocabPart;
   float m = -INFINITY;
   int mi = INT_MAX;
-  for (int i = t; i < kVocabPart; i += 1024) {
-    const float lo = c[i] - n * B[i];
-    if (lo > m) m = lo, mi = vocab0 + i;
+  if (mode1) {
+    for (int i = t; i < kVocabPart; i += 1024) {
+      const int id = vocab0 + i;
+      const float g = cert_gumbel(cert_mix64(base + (uint64_t)id * 0xD1B54A32D192ED03ull));
+      const float lo = (c[i] - n * B[i]) * invT + g;
+      if (lo > m) m = lo, mi = id;
+    }
+  } else {
+    for (int i = t; i < kVocabPart; i += 1024) {
+      const float lo = c[i] - n * B[i];
+      if (lo > m) m = lo, mi = vocab0 + i;
+    }
   }
-  sv[t] = m, si[t] = mi;
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    const float om = __shfl_xor_sync(0xffffffffu, m, o);
+    const int omi = __shfl_xor_sync(0xffffffffu, mi, o);
+    if (om > m || (om == m && omi < mi)) m = om, mi = omi;
+  }
+  if (lane == 0) sv[warp] = m, si[warp] = mi;
   __syncthreads();
-  if (t == 0) {
-    for (int i = 1; i < 1024; ++i)
-      if (sv[i] > m || (sv[i] == m && si[i] < mi)) m = sv[i], mi = si[i];
-    cand[b] = comm::ArgMax{m - 1e-3f, mi};
+  if (warp == 0) {
+    m = sv[lane], mi = si[lane];
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      const float om = __shfl_xor_sync(0xffffffffu, m, o);
+      const int omi = __shfl_xor_sync(0xffffffffu, mi, o);
+      if (om > m || (om == m && omi < mi)) m = om, mi = omi;
+    }
+    if (lane == 0) {
+      const float slack = mode1 ? (1e-3f * invT + 1e-4f) : 1e-3f;
+      cand[b] = comm::ArgMax{m - slack, mi};
+    }
   }
 }
-// Row b: with g[b].v the largest lower bound over the ranks, a vocabulary row whose upper bound coarse + xn B reaches
-// it may hold the argmax: its CTA's mask byte is set. Every logit of the row becomes -inf; the masked exact GEMV then
-// writes the surviving CTAs' logits. A forced step, or a threshold or norm that is not finite, sets every CTA.
+// Row b: marks every 16-row CTA that may contribute to the certified exact winner (Mode 0 greedy, Mode 1 untruncated
+// Gumbel-max, or Mode 2 top-p nucleus above M_lo - delta). Sets logits to -INFINITY for pruned CTAs.
 __global__ void __launch_bounds__(1024) k_cert_mask(const float* C, const float* B, const float* xn,
-                                                    const comm::ArgMax* g, int R, float* logits, uint8_t* mask,
-                                                    uint32_t* stats, int force) {
+                                                    const comm::ArgMax* g, const ops::StepIn* in, int R, int vocab0,
+                                                    float* logits, uint8_t* mask, uint32_t* stats, int force,
+                                                    float delta_scale) {
   const int b = blockIdx.x, t = threadIdx.x;
   if (b >= R) return;
   const float T = g[b].v, n = xn[b];
   const bool forced = force > 0 && stats[0] % (uint32_t)force == 0;
   const bool all = forced || !(fabsf(T) < INFINITY) || !(n < INFINITY);
   if (b == 0 && t == 0 && forced) stats[6] += 1;
+  const ops::StepSamp sp = in->samp[min(max(in->sess[b], 0), ops::kMaxSess - 1)];
+  const float temp = sp.temperature;
+  const bool greedy = !(temp > 0.f);
+  const int top_k = sp.top_k > 0 ? (sp.top_k & (ops::kSampGumbel - 1)) : 0;
+  const bool mode1 = !greedy && top_k == 0 && sp.top_p >= 1.f;
+  const bool mode2 = !greedy && top_k == 0 && sp.top_p < 1.f;
+  const float invT = greedy ? 1.f : 1.f / temp;
+  const uint64_t base = cert_mix64(sp.seed) ^ ((uint64_t)(uint32_t)in->pos[b] * 0x9E3779B97F4A7C15ull);
   const float* c = C + (size_t)b * kVocabPart;
   float* l = logits + (size_t)b * kVocabPart;
-  for (int i = t; i < kVocabPart; i += 1024) {
-    l[i] = -INFINITY;
-    if (all || !(c[i] + n * B[i] + 1e-3f < T)) mask[i / kCertRowsCta] = 1;
+  if (mode1) {
+    const float slack = 1e-3f * invT + 1e-4f;
+    for (int i = t; i < kVocabPart; i += 1024) {
+      l[i] = -INFINITY;
+      if (all) {
+        mask[i / kCertRowsCta] = 1;
+      } else {
+        const int id = vocab0 + i;
+        const float gval = cert_gumbel(cert_mix64(base + (uint64_t)id * 0xD1B54A32D192ED03ull));
+        if (!((c[i] + n * B[i]) * invT + gval + slack < T)) mask[i / kCertRowsCta] = 1;
+      }
+    }
+  } else {
+    const float thresh = mode2 ? (T - fmaxf(7.5f, delta_scale * temp)) : T;
+    for (int i = t; i < kVocabPart; i += 1024) {
+      l[i] = -INFINITY;
+      if (all || !(c[i] + n * B[i] + 1e-3f < thresh)) mask[i / kCertRowsCta] = 1;
+    }
   }
 }
 // DSGB10_CERT_CHECK: row b's maximum and its lowest id in the certified logits against the full head's (l2). The token
@@ -1371,28 +1481,61 @@ __global__ void __launch_bounds__(1024) k_cert_check(const float* logits, const 
 }
 }  // namespace
 
+ops::CertSample Model::Impl::cert_sample_ctx(cudaGraphConditionalHandle h_fb, bool has_hfb, bool fb_switch,
+                                             int max_r) const {
+  ops::CertSample cs{};
+  if (!cert.on) return cs;
+  const bool fp4 = cert.h4 && cert.B4 && max_r <= cert.fp4_max_r;
+  cs.active = cert.active;
+  cs.clog = cert.clog;
+  cs.B = fp4 ? cert.B4 : cert.B;
+  cs.xn = cert.xn;
+  cs.mask = cert.mask;
+  cs.gcand = cert.gcand;
+  cs.fb_flag = cert.fb_flag;
+  cs.stats = cert.stats;
+  cs.h_fb = h_fb;
+  cs.has_hfb = has_hfb;
+  cs.fb_switch = fb_switch;
+  return cs;
+}
+
 void Model::Impl::cert_head(int R) {
   if (R > kCertRows) die("model: a certified body of %d rows", R);
-  dsk::rmsnorm(yraw, norm_w, R, kDim, kNormEps, hfin, nullptr, nullptr, st);
-  dsk::gemv_fp8w_f32(hfin, R, cert.h8, cert.h8s, kVocabPart, kDim, cert.clog, dsk::GemvCfg{2, 1, 8}, st);
-  attn::launch(k_cert_lo, dim3(kCertRows), dim3(1024), 0, st, false, (const float*)cert.clog, (const bf16*)hfin,
-               (const float*)cert.B, R, kVocabPart * rank, cert.xn, cert.cand, cert.mask, cert.stats, cert.bscale);
-  comm::argmax_rows(ch, cert.cand, cert.gcand, kCertRows, st);  // COLLECTIVE: each row's threshold over the ranks
-  attn::launch(k_cert_mask, dim3(kCertRows), dim3(1024), 0, st, false, (const float*)cert.clog, (const float*)cert.B,
-               (const float*)cert.xn, (const comm::ArgMax*)cert.gcand, R, logits, cert.mask, cert.stats, cert.force);
-  dsk::gemv_bf16x_norm_masked(yraw, norm_w, kNormEps, R, head, kVocabPart, kDim, logits, chead, cert.mask, st);
+  const int ncand = R <= dsk::kLowRows ? dsk::kLowRows : kCertRows;
+  const bool fp4 = cert.h4 && cert.B4 && R <= cert.fp4_max_r;
+  const float* Bptr = fp4 ? cert.B4 : cert.B;
+  dsk::rmsnorm(yraw, norm_w, R, kDim, kNormEps, hfin, nullptr, nullptr, st, 32 * chead.wn * chead.wk);
+  if (fp4)
+    dsk::gemv_fp4w_f32(hfin, R, cert.h4, cert.h4s, kVocabPart, kDim, cert.clog, dsk::GemvCfg{2, 1, 8}, st);
+  else
+    dsk::gemv_fp8w_f32(hfin, R, cert.h8, cert.h8s, kVocabPart, kDim, cert.clog, dsk::GemvCfg{2, 1, 8}, st);
+  attn::launch(k_cert_lo, dim3(ncand), dim3(1024), 0, st, false, (const float*)cert.clog, (const bf16*)hfin,
+               (const float*)Bptr, (const ops::StepIn*)in_d, R, kVocabPart * rank, cert.xn, cert.cand, cert.mask,
+               cert.stats, cert.bscale);
+  comm::argmax_rows(ch, cert.cand, cert.gcand, ncand, st);  // COLLECTIVE: each row's threshold over the ranks
+  attn::launch(k_cert_mask, dim3(ncand), dim3(1024), 0, st, false, (const float*)cert.clog, (const float*)Bptr,
+               (const float*)cert.xn, (const comm::ArgMax*)cert.gcand, (const ops::StepIn*)in_d, R, kVocabPart * rank,
+               logits, cert.mask, cert.stats, cert.force, cert.delta_scale);
+  static const bool reuse_hfin = !getenv("DSGB10_CERT_REUSE_HFIN") || atoi(getenv("DSGB10_CERT_REUSE_HFIN")) != 0;
+  if (reuse_hfin)
+    dsk::gemv_bf16x_masked(hfin, R, head, kVocabPart, kDim, logits, chead, cert.mask, st);
+  else
+    dsk::gemv_bf16x_norm_masked(yraw, norm_w, kNormEps, R, head, kVocabPart, kDim, logits, chead, cert.mask, st);
   if (cert.check) {
     dsk::gemv_bf16x_norm(yraw, norm_w, kNormEps, R, head, kVocabPart, kDim, cert.logits2, nullptr, chead, st);
-    attn::launch(k_cert_check, dim3(kCertRows), dim3(1024), 0, st, false, (const float*)logits, (const float*)cert.logits2,
-                 (const float*)cert.clog, (const float*)cert.B, (const float*)cert.xn, R, (const uint8_t*)cert.mask,
+    attn::launch(k_cert_check, dim3(ncand), dim3(1024), 0, st, false, (const float*)logits, (const float*)cert.logits2,
+                 (const float*)cert.clog, (const float*)Bptr, (const float*)cert.xn, R, (const uint8_t*)cert.mask,
                  cert.stats, (const comm::ArgMax*)cert.gcand);
   }
 }
 
-// The bound of every vocabulary row of this rank's slice, from the raw bf16 head and its FP8 copy (bind_spec, before the
-// head is coded): B[v] = 1.001 (||w_v - w8_v|| + K 2^-21 (||w_v|| + ||w8_v||)). Then |exact kernel's logit - FP8 kernel's|
-// <= ||x|| B[v]: Cauchy-Schwarz on the residual, and each kernel's fp32 sums within K 2^-21 sum |w x| of the true dot.
-void Model::Impl::cert_setup(const uint8_t* head_raw, const uint8_t* q, const uint8_t* s) {
+// The bound of every vocabulary row of this rank's slice, from the raw bf16 head and its FP8/MXFP4 copy (bind_spec,
+// before the head is coded): B[v] = 1.001 (||w_v - wq_v|| + K 2^-21 (||w_v|| + ||wq_v||)). Then |exact kernel's logit
+// - coarse kernel's| <= ||x|| B[v]: Cauchy-Schwarz on the residual, and each kernel's fp32 sums within K 2^-21 sum |w x|
+// of the true dot.
+void Model::Impl::cert_setup(const uint8_t* head_raw, const uint8_t* q, const uint8_t* s, const uint8_t* q4,
+                             const uint8_t* s4) {
   const char* e = getenv("DSGB10_CERT");
   if (!e || atoi(e) == 0) return;
   if (getenv("DSGB10_RELAX") || getenv("DSGB10_RELAX_P")) die("model: DSGB10_CERT with a relaxed accept");
@@ -1402,7 +1545,6 @@ void Model::Impl::cert_setup(const uint8_t* head_raw, const uint8_t* q, const ui
   sync();
   std::vector<double> h((size_t)3 * kVocabPart);
   CUDA_CHECK(cudaMemcpy(h.data(), acc, h.size() * 8, cudaMemcpyDeviceToHost));
-  CUDA_CHECK(cudaFree(acc));
   std::vector<float> B(kVocabPart);
   double sum = 0, mx = 0;
   for (int v = 0; v < kVocabPart; ++v) {
@@ -1413,25 +1555,48 @@ void Model::Impl::cert_setup(const uint8_t* head_raw, const uint8_t* q, const ui
   cert.B = dalloc<float>(kVocabPart);
   CUDA_CHECK(cudaMemcpy(cert.B, B.data(), (size_t)kVocabPart * 4, cudaMemcpyHostToDevice));
   cert.h8 = q, cert.h8s = s;
+  const int fp4_env = getenv("DSGB10_CERT_FP4") ? atoi(getenv("DSGB10_CERT_FP4")) : 0;
+  double sum4 = 0, mx4 = 0;
+  if (fp4_env > 0 && q4 && s4) {
+    CUDA_CHECK(cudaMemsetAsync(acc, 0, (size_t)3 * kVocabPart * 8, st));
+    dspark::head_fp4_bound(head_raw, q4, s4, acc, st);
+    sync();
+    CUDA_CHECK(cudaMemcpy(h.data(), acc, h.size() * 8, cudaMemcpyDeviceToHost));
+    for (int v = 0; v < kVocabPart; ++v) {
+      const double b = 1.001 * (std::sqrt(h[3 * v]) + kDim * 0x1p-21 * (std::sqrt(h[3 * v + 1]) + std::sqrt(h[3 * v + 2])));
+      B[v] = std::nextafter((float)b, INFINITY);
+      sum4 += b, mx4 = std::max(mx4, b);
+    }
+    cert.B4 = dalloc<float>(kVocabPart);
+    CUDA_CHECK(cudaMemcpy(cert.B4, B.data(), (size_t)kVocabPart * 4, cudaMemcpyHostToDevice));
+    cert.h4 = q4, cert.h4s = s4;
+    cert.fp4_max_r = std::min(fp4_env, kCertRows);
+  }
+  CUDA_CHECK(cudaFree(acc));
   cert.clog = dalloc<float>((size_t)kCertRows * kVocabPart);
   cert.xn = dalloc<float>(kCertRows);
   cert.cand = dalloc<comm::ArgMax>(kCertRows);
   cert.gcand = dalloc<comm::ArgMax>(kCertRows);
   cert.mask = dalloc<uint8_t>(kCertCtas);
   cert.stats = dalloc<uint32_t>(8);
+  cert.active = dalloc<uint32_t>(1);
+  cert.fb_flag = dalloc<uint32_t>(1);
   CUDA_CHECK(cudaMemset(cert.stats, 0, 32));
+  CUDA_CHECK(cudaMemset(cert.active, 0, 4));
+  CUDA_CHECK(cudaMemset(cert.fb_flag, 0, 4));
   CUDA_CHECK(cudaMemset(cert.mask, 0, kCertCtas));
   cert.check = getenv("DSGB10_CERT_CHECK") && atoi(getenv("DSGB10_CERT_CHECK")) != 0;
   if (cert.check) cert.logits2 = dalloc<float>((size_t)kCertRows * kVocabPart);
   cert.force = getenv("DSGB10_CERT_FORCE") ? atoi(getenv("DSGB10_CERT_FORCE")) : 0;
   cert.bscale = getenv("DSGB10_CERT_BSCALE") ? (float)atof(getenv("DSGB10_CERT_BSCALE")) : 1.f;
   if (!(cert.bscale >= 1.f)) die("model: DSGB10_CERT_BSCALE below 1");
+  cert.delta_scale = getenv("DSGB10_CERT_DELTA") ? (float)atof(getenv("DSGB10_CERT_DELTA")) : 10.5f;
   cert.on = true;
-  std::fprintf(stderr, "cert: rank %d: certified head on (FP8 coarse read; bound mean %.4f max %.4f; check %d force %d bscale %g)\n",
-               rank, sum / kVocabPart, mx, (int)cert.check, cert.force, cert.bscale);
+  std::fprintf(stderr, "cert: rank %d: certified head on (FP8 bound mean %.4f max %.4f; MXFP4 R<=%d bound mean %.4f max %.4f; delta %.1f; check %d force %d bscale %g)\n",
+               rank, sum / kVocabPart, mx, cert.fp4_max_r, sum4 / kVocabPart, mx4, cert.delta_scale, (int)cert.check, cert.force, cert.bscale);
 }
 
-void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int pos0) {
+void Model::Impl::forward_body(int R, int ctx, uint32_t flags, Sink* sink, int pos0) {
   const bool lead = rank == 0 && sink;
   const bool inj = flags & kFlagInject, sub_in = flags & kFlagInjectSub, dumps = (flags & kFlagDump) && lead;
   ops::embed(embed, tok_d, R, x, pm[0], st);
@@ -1455,6 +1620,11 @@ void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int p
     ffn(L, R, dumps, sink, pos0);
   }
   if (sc) join(sc);
+}
+
+void Model::Impl::forward_head(int R, bool use_cert, uint32_t flags, Sink* sink, int pos0) {
+  const bool lead = rank == 0 && sink;
+  const bool dumps = (flags & kFlagDump) && lead;
   // final norm (fused into the vocab-split head; yraw is the final collapse) and the sampling
   if (dumps) {
     dsk::rmsnorm(yraw, norm_w, R, kDim, kNormEps, hfin, nullptr, nullptr, st);
@@ -1464,7 +1634,7 @@ void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int p
   // wide64: DSGB10_HEADG (default on; 0: off) runs a wide step's head in one read of the weights (the coded-head
   // GEMM, dsk::gemv_bf16_norm_rows: the same bits as the 16-row groups below)
   static const bool headg = !getenv("DSGB10_HEADG") || atoi(getenv("DSGB10_HEADG")) != 0;
-  if (cert_cap) cert_head(R);  // stack4: a certified body of the one-session spec graph
+  if (use_cert) cert_head(R);  // certified head (greedy, untruncated Gumbel, certified top-p; R <= 16)
   else if (R > kDecodeRows && headg) {
     static const bool headpre = getenv("DSGB10_HEADG") && atoi(getenv("DSGB10_HEADG")) >= 2;
     // hfin [rows][kDim] is otherwise only the dumps' final_hidden
@@ -1491,6 +1661,11 @@ void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int p
       sink->logits(pos0, R, full.data());
     }
   }
+}
+
+void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int pos0) {
+  forward_body(R, ctx, flags, sink, pos0);
+  forward_head(R, cert_cap, flags, sink, pos0);
 }
 
 // ---- Model ----------------------------------------------------------------------------------------

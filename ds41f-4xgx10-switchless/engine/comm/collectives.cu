@@ -415,6 +415,98 @@ __global__ void __launch_bounds__(256) argmax_kernel(DevChannel ch, const ArgMax
   finish_grid(ch, s);
 }
 
+__device__ __forceinline__ bool better_am2(float va, int ia, float vb, int ib) {
+  return va > vb || (va == vb && ia < ib);
+}
+
+__global__ void __launch_bounds__(256) argmax2_kernel(DevChannel ch, const ArgMax2* in, ArgMax2* out, int rows,
+                                                      ArgMax2* raw4_out) {
+  const uint64_t s = next_seq(ch);
+  uint4* sb = (uint4*)send_buf(ch, s);
+  const uint4* in4 = (const uint4*)in;
+  for (int r = threadIdx.x; r < rows; r += blockDim.x) sb[r] = in4[r];
+  post_grid(ch, s, rows * sizeof(ArgMax2));
+  wait_all(ch, s);
+  for (int r = threadIdx.x; r < rows; r += blockDim.x) {
+    ArgMax2 best{-__int_as_float(0x7f800000), -__int_as_float(0x7f800000), 0x7fffffff, 0x7fffffff};
+    for (int k = 0; k < kRanks; k++) {
+      const uint4 w = ld_cv16(src(ch, s, k) + (size_t)r * 16);
+      const ArgMax2 a{__uint_as_float(w.x), __uint_as_float(w.y), (int)w.z, (int)w.w};
+      if (raw4_out) reinterpret_cast<uint4*>(raw4_out)[(size_t)r * kRanks + k] = w;
+      if (better_am2(a.v1, a.i1, best.v1, best.i1)) {
+        const float pv1 = best.v1;
+        const int pi1 = best.i1;
+        best = a;
+        if (pi1 != best.i1 && better_am2(pv1, pi1, best.v2, best.i2)) {
+          best.v2 = pv1;
+          best.i2 = pi1;
+        }
+      } else {
+        if (a.i1 != best.i1 && better_am2(a.v1, a.i1, best.v2, best.i2)) {
+          best.v2 = a.v1;
+          best.i2 = a.i1;
+        }
+        if (a.i2 != best.i1 && better_am2(a.v2, a.i2, best.v2, best.i2)) {
+          best.v2 = a.v2;
+          best.i2 = a.i2;
+        }
+      }
+    }
+    out[r] = best;
+  }
+  finish_grid(ch, s);
+}
+
+__global__ void __launch_bounds__(256) markov_reduce_kernel(DevChannel ch, const MarkovPkt* in, ArgMax2* cand_out,
+                                                            float* cf_grec_out, int cf_nd, int cf_step, int rows,
+                                                            int vocab_part) {
+  const uint64_t s = next_seq(ch);
+  uint4* sb = (uint4*)send_buf(ch, s);
+  const uint4* in4 = (const uint4*)in;
+  for (int r = threadIdx.x; r < rows; r += blockDim.x) sb[r] = in4[r];
+  post_grid(ch, s, rows * sizeof(MarkovPkt));
+  wait_all(ch, s);
+  for (int r = threadIdx.x; r < rows; r += blockDim.x) {
+    ArgMax2 best{-__int_as_float(0x7f800000), -__int_as_float(0x7f800000), 0x7fffffff, 0x7fffffff};
+    for (int k = 0; k < kRanks; ++k) {
+      const uint4 w = ld_cv16(src(ch, s, k) + (size_t)r * 16);
+      const float v1 = __uint_as_float(w.x);
+      const float v2 = __uint_as_float(w.y);
+      const float se = __uint_as_float(w.z);
+      const uint32_t pk = w.w;
+      const int i1 = (pk & (1u << 30)) ? (k * vocab_part + (int)(pk & 0x7FFFu)) : 0x7fffffff;
+      const int i2 = (pk & (1u << 31)) ? (k * vocab_part + (int)((pk >> 15) & 0x7FFFu)) : 0x7fffffff;
+      if (cf_grec_out) {
+        float* dst = cf_grec_out + (size_t)((k * rows + r) * cf_nd + cf_step) * 4;
+        dst[0] = v1;
+        dst[1] = v2;
+        dst[2] = se;
+        dst[3] = 0.f;
+      }
+      if (better_am2(v1, i1, best.v1, best.i1)) {
+        const float pv1 = best.v1;
+        const int pi1 = best.i1;
+        best = ArgMax2{v1, v2, i1, i2};
+        if (pi1 != best.i1 && better_am2(pv1, pi1, best.v2, best.i2)) {
+          best.v2 = pv1;
+          best.i2 = pi1;
+        }
+      } else {
+        if (i1 != best.i1 && better_am2(v1, i1, best.v2, best.i2)) {
+          best.v2 = v1;
+          best.i2 = i1;
+        }
+        if (i2 != best.i1 && better_am2(v2, i2, best.v2, best.i2)) {
+          best.v2 = v2;
+          best.i2 = i2;
+        }
+      }
+    }
+    cand_out[r] = best;
+  }
+  finish_grid(ch, s);
+}
+
 void check_size(const DevChannel& ch, size_t bytes, size_t align = 16) {
   if (bytes % align || bytes > ch.cap || !bytes)
     die("comm: collective of %zu bytes (a multiple of %zu, at most %u)", bytes, align, ch.cap);
@@ -576,6 +668,20 @@ void test_stall(uint32_t ns, int block, int piece, cudaStream_t st) {
 void argmax_rows(const DevChannel& ch, const ArgMax* in, ArgMax* out, int rows, cudaStream_t st) {
   check_size(ch, rows * sizeof(ArgMax));
   argmax_kernel<<<1, 256, 0, st>>>(ch, in, out, rows);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void argmax2_rows(const DevChannel& ch, const ArgMax2* in, ArgMax2* out, int rows, cudaStream_t st,
+                  ArgMax2* raw4_out) {
+  check_size(ch, rows * sizeof(ArgMax2));
+  argmax2_kernel<<<1, 256, 0, st>>>(ch, in, out, rows, raw4_out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void markov_reduce_rows(const DevChannel& ch, const MarkovPkt* in, ArgMax2* cand_out, float* cf_grec_out, int cf_nd,
+                        int cf_step, int rows, int vocab_part, cudaStream_t st) {
+  check_size(ch, rows * sizeof(MarkovPkt));
+  markov_reduce_kernel<<<1, 256, 0, st>>>(ch, in, cand_out, cf_grec_out, cf_nd, cf_step, rows, vocab_part);
   CUDA_CHECK(cudaGetLastError());
 }
 

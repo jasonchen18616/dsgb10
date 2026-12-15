@@ -13,6 +13,7 @@ This repository builds on upstream open-source work and community pull requests.
 - **Blackfrost Research — [`Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8`](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8):** authored the optional `DERISKED=1` FP8 weights (`DeepSeek-V4.1-Flash-1214-DERISKED-FP8`).
 - **NVIDIA:** DGX Spark / GB10 hardware platform, CUDA 13.0 toolchain, and SPEED-Bench / AIPerf benchmarking tools.
 - **Stack4 algorithms referenced in `pico-dgx-ds4`:** DeepSeek's DSpark (arXiv 2607.05147), Carryover Drafting (arXiv 2609.14717), certhead by Nick Harris ([`nickharris808/certhead`](https://github.com/nickharris808/certhead)), CSV-Decode (arXiv 2511.21702), FR-Spec (arXiv 2502.14856), and TVP (arXiv 2611.00588).
+- **Christopher Owen ([`@christopherowen`](https://github.com/christopherowen)) — [`christopherowen/spark-ds41f`](https://github.com/christopherowen/spark-ds41f):** authored the `spark-ds41f` vLLM/TileLang stack whose audit surfaced several (not all) of the `v1.2` reliability, validation, and operational concepts (per-request numerical corruption quarantine, SHA-256 artifact manifests, output token-ID provenance, unified-memory pressure guard, fleet doctor, and 2-bit CLOCK Engram caching). Zero code was copied from `spark-ds41f`; all `v1.2` implementations were written clean-room from scratch in C++/CUDA, Rust, and Python for this engine, and all `v1.2` decode/prefill kernel optimizations were developed independently.
 
 ## Integrated pull requests and Mia's AI Lab additions
 
