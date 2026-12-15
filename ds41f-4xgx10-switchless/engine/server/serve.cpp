@@ -832,7 +832,9 @@ class Server {
     if (!si.on_disk) return;
     // Disk metadata gives an upper bound. Re-plan after a possibly partial restore.
     const int n = (int)prompt.size();
-    if (choose(*x, false, std::min(lcp(x->hist, prompt), n - 1), n).q == 0) return;
+    int p = std::min(lcp(x->hist, prompt), n - 1);
+    if (h.flags & fe::kFlagReuseCap) p = std::min(p, (int)h.prefix_hint);
+    if (choose(*x, false, p, n).q == 0) return;
     const double t0 = now_s();
     state({{kStUnspill, x->h, 0, 0}});
     m_.drain();
@@ -1030,7 +1032,11 @@ class Server {
     if (s < 0) s = pick_slot(keep, need);
     if (s < 0) die("serve: no slot for request %llu", (unsigned long long)h.req_id);  // admit() saw one
     const bool src_live = src && src->slot == s;
-    const int p = src ? std::min(lcp(src->hist, prompt), n - 1) : 0;
+    int p = src ? std::min(lcp(src->hist, prompt), n - 1) : 0;
+    // vision: only the prefix the front-end verified against both token ids and image fingerprints
+    // may be reused. This is what makes an image fork safe across a changed/removed image: the
+    // engine may start from a snapshot before the cap, never from the same-named IMAGE ids beyond.
+    if (h.flags & fe::kFlagReuseCap) p = std::min(p, (int)h.prefix_hint);
     const Plan pl = src ? choose(*src, src_live, p, n) : Plan{};
     const int q = pl.q;
     const int lvl = reuse_exact();

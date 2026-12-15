@@ -117,25 +117,25 @@ fn common_prefix(a: &[u8], b: &[u8]) -> usize {
     i
 }
 
-/// Whether the two mark lists put identical image fingerprints (and identical clipped spans) on
-/// every token position below `p`. Non-image positions have the same tag (text) on both sides.
-fn same_image_tags(old: &[ImageMark], new: &[ImageMark], p: usize) -> bool {
+/// The longest prefix of `common` token ids for which the two mark lists put the same image
+/// fingerprints and spans on every position. A changed, removed or reordered image ends the safe
+/// prefix at the first position that differs; the state before that position is still reusable.
+fn same_image_prefix(old: &[ImageMark], new: &[ImageMark], common: usize) -> usize {
     let (mut i, mut j) = (0usize, 0usize);
     loop {
-        let a = old.get(i).filter(|m| m.start < p);
-        let b = new.get(j).filter(|m| m.start < p);
+        let a = old.get(i).filter(|m| m.start < common);
+        let b = new.get(j).filter(|m| m.start < common);
         match (a, b) {
-            (None, None) => return true,
+            (None, None) => return common,
             (Some(a), Some(b)) => {
-                let ae = (a.start + a.rows as usize).min(p);
-                let be = (b.start + b.rows as usize).min(p);
-                if a.start != b.start || ae != be || a.fingerprint != b.fingerprint {
-                    return false;
+                if a.start != b.start || a.rows != b.rows || a.fingerprint != b.fingerprint {
+                    return a.start.min(b.start);
                 }
                 i += 1;
                 j += 1;
             }
-            _ => return false,
+            (Some(a), None) => return a.start,
+            (None, Some(b)) => return b.start,
         }
     }
 }
@@ -475,54 +475,57 @@ impl SessionTable {
     /// `vision::expand` (each image placeholder is `rows` copies of IMAGE_TOKEN_ID), and `marks`
     /// carries the span and SHA-256 of the exact rows of each image in prompt order.
     ///
-    /// The engine's reuse is a token-ID LCP with no knowledge of images: every image position has
-    /// the same IMAGE_TOKEN_ID. A candidate is therefore usable only when the marks intersecting
-    /// the token prefix being compared are identical. A changed/reordered/removed image rejects
-    /// that candidate outright and falls back to a fresh session with no base: without an
-    /// engine-enforced reuse cap, naming its session would let the engine LCP reuse through the
-    /// changed image. Append-only turns with the same old images keep matching prefixes and reuse.
+    /// The engine's LCP has no knowledge of images: every image position has the same
+    /// IMAGE_TOKEN_ID. Thus a candidate is usable up to the first image layout difference.
+    /// The prefix before such a difference is still reused: the new session forks from the old
+    /// one with `FLAG_REUSE_CAP`/`prefix_hint = safe prefix`, and the engine clamps its LCP to
+    /// that value. Append-only turns with the same old images keep matching in place; a changed,
+    /// reordered or removed image only loses the suffix from that image onward.
     ///
-    /// Only an idle image session can be continued in place. Busy candidates are skipped and image
-    /// requests never use a base_session_id: the engine derives a fork's LCP from the base's LIVE
-    /// engine history, which may already contain an in-flight turn's new image rows while the
-    /// frontend table still shows the old committed snapshot. A cold fresh session is the only
-    /// safe fallback for a non-matching/busy image conversation without an engine reuse cap.
+    /// Only an idle image session can be continued in place. Busy candidates are skipped; image
+    /// forks use the capped path above so the engine never sees an unverified image prefix.
     pub fn plan_images(&mut self, ids: Vec<u32>, marks: &[ImageMark]) -> (Plan, Vec<u64>) {
         self.clock += 1;
         let limit = ids.len().saturating_sub(1);
-        let mut top: Option<(u64, usize, usize, u64)> = None;
+        let mut top: Option<(u64, usize, usize, bool, u64)> = None;
         for (&id, s) in &self.sessions {
-            if s.busy || self.fork_pins.contains_key(&id) {
+            if s.busy {
                 continue;
             }
             let SessionKind::Image(hist) = &s.kind else { continue };
             let common = s.ids.iter().zip(&ids).take_while(|(a, b)| a == b).count();
-            let p = common.min(limit);
-            if p == 0 || !same_image_tags(&hist.marks, marks, p) {
+            let p = same_image_prefix(&hist.marks, marks, common.min(limit));
+            if p == 0 {
                 continue;
             }
             let shared_bytes = s.ends.get(p - 1).copied().unwrap_or(0);
-            // Never fork an image request from a partially matching session; only a finished
-            // session continued in place is safe (see the doc comment above).
-            if shared_bytes + PROMPT_SLACK < s.prompt_len {
+            if shared_bytes < MIN_SHARED {
                 continue;
             }
-            let key = (p, s.last_used, id);
-            if top.map_or(true, |(bid, bp, _, blu)| key > (bp, blu, bid)) {
-                top = Some((id, p, shared_bytes, s.last_used));
+            let in_place = shared_bytes + PROMPT_SLACK >= s.prompt_len;
+            let key = (p, in_place, s.last_used, id);
+            if top.map_or(true, |(bid, bp, _, bip, blu)| key > (bp, bip, blu, bid)) {
+                top = Some((id, p, shared_bytes, in_place, s.last_used));
             }
         }
-        let best = top.filter(|&(_, _, shared_bytes, _)| shared_bytes >= MIN_SHARED);
+        let best = top;
         let mut plan = match best {
             None => Plan { session_id: self.new_id(), base_session_id: 0, reused: 0, ids, matched: 0, shared: 0, common: 0 },
-            Some((sid, common, _, _)) => Plan { session_id: sid, base_session_id: 0, reused: common, ids, matched: 0, shared: 0, common: 0 },
+            Some((sid, p, _, true, _)) => Plan { session_id: sid, base_session_id: 0, reused: p, ids, matched: 0, shared: 0, common: 0 },
+            Some((sid, p, _, false, _)) => Plan { session_id: self.new_id(), base_session_id: sid, reused: p, ids, matched: 0, shared: 0, common: 0 },
         };
-        if let Some((sid, common, shared_bytes, _)) = top {
+        if let Some((sid, p, shared_bytes, _, _)) = top {
             plan.matched = sid;
             plan.shared = shared_bytes;
-            plan.common = common;
+            plan.common = p;
         }
         let clock = self.clock;
+        if plan.base_session_id != 0 {
+            if let Some(base) = self.sessions.get_mut(&plan.base_session_id) {
+                base.last_used = clock;
+            }
+            *self.fork_pins.entry(plan.base_session_id).or_insert(0) += 1;
+        }
         let s = self.sessions.entry(plan.session_id).or_insert_with(|| Session {
             text: String::new(),
             ids: Vec::new(),
@@ -852,38 +855,43 @@ mod tests {
     }
 
     #[test]
-    fn image_plan_rejects_the_same_token_ids_with_a_changed_image() {
+    fn image_plan_forks_before_a_changed_image() {
         let ids = vec![0u32, 7, 7, 100, 100, 100, 8];
         let mut t = SessionTable::new(8, 1 << 20);
         t.sessions.insert(1, image_session(1, ids.clone(), vec![mark(3, 3, 1)], 3));
-        // Same ids (all IMAGE_TOKEN_ID positions identical), different rows fingerprint.
+        // Same ids (all IMAGE_TOKEN_ID positions identical), different rows fingerprint. The two
+        // leading text ids before the image are still reusable.
         let (plan, _) = t.plan_images(ids.clone(), &[mark(3, 3, 9)]);
-        assert_ne!(plan.session_id, 1, "a changed image must not name the old session/base");
-        assert_eq!(plan.base_session_id, 0);
-        assert_eq!(plan.reused, 0);
-        assert_eq!(plan.matched, 0);
+        assert_ne!(plan.session_id, 1);
+        assert_eq!(plan.base_session_id, 1);
+        assert_eq!(plan.reused, 3, "only the text before the changed image is safe");
+        assert_eq!(plan.matched, 1);
+        assert_eq!(plan.common, 3);
+        assert_eq!(plan.shared, 300);
+        assert_eq!(t.fork_pins.get(&1), Some(&1));
     }
 
     #[test]
-    fn image_plan_reorders_removes_or_changes_a_spanned_image_without_reuse() {
+    fn image_plan_forks_up_to_the_first_changed_reordered_or_removed_image() {
         let ids = vec![0u32, 100, 100, 7, 100, 100, 8];
         let both = vec![mark(1, 2, 1), mark(4, 2, 2)];
-        for bad in [
+        for (bad, want) in [
             // swapped images (same lengths)
-            vec![mark(1, 2, 2), mark(4, 2, 1)],
+            (vec![mark(1, 2, 2), mark(4, 2, 1)], 1),
             // first image changed while the second is the same
-            vec![mark(1, 2, 3), mark(4, 2, 2)],
+            (vec![mark(1, 2, 3), mark(4, 2, 2)], 1),
             // second image removed: token pattern can still match one IMAGE_TOKEN_ID run
-            vec![mark(1, 2, 1)],
+            (vec![mark(1, 2, 1)], 4),
             // one image split into two spans
-            vec![mark(1, 1, 1), mark(2, 1, 1), mark(4, 2, 2)],
+            (vec![mark(1, 1, 1), mark(2, 1, 1), mark(4, 2, 2)], 1),
         ] {
             let mut t = SessionTable::new(8, 1 << 20);
             t.sessions.insert(1, image_session(1, ids.clone(), both.clone(), 3));
             let (plan, _) = t.plan_images(ids.clone(), &bad);
             assert_ne!(plan.session_id, 1);
-            assert_eq!(plan.base_session_id, 0);
-            assert_eq!(plan.reused, 0);
+            assert_eq!(plan.base_session_id, 1);
+            assert_eq!(plan.reused, want);
+            assert_eq!(plan.common, want);
         }
     }
 
@@ -903,16 +911,17 @@ mod tests {
     }
 
     #[test]
-    fn image_plan_does_not_fork_from_an_idle_partial_match() {
+    fn image_plan_forks_up_to_an_idle_partial_match() {
         let old_ids = vec![0u32, 7, 7, 100, 100, 100, 8];
         let mut t = SessionTable::new(8, 1 << 20);
         t.sessions.insert(1, image_session(1, old_ids, vec![mark(3, 3, 1)], 3));
         let new_ids = vec![0u32, 7, 7, 100, 100, 99, 99, 99];
         let (plan, _) = t.plan_images(new_ids, &[mark(3, 2, 1)]);
         assert_ne!(plan.session_id, 1);
-        assert_eq!(plan.base_session_id, 0);
-        assert_eq!(plan.reused, 0);
-        assert!(t.fork_pins.is_empty());
+        assert_eq!(plan.base_session_id, 1);
+        assert_eq!(plan.reused, 3);
+        assert_eq!(plan.common, 3);
+        assert_eq!(t.fork_pins.get(&1), Some(&1));
     }
 
     #[test]

@@ -29,6 +29,9 @@ pub const FLAG_IMAGES: u32 = 8;
 /// reserved word. Drafts only (the engine verifies every token); only requests with a prediction set
 /// it, and only with `--prediction`.
 pub const FLAG_PREDICTION: u32 = 16;
+/// vision: prefix_hint is a hard upper bound on the engine's LCP reuse for this request. The
+/// front-end set it to the last token before any changed/removed/reordered image.
+pub const FLAG_REUSE_CAP: u32 = 32;
 
 pub const TOK_LOGPROBS: u32 = 1;
 pub const TOK_TOP: u32 = 2;

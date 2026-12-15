@@ -1409,7 +1409,8 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         flags: crate::protocol::FLAG_IMAGES
             | FLAG_KEEP
             | if p.seed.is_some() { FLAG_SEED } else { 0 }
-            | if p.logprobs { FLAG_LOGPROBS } else { 0 },
+            | if p.logprobs { FLAG_LOGPROBS } else { 0 }
+            | crate::protocol::FLAG_REUSE_CAP,
         n_top_logprobs: p.top_logprobs,
         prefix_hint: reused as u32,
         stop_ids: stop_ids.clone(),

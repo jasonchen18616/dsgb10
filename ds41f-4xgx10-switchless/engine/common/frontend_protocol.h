@@ -44,6 +44,10 @@ enum SubmitFlags : uint32_t {
   // prompt[] (before the image part). Drafts only: the engine verifies every token. Only requests with a prediction
   // set it, and only a front-end started with --prediction; other SUBMITs are unchanged.
   kFlagPrediction = 16,
+  // vision: prefix_hint is a hard cap on the engine's LCP prefix reuse. The front-end computes the
+  // last token before any changed/removed/reordered image and forks from the old session only up
+  // to it. kFlagImages requests set this; without it prefix_hint remains advisory only.
+  kFlagReuseCap = 32,
 };
 
 // An image's span of the prompt: positions [start, start + rows), every id 129264 (<｜deepseek_image｜>);
@@ -70,7 +74,7 @@ struct SubmitHeader {
   uint32_t max_new_tokens;   // >= 1, already clamped to the context by the front-end
   uint32_t flags;            // SubmitFlags
   uint32_t n_top_logprobs;   // 0..20, with kFlagLogprobs
-  uint32_t prefix_hint;      // prompt tokens the front-end expects to match the session (advisory)
+  uint32_t prefix_hint;      // prompt tokens the front-end expects to match the session; hard cap with kFlagReuseCap
   uint32_t n_stop_ids;       // ids that end generation (EOS is in here)
   uint32_t n_prompt;         // >= 1
   uint32_t reserved;         // kFlagPrediction: the prediction's token ids after prompt[]; else 0
