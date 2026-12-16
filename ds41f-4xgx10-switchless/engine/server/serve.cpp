@@ -59,6 +59,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -324,14 +325,14 @@ class Io {
           // Validate every lease before touching the store, so a malformed frame consumes nothing.
           for (size_t i = 0; i < ids.size(); ++i) {
             const auto it = leases_.find(ids[i]);
-            if (it == leases_.end() || it->second.size() != (size_t)r.spans[i].rows * fe::kImageDim) return false;
+            if (it == leases_.end() || it->second->size() != (size_t)r.spans[i].rows * fe::kImageDim) return false;
           }
           r.img.resize(rows * fe::kImageDim);
           size_t at = 0;
           for (size_t i = 0; i < ids.size(); ++i) {
             const auto it = leases_.find(ids[i]);
-            const size_t n = it->second.size();
-            std::memcpy(r.img.data() + at, it->second.data(), n * sizeof(uint16_t));
+            const size_t n = it->second->size();
+            std::memcpy(r.img.data() + at, it->second->data(), n * sizeof(uint16_t));
             at += n;
             lease_rows_ -= r.spans[i].rows;
             leases_.erase(it);  // one use: the rows now live only in this request
@@ -365,7 +366,6 @@ class Io {
       // only VisionResultHeader (lease + SHA-256 of the bf16 rows), or an error text.  A later
       // SUBMIT with kFlagImagesLease carries the lease ids and consumes the stored rows.
       fe::VisionResultHeader rh{};
-      std::vector<uint16_t> out;
       std::string err;
       fe::VisionPrepareHeader vh{};
       if (p.size() < sizeof vh) return false;
@@ -380,28 +380,71 @@ class Io {
         const auto lay = dsv::VisionEncoder::layout((int)vh.n_vit_h, (int)vh.n_vit_w);
         rh.rows = (uint32_t)lay.rows;
         const size_t pbytes = np * 588 * 2, rbytes = (size_t)lay.rows * fe::kImageDim * 2;
-        __nv_bfloat16 *dp = nullptr, *dr = nullptr;
-        cudaStream_t vs = nullptr;
-        cudaError_t ce = cudaStreamCreateWithFlags(&vs, cudaStreamNonBlocking);
-        if (ce == cudaSuccess) ce = cudaMalloc((void**)&dp, pbytes);
-        if (ce == cudaSuccess) ce = cudaMalloc((void**)&dr, rbytes);
-        if (ce == cudaSuccess)
-          ce = cudaMemcpyAsync(dp, p.data() + sizeof vh, pbytes, cudaMemcpyHostToDevice, vs);
-        if (ce == cudaSuccess) {
-          if (!vision_->encode_patches(dp, (int)vh.n_vit_h, (int)vh.n_vit_w, dr, vs, &err)) {
-            if (err.empty()) err = "vision encode failed";
-            ce = cudaErrorInvalidValue;
+        // Cache key: the actual bf16 patch input plus its grid. A preprocessing or weight/algorithm
+        // change changes the patches or restarts the process, so there is no stale-key risk.
+        const auto phash = fe::sha256(p.data() + sizeof vh, pbytes);
+        std::string key(reinterpret_cast<const char*>(phash.data()), phash.size());
+        uint32_t grid[2] = {vh.n_vit_h, vh.n_vit_w};
+        key.append(reinterpret_cast<const char*>(grid), sizeof grid);
+        std::shared_ptr<std::vector<uint16_t>> rows;
+        std::array<uint8_t, 32> rdigest{};
+        {
+          std::lock_guard<std::mutex> l(lease_mu_);
+          auto ci = vision_cache_.find(key);
+          if (ci != vision_cache_.end() && ci->second.nrows == (size_t)lay.rows) {
+            ci->second.used = ++vision_clock_;
+            rows = ci->second.rows;
+            rdigest = ci->second.digest;
           }
         }
-        if (ce == cudaSuccess) {
-          out.resize((size_t)lay.rows * fe::kImageDim);
-          ce = cudaMemcpyAsync(out.data(), dr, rbytes, cudaMemcpyDeviceToHost, vs);
+        if (!rows) {
+          __nv_bfloat16 *dp = nullptr, *dr = nullptr;
+          cudaStream_t vs = nullptr;
+          std::vector<uint16_t> outv;
+          cudaError_t ce = cudaStreamCreateWithFlags(&vs, cudaStreamNonBlocking);
+          if (ce == cudaSuccess) ce = cudaMalloc((void**)&dp, pbytes);
+          if (ce == cudaSuccess) ce = cudaMalloc((void**)&dr, rbytes);
+          if (ce == cudaSuccess)
+            ce = cudaMemcpyAsync(dp, p.data() + sizeof vh, pbytes, cudaMemcpyHostToDevice, vs);
+          if (ce == cudaSuccess) {
+            if (!vision_->encode_patches(dp, (int)vh.n_vit_h, (int)vh.n_vit_w, dr, vs, &err)) {
+              if (err.empty()) err = "vision encode failed";
+              ce = cudaErrorInvalidValue;
+            }
+          }
+          if (ce == cudaSuccess) {
+            outv.resize((size_t)lay.rows * fe::kImageDim);
+            ce = cudaMemcpyAsync(outv.data(), dr, rbytes, cudaMemcpyDeviceToHost, vs);
+          }
+          if (ce == cudaSuccess) ce = cudaStreamSynchronize(vs);
+          if (ce != cudaSuccess && err.empty()) err = cudaGetErrorString(ce);
+          if (dp) cudaFree(dp);
+          if (dr) cudaFree(dr);
+          if (vs) cudaStreamDestroy(vs);
+          if (err.empty()) {
+            rows = std::make_shared<std::vector<uint16_t>>(std::move(outv));
+            rdigest = fe::sha256(rows->data(), rows->size() * sizeof(uint16_t));
+            std::lock_guard<std::mutex> l(lease_mu_);
+            const size_t nr = (size_t)lay.rows;
+            if (vision_cache_cap_ > 0 && nr <= vision_cache_cap_) {
+              while (!vision_cache_.empty() &&
+                     (vision_cache_rows_ + nr > vision_cache_cap_ || vision_cache_.size() >= kMaxLeases)) {
+                auto victim = vision_cache_.begin();
+                for (auto it = vision_cache_.begin(); it != vision_cache_.end(); ++it)
+                  if (it->second.used < victim->second.used) victim = it;
+                vision_cache_rows_ -= victim->second.nrows;
+                vision_cache_.erase(victim);
+              }
+              VisionCacheEntry ent;
+              ent.rows = rows;
+              ent.digest = rdigest;
+              ent.nrows = nr;
+              ent.used = ++vision_clock_;
+              vision_cache_.emplace(std::move(key), std::move(ent));
+              vision_cache_rows_ += nr;
+            }
+          }
         }
-        if (ce == cudaSuccess) ce = cudaStreamSynchronize(vs);
-        if (ce != cudaSuccess && err.empty()) err = cudaGetErrorString(ce);
-        if (dp) cudaFree(dp);
-        if (dr) cudaFree(dr);
-        if (vs) cudaStreamDestroy(vs);
         if (err.empty()) {
           std::lock_guard<std::mutex> l(lease_mu_);
           if ((size_t)rh.rows > kMaxLeasedRows - lease_rows_ || leases_.size() >= kMaxLeases) {
@@ -410,11 +453,10 @@ class Io {
             err = "native vision lease ids exhausted";
           } else {
             const uint64_t lease = ++next_lease_;
-            const auto digest = fe::sha256(out.data(), out.size() * sizeof(uint16_t));
-            std::memcpy(rh.digest, digest.data(), digest.size());
+            std::memcpy(rh.digest, rdigest.data(), rdigest.size());
             rh.lease = lease;
             lease_rows_ += rh.rows;
-            leases_.emplace(lease, std::move(out));
+            leases_.emplace(lease, std::move(rows));
             rh.status = 0;
           }
         }
@@ -471,10 +513,24 @@ class Io {
   std::string path_;
   std::vector<char> hello_;
   dsv::VisionEncoder* vision_ = nullptr;
+  struct VisionCacheEntry {
+    std::shared_ptr<std::vector<uint16_t>> rows;
+    std::array<uint8_t, 32> digest{};
+    size_t nrows = 0;
+    uint64_t used = 0;
+  };
   std::mutex lease_mu_;
-  std::unordered_map<uint64_t, std::vector<uint16_t>> leases_;  // lease id -> bf16 rows
+  std::unordered_map<uint64_t, std::shared_ptr<std::vector<uint16_t>>> leases_;  // lease id -> bf16 rows
   uint64_t next_lease_ = 0;                                    // lease ids are unique and increasing
   size_t lease_rows_ = 0;
+  // Persistent image-encoding cache (served rows / leases are one use, the cache survives SUBMIT
+  // and a front-end reconnect): key is sha256(patches) + grid, the value the same shared rows a
+  // fresh lease refers to.  A warm context therefore only runs the ViT for genuinely new images.
+  // Bounded by rows (not lease references): eviction drops the cache's reference, never a live lease's.
+  std::unordered_map<std::string, VisionCacheEntry> vision_cache_;
+  size_t vision_cache_rows_ = 0;
+  size_t vision_cache_cap_ = kMaxLeasedRows;
+  uint64_t vision_clock_ = 0;
   int lfd_ = -1;
   std::atomic<bool> stop_{false};
   std::mutex mu_;

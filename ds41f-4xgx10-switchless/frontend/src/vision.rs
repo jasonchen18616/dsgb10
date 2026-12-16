@@ -12,6 +12,7 @@
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -785,6 +786,62 @@ async fn fetch_image_url(url: &str) -> Result<Vec<u8>, String> {
     Err("too many image URL redirects".into())
 }
 
+// Prepared-patch cache for the native path: keyed by sha256(raw image bytes), LRU by patch bytes.
+// Preprocessing (decode/resize/bf16 patchify) is deterministic; the engine has its own independent
+// LRU keyed by sha256(patches)+grid, so a repeated image skips both Pillow work and the ViT.
+#[derive(Clone)]
+struct PreparedCacheEntry {
+    vit_h: u32,
+    vit_w: u32,
+    rows: u32,
+    patches: Arc<Vec<u16>>,
+    bytes: usize,
+    used: u64,
+}
+
+#[derive(Default)]
+struct PreparedCache {
+    map: HashMap<[u8; 32], PreparedCacheEntry>,
+    bytes: usize,
+    clock: u64,
+}
+
+const PREPARED_CACHE_BYTES: usize = 512 << 20;
+const PREPARED_CACHE_ENTRIES: usize = 4096;
+static PREPARED_CACHE: OnceLock<std::sync::Mutex<PreparedCache>> = OnceLock::new();
+
+fn prepared_cache_get(digest: &[u8; 32]) -> Option<(u32, u32, u32, Arc<Vec<u16>>)> {
+    let m = PREPARED_CACHE.get_or_init(|| std::sync::Mutex::new(PreparedCache::default()));
+    let mut c = m.lock().unwrap();
+    let clock = c.clock.wrapping_add(1);
+    c.clock = clock;
+    let e = c.map.get_mut(digest)?;
+    e.used = clock;
+    Some((e.vit_h, e.vit_w, e.rows, e.patches.clone()))
+}
+
+fn prepared_cache_put(digest: [u8; 32], vit_h: u32, vit_w: u32, rows: u32, patches: Arc<Vec<u16>>) {
+    let bytes = patches.len().saturating_mul(2);
+    if bytes == 0 || bytes > PREPARED_CACHE_BYTES {
+        return;
+    }
+    let m = PREPARED_CACHE.get_or_init(|| std::sync::Mutex::new(PreparedCache::default()));
+    let mut c = m.lock().unwrap();
+    if c.map.contains_key(&digest) {
+        return;
+    }
+    while !c.map.is_empty() && (c.bytes + bytes > PREPARED_CACHE_BYTES || c.map.len() >= PREPARED_CACHE_ENTRIES) {
+        let victim = c.map.iter().min_by_key(|(_, e)| e.used).map(|(k, _)| *k).unwrap();
+        if let Some(e) = c.map.remove(&victim) {
+            c.bytes -= e.bytes;
+        }
+    }
+    let clock = c.clock.wrapping_add(1);
+    c.clock = clock;
+    c.bytes += bytes;
+    c.map.insert(digest, PreparedCacheEntry { vit_h, vit_w, rows, patches, bytes, used: clock });
+}
+
 /// Engine-native image encoding: fetch/preprocess each record here, ask the engine's vision tower
 /// for its span rows, and assemble the same SUBMIT image buffer as the Python encoder path. The
 /// records, row cap and request/encoder error split (`is_request_error`) stay those of `encode`.
@@ -811,11 +868,21 @@ pub async fn encode_native(
                 .map_err(|_| "cannot read the image: the image fetch timed out".to_string())?
                 .map_err(|e| format!("cannot read the image: {e}"))?;
             let digest = Sha256::digest(&raw);
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&digest);
             let hash = u64::from_le_bytes(digest[..8].try_into().unwrap());
-            let prepared = tokio::task::spawn_blocking(move || crate::vision_preproc::prepare_image(&raw))
-                .await
-                .map_err(|e| format!("image preprocessing failed: {e}"))??;
-            let nrows = prepared.rows as usize;
+            let (vit_h, vit_w, nrows, patches) = if let Some(c) = prepared_cache_get(&key) {
+                (c.0, c.1, c.2 as usize, c.3)
+            } else {
+                let prepared = tokio::task::spawn_blocking(move || crate::vision_preproc::prepare_image(&raw))
+                    .await
+                    .map_err(|e| format!("image preprocessing failed: {e}"))??;
+                let nrows = prepared.rows;
+                let (vit_h, vit_w) = (prepared.vit_h, prepared.vit_w);
+                let patches = Arc::new(prepared.patches);
+                prepared_cache_put(key, vit_h, vit_w, nrows, patches.clone());
+                (vit_h, vit_w, nrows as usize, patches)
+            };
             if !(3..=MAX_IMAGE_ROWS).contains(&nrows) {
                 return Err("cannot read the image: bad image span".into());
             }
@@ -823,8 +890,7 @@ pub async fn encode_native(
             if total > max_rows {
                 return Err(too_many_rows(max_rows, total));
             }
-            let (vit_h, vit_w, patches) = (prepared.vit_h, prepared.vit_w, prepared.patches);
-            let result = engine.encode_vision(vit_h, vit_w, patches).await?;
+            let result = engine.encode_vision(vit_h, vit_w, patches.as_ref().clone()).await?;
             if result.rows as usize != nrows {
                 return Err(format!("engine vision result: expected {nrows} rows, got {} rows", result.rows));
             }

@@ -217,7 +217,55 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/responses/{response_id}/cancel", post(crate::responses::cancel))
         .route("/v1/messages", post(crate::anthropic::messages))
         .route("/v1/messages/count_tokens", post(crate::anthropic::count_tokens));
-    body_limit(routes, max_body).with_state(app)
+    body_limit(routes, max_body).layer(axum::middleware::from_fn(access_log)).with_state(app)
+}
+
+// One line per request: wall time (UTC+8), the connected peer, the API family, HTTP version, method,
+// path, status and handler time.  The peer comes from ConnectInfo (main serves with
+// into_make_service_with_connect_info); a route test without it prints "-".
+fn access_utc8() -> String {
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 + 8 * 3600;
+    let days = secs.div_euclid(86400);
+    let sod = secs.rem_euclid(86400);
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let mut y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    if m <= 2 { y += 1; }
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}+08:00", sod / 3600, (sod % 3600) / 60, sod % 60)
+}
+
+fn protocol_label(path: &str) -> &'static str {
+    match path {
+        "/v1/chat/completions" => "openai-chat",
+        "/v1/messages" => "anthropic-messages",
+        "/v1/messages/count_tokens" => "anthropic-count-tokens",
+        "/v1/responses" => "openai-responses",
+        "/v1/models" => "openai-models",
+        p if p.starts_with("/v1/responses/") => "openai-responses",
+        _ => "other",
+    }
+}
+
+async fn access_log(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let peer = req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip().to_string()).unwrap_or_else(|| "-".into());
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let version = format!("{:?}", req.version());
+    let t = Instant::now();
+    let res = next.run(req).await;
+    if path != "/health" && path != "/metrics" {
+        eprintln!("access {} ip={} proto={} http={} {} {} status={} {:.0}ms",
+            access_utc8(), peer, protocol_label(&path), version, method, path, res.status().as_u16(),
+            t.elapsed().as_secs_f64() * 1e3);
+    }
+    res
 }
 
 /// Bodies over `max` bytes are answered 413 before a handler runs.
