@@ -91,8 +91,7 @@ impl EngineClient {
     }
 
     /// Ask the engine's native vision encoder to turn one image's bf16 patches into its span rows.
-    /// This is the compatibility path while the SUBMIT still carries rows inline; the caller then
-    /// builds the same Encoded buffer as before.
+    /// The rows stay in the engine under the returned `lease`; `digest` identifies them by SHA-256.
     pub async fn encode_vision(&self, n_vit_h: u32, n_vit_w: u32, patches: Vec<u16>) -> Result<crate::protocol::VisionResult, String> {
         let req_id = self.inner.next_req.fetch_add(1, Ordering::Relaxed);
         let (tx, mut rx) = mpsc::unbounded_channel();

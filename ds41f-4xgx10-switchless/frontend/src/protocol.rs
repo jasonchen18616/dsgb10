@@ -21,7 +21,8 @@ pub const T_VISION_PREPARE: u16 = 0x05;
 pub const T_HELLO_ENGINE: u16 = 0x81;
 pub const T_TOKENS: u16 = 0x82;
 pub const T_DONE: u16 = 0x83;
-/// result of T_VISION_PREPARE: id, rows, status, error_len, reserved; then error bytes or bf16 rows
+/// result of T_VISION_PREPARE: id, rows, status, error_len, reserved, lease, digest[32]; then error
+/// bytes when status != 0. Status 0 returns only the header (no rows): the engine holds them under `lease`.
 pub const T_VISION_RESULT: u16 = 0x84;
 
 pub const FLAG_SEED: u32 = 1;
@@ -29,6 +30,9 @@ pub const FLAG_KEEP: u32 = 2;
 pub const FLAG_LOGPROBS: u32 = 4;
 /// vision: the image part (vision::payload) follows prompt[]
 pub const FLAG_IMAGES: u32 = 8;
+/// vision lease: the image part after prompt[] is `u32 n`, `ImageSpan spans[n]`, then `n` u64 lease
+/// ids (from T_VISION_RESULT) instead of the bf16 rows. Used together with FLAG_IMAGES.
+pub const FLAG_IMAGES_LEASE: u32 = 64;
 /// copy drafts: the client's `prediction` as token ids after prompt[], their count in the header's
 /// reserved word. Drafts only (the engine verifies every token); only requests with a prediction set
 /// it, and only with `--prediction`.
@@ -40,14 +44,16 @@ pub const FLAG_REUSE_CAP: u32 = 32;
 pub const TOK_LOGPROBS: u32 = 1;
 pub const TOK_TOP: u32 = 2;
 
-/// A VISION_RESULT: on status 0, `data` holds `rows * 5120 * 2` bf16 bytes; otherwise `error` is
-/// not empty and no rows follow.
+/// A VISION_RESULT: on status 0, `lease` names the bf16 rows kept by the engine and `digest` is their
+/// SHA-256; otherwise `error` is not empty. `data` is the legacy inline field and is always empty.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VisionResult {
     pub id: u64,
     pub rows: u32,
     pub error: String,
     pub data: Vec<u8>,
+    pub lease: u64,
+    pub digest: [u8; 32],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,7 +92,8 @@ pub struct Submit {
     pub prefix_hint: u32,
     pub stop_ids: Vec<u32>,
     pub prompt: Vec<u32>,
-    /// vision: the image part after prompt[] (with FLAG_IMAGES); None for text
+    /// vision: the image part after prompt[] (with FLAG_IMAGES, or FLAG_IMAGES_LEASE for lease ids);
+    /// None for text
     pub images: Option<Vec<u8>>,
     /// copy drafts: the prediction's token ids (with FLAG_PREDICTION); empty for none
     pub prediction: Vec<u32>,
@@ -277,8 +284,13 @@ impl Frame {
             }
             Frame::VisionResult(v) => {
                 let mut w = W::new(T_VISION_RESULT);
-                w.u64(v.id).u32(v.rows).u32(if v.error.is_empty() { 0 } else { 1 }).u32(v.error.len() as u32).u32(0);
-                if v.error.is_empty() { w.0.extend_from_slice(&v.data); } else { w.0.extend_from_slice(v.error.as_bytes()); }
+                let status = if v.error.is_empty() { 0 } else { 1 };
+                w.u64(v.id).u32(v.rows).u32(status).u32(v.error.len() as u32).u32(0);
+                w.u64(v.lease);
+                w.0.extend_from_slice(&v.digest);
+                if status != 0 {
+                    w.0.extend_from_slice(v.error.as_bytes());
+                }
                 w.finish()
             }
         }
@@ -313,9 +325,10 @@ impl Frame {
                 let prompt = r.u32s(n_prompt)?;
                 let prediction = if flags & FLAG_PREDICTION != 0 { r.u32s(n_pred)? } else { Vec::new() };
                 // vision: the image part, taken only when it is laid out as rank 0 requires it
-                // (engine/server/serve.cpp): u32 n, n spans, then exactly the spans' rows
-                let images = if flags & FLAG_IMAGES != 0 {
-                    let part = &r.p[r.i..];
+                // (engine/server/serve.cpp): u32 n, n spans, then either exactly the spans' rows
+                // (FLAG_IMAGES) or n u64 lease ids (FLAG_IMAGES_LEASE), never both.
+                let images = if flags & (FLAG_IMAGES | FLAG_IMAGES_LEASE) != 0 {
+                    let start = r.i;
                     let n = r.u32()? as usize;
                     if !(1..=crate::vision::MAX_IMAGES).contains(&n) {
                         return Err(format!("SUBMIT with {n} images"));
@@ -330,8 +343,15 @@ impl Frame {
                         }
                         rows += span;
                     }
-                    r.bytes(rows * crate::vision::IMAGE_DIM * 2).map_err(|_| "SUBMIT: the image rows do not match the spans".to_string())?;
-                    Some(part[..part.len() - (r.p.len() - r.i)].to_vec())
+                    if flags & FLAG_IMAGES_LEASE != 0 {
+                        for _ in 0..n {
+                            r.u64()?; // lease id, consumed by the engine
+                        }
+                    } else {
+                        r.bytes(rows * crate::vision::IMAGE_DIM * 2)
+                            .map_err(|_| "SUBMIT: the image rows do not match the spans".to_string())?;
+                    }
+                    Some(r.p[start..r.i].to_vec())
                 } else {
                     None
                 };
@@ -412,13 +432,16 @@ impl Frame {
                 let status = r.u32()?;
                 let error_len = r.u32()? as usize;
                 r.u32()?;
+                let lease = r.u64()?;
+                let digest: [u8; 32] = r.bytes(32)?.try_into().unwrap();
                 if status != 0 {
                     let error = String::from_utf8_lossy(r.bytes(error_len)?).into_owned();
-                    Frame::VisionResult(VisionResult { id, rows, error, data: Vec::new() })
+                    Frame::VisionResult(VisionResult { id, rows, error, data: Vec::new(), lease, digest })
                 } else {
-                    let n = rows as usize * crate::vision::IMAGE_DIM * 2;
-                    let data = r.bytes(n)?.to_vec();
-                    Frame::VisionResult(VisionResult { id, rows, error: String::new(), data })
+                    if error_len != 0 {
+                        return Err("VISION_RESULT: successful result has an error length".into());
+                    }
+                    Frame::VisionResult(VisionResult { id, rows, error: String::new(), data: Vec::new(), lease, digest })
                 }
             }
             _ => return Err(format!("unknown frame type {ty:#x}")),
@@ -511,6 +534,52 @@ mod tests {
         assert!(b[want - img.len()..] == img[..], "the image part follows prompt[] unchanged");
     }
 
+    #[test]
+    fn vision_result_is_a_64_byte_lease_header_without_rows() {
+        let mut digest = [0u8; 32];
+        for (i, b) in digest.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(3).wrapping_add(7);
+        }
+        let ok = VisionResult {
+            id: 0x0102_0304_0506_0708,
+            rows: 383,
+            error: String::new(),
+            data: vec![9; 64], // legacy field: never part of the lease frame
+            lease: 0x1112_1314_1516_1718,
+            digest,
+        };
+        let b = Frame::VisionResult(ok.clone()).encode();
+        assert_eq!(b.len(), 8 + 64, "status 0: header + digest only, no inline rows");
+        let p = &b[8..];
+        assert_eq!(u64::from_le_bytes(p[0..8].try_into().unwrap()), ok.id);
+        assert_eq!(u32::from_le_bytes(p[8..12].try_into().unwrap()), ok.rows);
+        assert_eq!(u32::from_le_bytes(p[12..16].try_into().unwrap()), 0, "status");
+        assert_eq!(u32::from_le_bytes(p[16..20].try_into().unwrap()), 0, "error_len");
+        assert_eq!(u32::from_le_bytes(p[20..24].try_into().unwrap()), 0, "reserved");
+        assert_eq!(u64::from_le_bytes(p[24..32].try_into().unwrap()), ok.lease);
+        assert_eq!(&p[32..64], &digest);
+        let mut decoded_ok = ok.clone();
+        decoded_ok.data.clear(); // the legacy field is not transmitted
+        assert_eq!(Frame::decode(T_VISION_RESULT, p, |_| 0).unwrap(), Frame::VisionResult(decoded_ok));
+        // The old inline-row layout (rows after the header) is no longer a valid result.
+        assert!(Frame::decode(T_VISION_RESULT, &[p, &[0u8; 16]].concat(), |_| 0).is_err());
+
+        let err = VisionResult {
+            id: 7,
+            rows: 0,
+            error: "native vision is not configured".into(),
+            data: Vec::new(),
+            lease: 0,
+            digest: [0; 32],
+        };
+        let b = Frame::VisionResult(err.clone()).encode();
+        assert_eq!(b.len(), 8 + 64 + err.error.len(), "status 1: header then error text");
+        let p = &b[8..];
+        assert_eq!(u32::from_le_bytes(p[12..16].try_into().unwrap()), 1, "status");
+        assert_eq!(u32::from_le_bytes(p[16..20].try_into().unwrap()) as usize, err.error.len());
+        assert_eq!(Frame::decode(T_VISION_RESULT, p, |_| 0).unwrap(), Frame::VisionResult(err));
+    }
+
     /// The mock engine takes a SUBMIT's image part under the checks rank 0 applies (serve.cpp).
     #[test]
     fn image_part_roundtrip_and_checks() {
@@ -519,7 +588,10 @@ mod tests {
         let n = 7 * IMAGE_DIM * 2;
         let mut data = vec![0u8; 4 + 16 * 2 + n];
         data[4 + 16 * 2..].iter_mut().enumerate().for_each(|(i, b)| *b = (i % 251) as u8);
-        let part = crate::vision::payload(&[1, 5], Encoded { rows, hashes: vec![11, 22], data, ms: 0.0 });
+        let part = crate::vision::payload(
+            &[1, 5],
+            Encoded { rows, hashes: vec![11, 22], data, leases: Vec::new(), fingerprints: None, ms: 0.0 },
+        );
         let mut prompt = vec![0u32; 10];
         prompt[1..4].fill(IMAGE_TOKEN_ID);
         prompt[5..9].fill(IMAGE_TOKEN_ID);
@@ -561,6 +633,67 @@ mod tests {
         let mut off = s.clone();
         off.prompt[1] = 0;
         assert!(off.image_spans().is_err());
+    }
+
+    #[test]
+    fn lease_submit_is_span_table_then_lease_ids_without_rows() {
+        use crate::vision::{Encoded, IMAGE_TOKEN_ID};
+        let digests = vec![[0x11; 32], [0x22; 32]];
+        let enc = Encoded {
+            rows: vec![3, 4],
+            hashes: vec![11, 22],
+            data: Vec::new(),
+            leases: vec![7, 0x0102_0304_0506_0708],
+            fingerprints: Some(digests.clone()),
+            ms: 0.0,
+        };
+        let part = crate::vision::payload(&[1, 5], enc);
+        let mut want = 2u32.to_le_bytes().to_vec();
+        for (start, rows, hash) in [(1u32, 3u32, 11u64), (5, 4, 22)] {
+            want.extend_from_slice(&start.to_le_bytes());
+            want.extend_from_slice(&rows.to_le_bytes());
+            want.extend_from_slice(&hash.to_le_bytes());
+        }
+        want.extend_from_slice(&7u64.to_le_bytes());
+        want.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+        assert_eq!(part, want, "u32 n, n spans, then n u64 leases; no rows");
+        assert_eq!(part.len(), 4 + 2 * 16 + 2 * 8);
+
+        let mut prompt = vec![0u32; 10];
+        prompt[1..4].fill(IMAGE_TOKEN_ID);
+        prompt[5..9].fill(IMAGE_TOKEN_ID);
+        let s = Submit {
+            req_id: 1,
+            session_id: 2,
+            base_session_id: 0,
+            seed: 0,
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            max_new_tokens: 8,
+            flags: FLAG_IMAGES | FLAG_IMAGES_LEASE | FLAG_REUSE_CAP,
+            n_top_logprobs: 0,
+            prefix_hint: 0,
+            stop_ids: vec![1],
+            prompt,
+            images: Some(part.clone()),
+            prediction: Vec::new(),
+        };
+        let b = Frame::Submit(s.clone()).encode();
+        assert_eq!(Frame::decode(T_SUBMIT, &b[8..], |_| 0).unwrap(), Frame::Submit(s.clone()));
+        assert_eq!(s.image_spans().unwrap(), vec![(1, 3, 11), (5, 4, 22)]);
+        // Lease-only flag also selects the same layout (the engine accepts either bit selecting it).
+        let mut lease_only = s.clone();
+        lease_only.flags = FLAG_IMAGES_LEASE;
+        let decoded = Frame::decode(T_SUBMIT, &Frame::Submit(lease_only).encode()[8..], |_| 0).unwrap();
+        let Frame::Submit(decoded) = decoded else { panic!("expected SUBMIT") };
+        assert_eq!(decoded.image_spans().unwrap(), vec![(1, 3, 11), (5, 4, 22)]);
+        // A missing lease id, an extra byte, or inline rows appended to a lease frame are refused.
+        let with = |part: Vec<u8>| Frame::decode(T_SUBMIT, &Frame::Submit(Submit { images: Some(part), ..s.clone() }).encode()[8..], |_| 0);
+        assert!(with(part[..part.len() - 1].to_vec()).is_err());
+        assert!(with(part[..part.len() - 8].to_vec()).is_err());
+        assert!(with([part.clone(), vec![0]].concat()).is_err());
+        assert!(with([part[..4 + 32].to_vec(), vec![0u8; 3 * 5120 * 2]].concat()).is_err());
     }
 
     #[test]

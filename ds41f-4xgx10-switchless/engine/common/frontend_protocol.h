@@ -21,7 +21,9 @@ enum MsgType : uint16_t {
   kHelloEngine = 0x81,  // HelloEngine, char name[name_len]
   kTokens = 0x82,       // TokensHeader, uint32 ids[n], [float logprob[n]], [TopLogprob top[n * n_top]]
   kDone = 0x83,         // DoneHeader, char error[error_len]
-  kVisionResult = 0x84,  // VisionResultHeader, char error[error_len] | bf16 rows[rows][5120]
+  // VisionResultHeader, then (status != 0) char error[error_len].  status == 0 carries a lease
+  // of the bf16 rows in the engine and the rows' SHA-256; no rows travel back to the front-end.
+  kVisionResult = 0x84,
 };
 
 struct FrameHeader {
@@ -41,6 +43,7 @@ enum SubmitFlags : uint32_t {
   kFlagLogprobs = 4,  // send logprobs in TOKENS
   // vision (docs/vision.md): after prompt[], uint32 n_images, ImageSpan spans[n_images], then the spans' rows,
   // bf16 [sum rows][5120] in span order. Only image requests set it; a text SUBMIT is unchanged.
+  // Legacy inline-row form; kFlagImagesLease selects the leased form below.
   kFlagImages = 8,
   // copy drafts (docs/copy.md): the client's `prediction` as token ids: SubmitHeader::reserved of them follow
   // prompt[] (before the image part). Drafts only: the engine verifies every token. Only requests with a prediction
@@ -50,6 +53,12 @@ enum SubmitFlags : uint32_t {
   // last token before any changed/removed/reordered image and forks from the old session only up
   // to it. kFlagImages requests set this; without it prefix_hint remains advisory only.
   kFlagReuseCap = 32,
+  // vision lease: an image request whose part after prompt[] is uint32 n_images,
+  // ImageSpan spans[n_images], then uint64 lease_ids[n_images] (no rows).  Each lease comes from a
+  // successful kVisionResult; the engine checks every lease's row count against its span and consumes
+  // it once.  The front-end sets this together with kFlagImages; without this bit kFlagImages keeps
+  // its legacy inline layout above.
+  kFlagImagesLease = 64,
 };
 
 // An image's span of the prompt: positions [start, start + rows), every id 129264 (<｜deepseek_image｜>);
@@ -62,8 +71,8 @@ struct ImageSpan {
 };
 constexpr int kImageDim = 5120;
 // Engine-native vision (mkvision): the front-end has already decoded the image with Pillow-compatible
-// rules and sends the fixed 588-wide bf16 patches.  The result carries the complete span rows back
-// in this first integration; a later protocol can replace them with a lease + digest.
+// rules and sends the fixed 588-wide bf16 patches.  The result keeps the span rows inside the engine
+// and returns only a lease + the SHA-256 digest of those bf16 rows.
 struct VisionPrepareHeader {
   uint64_t id;
   uint32_t n_vit_h, n_vit_w;
@@ -71,7 +80,9 @@ struct VisionPrepareHeader {
 };
 struct VisionResultHeader {
   uint64_t id;
-  uint32_t rows, status, error_len, reserved;  // status: 0 rows follow, 1 error text follows
+  uint32_t rows, status, error_len, reserved;  // status: 0 leased rows + digest, 1 error text follows
+  uint64_t lease;                               // status 0: nonzero lease id; error: 0
+  uint8_t digest[32];                           // status 0: SHA-256 of bf16 rows[rows][5120]; error: zero
 };
 constexpr uint32_t kMaxImages = 100;
 constexpr uint32_t kMaxImageRows = 1100;
@@ -157,6 +168,10 @@ static_assert(sizeof(HelloEngine) == 24);
 static_assert(sizeof(TokensHeader) == 16);
 static_assert(sizeof(TopLogprob) == 8);
 static_assert(sizeof(ImageSpan) == 16);
+static_assert(sizeof(VisionPrepareHeader) == 24);
+static_assert(sizeof(VisionResultHeader) == 64);
+static_assert(offsetof(VisionResultHeader, lease) == 24);
+static_assert(offsetof(VisionResultHeader, digest) == 32);
 static_assert(sizeof(DoneHeader) == 56);
 static_assert(offsetof(DoneHeader, queue_us) == 24);
 

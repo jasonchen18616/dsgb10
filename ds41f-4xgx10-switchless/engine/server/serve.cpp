@@ -72,6 +72,7 @@
 #include <random>
 #include <set>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include <cuda_profiler_api.h>
@@ -80,6 +81,7 @@
 #include "model/nvtx.h"
 #include "common/frontend_protocol.h"
 #include "common/keepfile.h"
+#include "common/sha256.h"
 
 namespace srv {
 namespace {
@@ -87,6 +89,10 @@ namespace {
 // Image rows plus room for a 1M-token prompt and framing; matches frontend/src/protocol.rs.
 constexpr uint32_t kMaxFrame = fe::kMaxImages * fe::kMaxImageRows * fe::kImageDim * 2u + (8u << 20);
 constexpr int kIoCpu = 12;
+// Unconsumed native-vision leases (kVisionPrepare -> SUBMIT kFlagImagesLease).  A row is 10 KiB, so
+// 55,000 rows cap the resident lease data at about 537 MiB; 4096 leases cap abandoned tiny requests.
+constexpr size_t kMaxLeasedRows = 55000;
+constexpr size_t kMaxLeases = 4096;
 
 std::atomic<bool> g_stop{false};
 bool g_prof = false;  // rank 0 opened nsys's capture range (--profile-from-req)
@@ -141,7 +147,8 @@ struct Request {
   fe::SubmitHeader h{};
   std::vector<int32_t> stop, prompt;
   double t_recv = 0;
-  // vision (fe::kFlagImages): the image spans and their rows, bf16 [sum rows][kImageDim]; empty for text
+  // vision (fe::kFlagImages / fe::kFlagImagesLease): spans and their rows, bf16 [sum rows][kImageDim];
+  // empty for text.  With kFlagImagesLease the rows come from the engine's lease store.
   std::vector<fe::ImageSpan> spans;
   std::vector<uint16_t> img;
   std::vector<int32_t> pred;  // copy drafts (fe::kFlagPrediction): the client's prediction as token ids
@@ -244,6 +251,12 @@ class Io {
   }
 
  private:
+  void clear_leases() {
+    std::lock_guard<std::mutex> l(lease_mu_);
+    leases_.clear();
+    lease_rows_ = 0;
+  }
+
   void push(Event&& e) {
     {
       std::lock_guard<std::mutex> l(mu_);
@@ -273,7 +286,9 @@ class Io {
       std::memcpy(&r.h, p.data(), sizeof r.h);
       const size_t npred = (r.h.flags & fe::kFlagPrediction) ? r.h.reserved : 0;  // copy drafts: the prediction
       const size_t base = sizeof r.h + 4 * (size_t(r.h.n_stop_ids) + r.h.n_prompt + npred);
-      if (!(r.h.flags & fe::kFlagImages) ? p.size() != base : p.size() < base + 4) return false;
+      const bool has_images = (r.h.flags & (fe::kFlagImages | fe::kFlagImagesLease)) != 0;
+      const bool lease_images = (r.h.flags & fe::kFlagImagesLease) != 0;
+      if (!has_images ? p.size() != base : p.size() < base + 4) return false;
       r.stop.resize(r.h.n_stop_ids);
       r.prompt.resize(r.h.n_prompt);
       const char* a = p.data() + sizeof r.h;
@@ -285,7 +300,7 @@ class Io {
         for (int32_t& t : r.pred)
           if (t < 0 || t >= model::kVocab) t = -1;  // never a draft
       }
-      if (r.h.flags & fe::kFlagImages) {  // vision: n, the spans, their rows
+      if (has_images) {  // vision: n, the spans, then inline rows or lease ids
         uint32_t ni = 0;
         std::memcpy(&ni, p.data() + base, 4);
         if (ni < 1 || ni > fe::kMaxImages || p.size() < base + 4 + ni * sizeof(fe::ImageSpan)) return false;
@@ -297,9 +312,35 @@ class Io {
           rows += s.rows;
         }
         const size_t off = base + 4 + ni * sizeof(fe::ImageSpan);
-        if (p.size() != off + rows * fe::kImageDim * 2) return false;
-        r.img.resize(rows * fe::kImageDim);
-        std::memcpy(r.img.data(), p.data() + off, r.img.size() * 2);
+        if (lease_images) {  // kFlagImagesLease: n uint64 lease ids, no rows on the wire
+          if (p.size() != off + (size_t)ni * sizeof(uint64_t)) return false;
+          std::vector<uint64_t> ids(ni);
+          std::memcpy(ids.data(), p.data() + off, ids.size() * sizeof(uint64_t));
+          // One lease per image: consuming the same lease twice would be a double use of its rows.
+          for (size_t i = 0; i < ids.size(); ++i)
+            for (size_t j = 0; j < i; ++j)
+              if (ids[i] == ids[j]) return false;
+          std::lock_guard<std::mutex> l(lease_mu_);
+          // Validate every lease before touching the store, so a malformed frame consumes nothing.
+          for (size_t i = 0; i < ids.size(); ++i) {
+            const auto it = leases_.find(ids[i]);
+            if (it == leases_.end() || it->second.size() != (size_t)r.spans[i].rows * fe::kImageDim) return false;
+          }
+          r.img.resize(rows * fe::kImageDim);
+          size_t at = 0;
+          for (size_t i = 0; i < ids.size(); ++i) {
+            const auto it = leases_.find(ids[i]);
+            const size_t n = it->second.size();
+            std::memcpy(r.img.data() + at, it->second.data(), n * sizeof(uint16_t));
+            at += n;
+            lease_rows_ -= r.spans[i].rows;
+            leases_.erase(it);  // one use: the rows now live only in this request
+          }
+        } else {  // legacy inline rows
+          if (p.size() != off + rows * fe::kImageDim * 2) return false;
+          r.img.resize(rows * fe::kImageDim);
+          std::memcpy(r.img.data(), p.data() + off, r.img.size() * 2);
+        }
       }
       r.conn = c;
       r.t_recv = now_s();
@@ -320,9 +361,9 @@ class Io {
       e.session = x.session_id;
       push(std::move(e));
     } else if (h.type == fe::kVisionPrepare) {
-      // Engine-native vision: patches -> span rows. This is the compatibility form (rows are returned
-      // to the front-end, which still puts them in the existing SUBMIT); the contract stays entirely
-      // inside dsgb10_rank and no Python/Torch process is involved.
+      // Engine-native vision: patches -> span rows, kept in the engine under a lease.  The reply is
+      // only VisionResultHeader (lease + SHA-256 of the bf16 rows), or an error text.  A later
+      // SUBMIT with kFlagImagesLease carries the lease ids and consumes the stored rows.
       fe::VisionResultHeader rh{};
       std::vector<uint16_t> out;
       std::string err;
@@ -361,13 +402,27 @@ class Io {
         if (dp) cudaFree(dp);
         if (dr) cudaFree(dr);
         if (vs) cudaStreamDestroy(vs);
-        if (err.empty()) rh.status = 0;
+        if (err.empty()) {
+          std::lock_guard<std::mutex> l(lease_mu_);
+          if ((size_t)rh.rows > kMaxLeasedRows - lease_rows_ || leases_.size() >= kMaxLeases) {
+            err = "native vision lease store is full";
+          } else if (next_lease_ == UINT64_MAX) {
+            err = "native vision lease ids exhausted";
+          } else {
+            const uint64_t lease = ++next_lease_;
+            const auto digest = fe::sha256(out.data(), out.size() * sizeof(uint16_t));
+            std::memcpy(rh.digest, digest.data(), digest.size());
+            rh.lease = lease;
+            lease_rows_ += rh.rows;
+            leases_.emplace(lease, std::move(out));
+            rh.status = 0;
+          }
+        }
       }
       rh.error_len = (uint32_t)err.size();
       Frame rep(fe::kVisionResult);
       rep.add(&rh);
-      if (rh.status == 0) rep.add(out.data(), out.size());
-      else rep.add(err.data(), err.size());
+      if (rh.status != 0) rep.add(err.data(), err.size());
       send(c, rep.take());
     }  // other types are skipped
     return true;
@@ -382,6 +437,7 @@ class Io {
         const int fd = accept4(lfd_, nullptr, nullptr, SOCK_CLOEXEC);
         if (fd >= 0) {
           if (cur) cur->kill();  // the new front-end replaces the old one
+          clear_leases();        // leases of the replaced connection can no longer be consumed
           cur = std::make_shared<Conn>(fd);
           send(cur, hello_);
           std::printf("serve: front-end connected\n");
@@ -391,6 +447,7 @@ class Io {
       if (cur && fds[1].revents && !frame(cur)) {
         cur->kill();
         cur.reset();
+        clear_leases();
         std::printf("serve: front-end disconnected\n");
       }
     }
@@ -414,6 +471,10 @@ class Io {
   std::string path_;
   std::vector<char> hello_;
   dsv::VisionEncoder* vision_ = nullptr;
+  std::mutex lease_mu_;
+  std::unordered_map<uint64_t, std::vector<uint16_t>> leases_;  // lease id -> bf16 rows
+  uint64_t next_lease_ = 0;                                    // lease ids are unique and increasing
+  size_t lease_rows_ = 0;
   int lfd_ = -1;
   std::atomic<bool> stop_{false};
   std::mutex mu_;

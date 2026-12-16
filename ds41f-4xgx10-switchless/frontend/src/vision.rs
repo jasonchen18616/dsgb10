@@ -112,18 +112,28 @@ pub struct Encoded {
     /// rows per image, in prompt order
     pub rows: Vec<u32>,
     pub hashes: Vec<u64>,
-    /// The SUBMIT's image part, as `payload` completes it: room for the span table (u32 n and 16 bytes
+    /// Legacy inline image part, as `payload` completes it: room for the span table (u32 n and 16 bytes
     /// per image), then every image's rows, bf16 little-endian, in order. The rows are read from the
     /// encoder straight into their place here, so the front-end holds them once, not once as the reply
-    /// and again as the SUBMIT's part.
+    /// and again as the SUBMIT's part. Native encoding leaves this empty: the rows stay in the engine.
     pub data: Vec<u8>,
+    /// Engine row leases, in prompt order; empty for the legacy inline encoder path.
+    pub leases: Vec<u64>,
+    /// SHA-256 digests supplied by the engine for the exact leased bf16 rows; None computes them from
+    /// the legacy inline buffer in `data`.
+    pub fingerprints: Option<Vec<[u8; 32]>>,
     pub ms: f64,
 }
 
-/// Strong identity for the image KV inputs: SHA-256 of the exact bf16 rows that `payload` sends for
-/// each image, with a schema tag, the row count, and the image width bound in. The encoder's
-/// `hashes` field is only 64 bits and may be absent (0), so it is not a safe cache key.
+/// Strong identity for the image KV inputs. Native encoding uses the engine's SHA-256 of the exact
+/// bf16 rows it holds under the lease; the legacy inline path hashes the rows in `data` with a schema
+/// tag, the row count, and the image width bound in. The encoder's `hashes` field is only 64 bits and
+/// may be absent (0), so it is not a safe cache key.
 pub fn row_fingerprints(e: &Encoded) -> Vec<[u8; 32]> {
+    if let Some(f) = &e.fingerprints {
+        assert_eq!(f.len(), e.rows.len(), "one engine digest per image");
+        return f.clone();
+    }
     let mut out = Vec::with_capacity(e.rows.len());
     let mut at = span_table_len(e.rows.len());
     for &rows in &e.rows {
@@ -255,7 +265,14 @@ pub async fn encode(addr: &str, records: &[Value], timeout: Duration, max_rows: 
         Ok::<_, String>((rows, hashes, data))
     };
     let (rows, hashes, data) = tokio::time::timeout(timeout, fut).await.map_err(|_| "the image encoder timed out".to_string())??;
-    Ok(Encoded { rows, hashes, data, ms: t0.elapsed().as_secs_f64() * 1e3 })
+    Ok(Encoded {
+        rows,
+        hashes,
+        data,
+        leases: Vec::new(),
+        fingerprints: None,
+        ms: t0.elapsed().as_secs_f64() * 1e3,
+    })
 }
 
 /// The encoder's per-image limits, as enforced by tools/vision/vision_encoder.py.
@@ -785,7 +802,8 @@ pub async fn encode_native(
     let fut = async {
         let mut rows: Vec<u32> = Vec::with_capacity(records.len());
         let mut hashes: Vec<u64> = Vec::with_capacity(records.len());
-        let mut blobs: Vec<Vec<u8>> = Vec::with_capacity(records.len());
+        let mut leases: Vec<u64> = Vec::with_capacity(records.len());
+        let mut fingerprints: Vec<[u8; 32]> = Vec::with_capacity(records.len());
         let mut total = 0usize;
         for record in records {
             let raw = tokio::time::timeout(IMAGE_FETCH_TIMEOUT, fetch_image_record(record))
@@ -807,33 +825,29 @@ pub async fn encode_native(
             }
             let (vit_h, vit_w, patches) = (prepared.vit_h, prepared.vit_w, prepared.patches);
             let result = engine.encode_vision(vit_h, vit_w, patches).await?;
-            let expected = nrows * IMAGE_DIM * 2;
-            if result.rows as usize != nrows || result.data.len() != expected {
-                return Err(format!(
-                    "engine vision result: expected {nrows} rows ({expected} bytes), got {} rows ({} bytes)",
-                    result.rows,
-                    result.data.len()
-                ));
+            if result.rows as usize != nrows {
+                return Err(format!("engine vision result: expected {nrows} rows, got {} rows", result.rows));
+            }
+            if result.lease == 0 || result.digest == [0u8; 32] {
+                return Err("engine vision result: missing lease or digest".into());
             }
             rows.push(nrows as u32);
             hashes.push(hash);
-            blobs.push(result.data);
+            leases.push(result.lease);
+            fingerprints.push(result.digest);
         }
-        let table = span_table_len(rows.len());
-        let total_bytes = total * IMAGE_DIM * 2;
-        let mut data = vec![0u8; table + total_bytes];
-        let mut at = table;
-        for blob in blobs {
-            let end = at + blob.len();
-            data[at..end].copy_from_slice(&blob);
-            at = end;
-        }
-        debug_assert_eq!(at, data.len());
-        Ok::<_, String>((rows, hashes, data))
+        Ok::<_, String>((rows, hashes, leases, fingerprints))
     };
-    let (rows, hashes, data) =
+    let (rows, hashes, leases, fingerprints) =
         tokio::time::timeout(timeout, fut).await.map_err(|_| "the image encoder timed out".to_string())??;
-    Ok(Encoded { rows, hashes, data, ms: t0.elapsed().as_secs_f64() * 1e3 })
+    Ok(Encoded {
+        rows,
+        hashes,
+        data: Vec::new(),
+        leases,
+        fingerprints: Some(fingerprints),
+        ms: t0.elapsed().as_secs_f64() * 1e3,
+    })
 }
 
 /// The prompt's ids with each placeholder expanded into its image's span, and the spans' starts.
@@ -863,11 +877,27 @@ fn span_table_len(n: usize) -> usize {
     4 + 16 * n
 }
 
-/// The SUBMIT's image part (after prompt[]): u32 n, {u32 start, u32 rows, u64 hash} per image, the rows.
-/// The rows are already in place in `e.data`; this writes the table in front of them and hands the
-/// buffer over, without copying the rows.
+/// The SUBMIT's image part (after prompt[]): u32 n, {u32 start, u32 rows, u64 hash} per image, then
+/// the legacy inline rows in `e.data` or, with leases (`FLAG_IMAGES_LEASE`), n u64 lease ids and no rows.
+/// The legacy rows are already in place: this writes the table in front of them and hands the buffer
+/// over, without copying the rows.
 pub fn payload(starts: &[u32], e: Encoded) -> Vec<u8> {
     assert_eq!(starts.len(), e.rows.len(), "one span per image");
+    if !e.leases.is_empty() {
+        assert_eq!(e.leases.len(), starts.len(), "one lease per image");
+        assert_eq!(e.hashes.len(), starts.len(), "one hash per image");
+        let mut v = Vec::with_capacity(span_table_len(starts.len()) + 8 * starts.len());
+        v.extend_from_slice(&(starts.len() as u32).to_le_bytes());
+        for i in 0..starts.len() {
+            v.extend_from_slice(&starts[i].to_le_bytes());
+            v.extend_from_slice(&e.rows[i].to_le_bytes());
+            v.extend_from_slice(&e.hashes[i].to_le_bytes());
+        }
+        for lease in &e.leases {
+            v.extend_from_slice(&lease.to_le_bytes());
+        }
+        return v;
+    }
     let mut v = e.data;
     let table = &mut v[..span_table_len(starts.len())];
     table[..4].copy_from_slice(&(starts.len() as u32).to_le_bytes());
@@ -1116,7 +1146,14 @@ pub(crate) mod tests {
         let mut data = vec![0u8; table + 5 * IMAGE_DIM * 2];
         data[table] = 1; // image 0, first byte
         data[table + 3 * IMAGE_DIM * 2] = 2; // image 1, first byte
-        let e = Encoded { rows: rows.clone(), hashes: vec![11, 12], data, ms: 0.0 };
+        let e = Encoded {
+            rows: rows.clone(),
+            hashes: vec![11, 12],
+            data,
+            leases: Vec::new(),
+            fingerprints: None,
+            ms: 0.0,
+        };
         let f = row_fingerprints(&e);
         assert_eq!(f.len(), 2);
         assert_ne!(f[0], f[1]);
@@ -1134,6 +1171,24 @@ pub(crate) mod tests {
         let mut e4 = e.clone();
         e4.data[0] = 0xff;
         assert_eq!(row_fingerprints(&e4), f);
+    }
+
+    #[test]
+    fn row_fingerprints_prefer_engine_digests_of_leased_rows() {
+        let d0 = [0x11; 32];
+        let d1 = [0x22; 32];
+        let mut e = Encoded {
+            rows: vec![3, 2],
+            hashes: vec![0, 0],
+            data: Vec::new(),
+            leases: vec![17, 18],
+            fingerprints: Some(vec![d0, d1]),
+            ms: 0.0,
+        };
+        assert_eq!(row_fingerprints(&e), vec![d0, d1], "engine digests are returned verbatim");
+        // When fingerprints are supplied they win over any legacy data buffer.
+        e.data = vec![0xaa; 64];
+        assert_eq!(row_fingerprints(&e), vec![d0, d1]);
     }
 
     #[test]

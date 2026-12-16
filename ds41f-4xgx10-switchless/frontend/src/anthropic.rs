@@ -741,13 +741,13 @@ mod tests {
                 {"role": "user", "content": "T\n\ndoc"}
             ])
         );
-        // images: an image_url part (taken with --vision-addr only, as on the chat route)
+        // images: an image_url part (now accepted by the native vision path even without --vision-addr)
         let c = chat(json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "what"},
             {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
             {"type": "image", "source": {"type": "url", "url": "https://x/y.png"}}]}]}));
         assert_eq!(c["messages"][0]["content"], json!([{"type": "text", "text": "what"},
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}, {"type": "image_url", "image_url": {"url": "https://x/y.png"}}]));
-        assert!(prepare(&cfg(), &c).err().unwrap().contains("not supported"));
+        assert_eq!(prepare(&cfg(), &c).unwrap().images.len(), 2);
         // a system message within the conversation (Claude Code's environment) stays where it is
         let c = chat(json!({"system": "S", "messages": [{"role": "user", "content": "hi"}, {"role": "system", "content": [{"type": "text", "text": "# Env"}]}]}));
         assert_eq!(c["messages"], json!([{"role": "system", "content": "S"}, {"role": "user", "content": "hi"}, {"role": "system", "content": "# Env"}]));

@@ -1358,7 +1358,7 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
 /// prefix being compared is identical (same span and same SHA-256 of the rows actually sent). The
 /// engine's LCP sees only token ids, and all image positions share IMAGE_TOKEN_ID, so a candidate
 /// with any changed/reordered/removed image is rejected outright and this request starts a fresh
-/// session with no base. All images' spans and rows are sent on every turn (even those whose tokens
+/// session with no base. All images' spans and leases are sent on every turn (even those whose tokens
 /// the engine will reuse), because the engine does not persist span metadata across turns.
 async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::protocol::HelloEngine, received_at: Instant) -> Result<Gen, ApiError> {
     let bad = |msg: String| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
@@ -1367,6 +1367,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     let enc = crate::vision::encode_native(&app.engine, &p.images, image_timeout, app.cfg.max_image_rows).await.map_err(|e| {
         if crate::vision::is_request_error(&e) { bad(e) } else { ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", e) }
     })?;
+    let use_lease = !enc.leases.is_empty();
     let ids = {
         let (app2, ep) = (app.clone(), EncodedPrompt { text: p.prompt.clone(), special_spans: p.special_spans.clone() });
         tokio::task::spawn_blocking(move || app2.tok.encode_prompt(&ep, app2.cfg.tokenize_threads))
@@ -1374,7 +1375,8 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
             .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string()))?
     };
     let (ids, starts) = crate::vision::expand(&ids, &enc.rows).map_err(bad)?;
-    // Strong identity of the exact bf16 rows, computed before `payload` consumes their buffer.
+    // Strong identity of the exact bf16 rows: the engine's digests for leased rows, or hashes of the
+    // legacy inline buffer, computed before `payload` consumes it.
     let fingerprints = crate::vision::row_fingerprints(&enc);
     let (n_images, n_rows, encoder_ms) = (enc.rows.len(), enc.rows.iter().sum::<u32>(), enc.ms);
     let marks: Vec<ImageMark> = (0..n_images)
@@ -1424,6 +1426,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         top_k: p.top_k,
         max_new_tokens: max_new,
         flags: crate::protocol::FLAG_IMAGES
+            | if use_lease { crate::protocol::FLAG_IMAGES_LEASE } else { 0 }
             | FLAG_KEEP
             | if p.seed.is_some() { FLAG_SEED } else { 0 }
             | if p.logprobs { FLAG_LOGPROBS } else { 0 }
@@ -1432,7 +1435,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         prefix_hint: reused as u32,
         stop_ids: stop_ids.clone(),
         prompt: ids.clone(),
-        images: Some(crate::vision::payload(&starts, enc)), // the encoder's buffer itself, not a copy
+        images: Some(crate::vision::payload(&starts, enc)), // spans + lease ids (or legacy inline rows)
         prediction: Vec::new(),
     };
     let (req_id, rx) = match app.engine.submit(submit) {
