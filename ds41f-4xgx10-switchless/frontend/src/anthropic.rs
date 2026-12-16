@@ -192,6 +192,69 @@ fn tool_result_text(b: &Value) -> String {
     }
 }
 
+/// Like `tool_result_text`, but keeps Anthropic `image` blocks in a tool_result: a text-only result
+/// still becomes a string; one with images becomes an ordered chat content array of text/image_url
+/// parts so tool screenshots reach the native vision path instead of an "[image omitted]"
+/// placeholder.
+fn tool_result_content(b: &Value, at: &str) -> Result<Value, String> {
+    let Some(items) = b.get("content").and_then(Value::as_array) else {
+        return Ok(Value::String(tool_result_text(b)));
+    };
+    if !items.iter().any(|it| it.get("type").and_then(Value::as_str) == Some("image")) {
+        return Ok(Value::String(tool_result_text(b)));
+    }
+    let mut blocks: Vec<Value> = Vec::new();
+    let mut pending = String::new();
+    let mut flush = |blocks: &mut Vec<Value>, pending: &mut String| {
+        if !pending.is_empty() {
+            blocks.push(json!({"type": "text", "text": std::mem::take(pending)}));
+        }
+    };
+    for (k, it) in items.iter().enumerate() {
+        match (it.get("type").and_then(Value::as_str), it.get("text").and_then(Value::as_str)) {
+            (Some("text"), Some(t)) => {
+                if !pending.is_empty() {
+                    pending.push_str("\n\n");
+                }
+                pending.push_str(t);
+            }
+            (Some("image"), _) => {
+                flush(&mut blocks, &mut pending);
+                blocks.push(image_part(it, &format!("{at}.content[{k}]"))?);
+            }
+            (Some(kind), _) => {
+                if !pending.is_empty() {
+                    pending.push_str("\n\n");
+                }
+                pending.push_str(&placeholder(kind));
+            }
+            (None, _) => {
+                if let Some(s) = it.as_str() {
+                    if !pending.is_empty() {
+                        pending.push_str("\n\n");
+                    }
+                    pending.push_str(s);
+                } else {
+                    if !pending.is_empty() {
+                        pending.push_str("\n\n");
+                    }
+                    pending.push_str(&placeholder("block"));
+                }
+            }
+        }
+    }
+    flush(&mut blocks, &mut pending);
+    if b.get("is_error").and_then(Value::as_bool) == Some(true) {
+        if let Some(first_text) = blocks.iter_mut().find(|x| x.get("type").and_then(Value::as_str) == Some("text")) {
+            let old = first_text.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+            first_text["text"] = json!(format!("Error: {old}"));
+        } else {
+            blocks.insert(0, json!({"type": "text", "text": "Error: "}));
+        }
+    }
+    Ok(Value::Array(blocks))
+}
+
 /// One Anthropic message as OpenAI messages: an assistant message as one, a user message as a `tool`
 /// message per tool result (first, the order the encoding merges them in) and then one user message
 /// with the rest, and a system message within the conversation (Claude Code sends its environment
@@ -266,7 +329,8 @@ fn convert_message(i: usize, m: &Value, out: &mut Vec<Value>, recall: Recall) ->
             Some("document") => parts.push(json!({"type": "text", "text": document_text(b, &at)?})),
             Some("tool_result") => {
                 let id = b.get("tool_use_id").and_then(Value::as_str).ok_or(format!("{at}: tool_result needs a tool_use_id"))?;
-                results.push(json!({"role": "tool", "tool_call_id": id, "content": tool_result_text(b)}));
+                let content = tool_result_content(b, &at)?;
+                results.push(json!({"role": "tool", "tool_call_id": id, "content": content}));
             }
             other => eprintln!("anthropic: {at}: user block type {} skipped", other.unwrap_or("(none)")),
         }
@@ -725,7 +789,7 @@ mod tests {
             {"role": "user", "content": [
                 {"type": "text", "text": "note"},
                 {"type": "tool_result", "tool_use_id": "toolu_1", "content": "file a"},
-                {"type": "tool_result", "tool_use_id": "toolu_2", "is_error": true, "content": [{"type": "text", "text": "x"}, {"type": "image", "source": {}}]}]},
+                {"type": "tool_result", "tool_use_id": "toolu_2", "is_error": true, "content": [{"type": "text", "text": "x"}, {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}]}]},
             {"role": "user", "content": [{"type": "document", "title": "T", "source": {"type": "text", "media_type": "text/plain", "data": "doc"}}]}
         ]}));
         assert_eq!(
@@ -736,7 +800,7 @@ mod tests {
                     {"id": "toolu_1", "type": "function", "function": {"name": "Read", "arguments": "{\"path\":\"/a\",\"n\":2}"}},
                     {"id": "toolu_2", "type": "function", "function": {"name": "Ls", "arguments": "{}"}}]},
                 {"role": "tool", "tool_call_id": "toolu_1", "content": "file a"},
-                {"role": "tool", "tool_call_id": "toolu_2", "content": "Error: x\n\n[image omitted: not supported in tool results]"},
+                {"role": "tool", "tool_call_id": "toolu_2", "content": [{"type": "text", "text": "Error: x"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]},
                 {"role": "user", "content": "note"},
                 {"role": "user", "content": "T\n\ndoc"}
             ])

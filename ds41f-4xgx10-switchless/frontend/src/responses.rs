@@ -426,19 +426,51 @@ fn normalize_call_arguments(v: Option<&Value>) -> String {
     }
 }
 
-fn flatten_tool_output(output: &Value) -> String {
+/// A Responses tool output (function/custom output) as the content of one chat `tool` message.
+/// Text alone stays a string (the old, exact shape).  When the output contains `input_image` blocks
+/// (DSH's screenshot / image-reading tools) they must survive: the content becomes an ordered chat
+/// content array of `text` + `image_url` parts.  Dropping them would leave the model only the text
+/// file path and silently disable vision for every tool-delivered image.
+fn tool_output_content(output: &Value) -> Result<Value, String> {
     match output {
-        Value::String(s) => s.clone(),
-        Value::Array(parts) => parts
-            .iter()
-            .filter_map(|p| match p {
-                Value::String(s) => Some(s.clone()),
-                _ => p.get("text").and_then(Value::as_str).map(str::to_string),
-            })
-            .collect::<Vec<_>>()
-            .join(""),
-        Value::Null => String::new(),
-        other => other.to_string(),
+        Value::String(s) => Ok(Value::String(s.clone())),
+        Value::Null => Ok(Value::String(String::new())),
+        Value::Array(parts) => {
+            let mut blocks = Vec::new();
+            let mut text = String::new();
+            let mut any_image = false;
+            let flush = |blocks: &mut Vec<Value>, text: &mut String| {
+                if !text.is_empty() {
+                    blocks.push(json!({"type": "text", "text": std::mem::take(text)}));
+                }
+            };
+            for p in parts {
+                match p {
+                    Value::String(s) => text.push_str(s),
+                    Value::Object(o) => {
+                        let ty = o.get("type").and_then(Value::as_str);
+                        if matches!(ty, Some("input_image" | "image_url")) {
+                            any_image = true;
+                            flush(&mut blocks, &mut text);
+                            let mut norm = normalize_content(&Value::Array(vec![p.clone()]))?;
+                            if let Some(v) = norm.as_array_mut().and_then(|a| a.pop()) {
+                                blocks.push(v);
+                            }
+                        } else if let Some(t) = o.get("text").and_then(Value::as_str) {
+                            text.push_str(t);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            flush(&mut blocks, &mut text);
+            if any_image {
+                Ok(Value::Array(blocks))
+            } else {
+                Ok(Value::String(blocks.into_iter().filter_map(|b| b.get("text").and_then(Value::as_str).map(str::to_string)).collect()))
+            }
+        }
+        other => Ok(Value::String(other.to_string())),
     }
 }
 
@@ -493,8 +525,8 @@ fn normalize_input_item(item: &Value) -> Result<Vec<Value>, String> {
         }
         Some("function_call_output") | Some("custom_tool_call_output") => {
             let call_id = o.get("call_id").and_then(Value::as_str).ok_or("function_call_output needs call_id")?;
-            let text = flatten_tool_output(o.get("output").unwrap_or(&Value::Null));
-            Ok(vec![json!({"role": "tool", "tool_call_id": call_id, "content": text})])
+            let content = tool_output_content(o.get("output").unwrap_or(&Value::Null))?;
+            Ok(vec![json!({"role": "tool", "tool_call_id": call_id, "content": content})])
         }
         Some("reasoning") => Ok(reasoning_text_from_item(item)
             .map(|text| vec![json!({"role": "assistant", "reasoning_content": text})])
@@ -523,16 +555,21 @@ fn normalize_input_item(item: &Value) -> Result<Vec<Value>, String> {
                 "developer" => Ok(vec![json!({"role": "system", "content": label_developer_content(&content)})]),
                 "tool" => {
                     let id = o.get("tool_call_id").and_then(Value::as_str).ok_or("role tool needs tool_call_id")?;
-                    let text = match content {
-                        Value::String(s) => s,
-                        Value::Array(parts) => parts
-                            .iter()
-                            .filter_map(|p| p.get("text").and_then(Value::as_str))
-                            .collect::<Vec<_>>()
-                            .join(""),
-                        other => other.to_string(),
+                    let has_image = content.as_array().is_some_and(|p| p.iter().any(|b| b.get("type").and_then(Value::as_str) == Some("image_url")));
+                    let content = if has_image {
+                        content
+                    } else {
+                        Value::String(match content {
+                            Value::String(s) => s,
+                            Value::Array(parts) => parts
+                                .iter()
+                                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                                .collect::<Vec<_>>()
+                                .join(""),
+                            other => other.to_string(),
+                        })
                     };
-                    Ok(vec![json!({"role": "tool", "tool_call_id": id, "content": text})])
+                    Ok(vec![json!({"role": "tool", "tool_call_id": id, "content": content})])
                 }
                 other => Err(format!("unsupported role {other:?}")),
             }
@@ -1499,6 +1536,35 @@ mod tests {
             json!("x")
         );
         assert_eq!(text_response_format(&json!({"text":{"format":{"type":"text"}}})).unwrap(), None);
+    }
+
+    #[test]
+    fn function_call_output_keeps_images_in_order() {
+        let hist = vec![
+            json!({"type":"function_call", "call_id":"call_img", "name":"read_image", "arguments":"{}"}),
+            json!({"type":"function_call_output", "call_id":"call_img", "output":[
+                {"type":"input_text", "text":"<path>screenshot.png</path>"},
+                {"type":"input_image", "image_url":"data:image/png;base64,QUJD"},
+                {"type":"input_image", "image_url":{"url":"data:image/png;base64,REVG","detail":"high"}}
+            ]}),
+            json!({"type":"function_call_output", "call_id":"call_txt", "output":[
+                {"type":"input_text", "text":"plain "}, {"type":"input_text", "text":"text"}
+            ]}),
+        ];
+        let msgs = normalize_history(&hist).unwrap();
+        assert_eq!(msgs[0]["tool_calls"][0]["id"], "call_img");
+        let imgs = msgs[1]["content"].as_array().unwrap();
+        assert_eq!(imgs[0], json!({"type":"text", "text":"<path>screenshot.png</path>"}));
+        assert_eq!(imgs[1]["type"], "image_url");
+        assert_eq!(imgs[1]["image_url"]["url"], "data:image/png;base64,QUJD");
+        assert_eq!(imgs[2]["type"], "image_url");
+        assert_eq!(imgs[2]["image_url"]["detail"], "high");
+        // A tool output without an image keeps the previous string content exactly.
+        assert_eq!(msgs[2]["content"], "plain text");
+        // role:"tool" message content arrays also keep their image blocks.
+        let m = normalize_input_item(&json!({"type":"message", "role":"tool", "tool_call_id":"c",
+            "content":[{"type":"input_text","text":"see"}, {"type":"input_image","image_url":"data:image/png;base64,QUJD"}]})).unwrap();
+        assert_eq!(m[0]["content"][1]["image_url"]["url"], "data:image/png;base64,QUJD");
     }
 
     #[test]
