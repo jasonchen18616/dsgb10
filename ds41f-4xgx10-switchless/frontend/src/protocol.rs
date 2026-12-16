@@ -16,9 +16,13 @@ pub const T_HELLO: u16 = 0x01;
 pub const T_SUBMIT: u16 = 0x02;
 pub const T_CANCEL: u16 = 0x03;
 pub const T_RELEASE: u16 = 0x04;
+/// engine-native vision (vision_preproc + engine/vision): request id, nh, nw, n patches, reserved, bf16 patches
+pub const T_VISION_PREPARE: u16 = 0x05;
 pub const T_HELLO_ENGINE: u16 = 0x81;
 pub const T_TOKENS: u16 = 0x82;
 pub const T_DONE: u16 = 0x83;
+/// result of T_VISION_PREPARE: id, rows, status, error_len, reserved; then error bytes or bf16 rows
+pub const T_VISION_RESULT: u16 = 0x84;
 
 pub const FLAG_SEED: u32 = 1;
 pub const FLAG_KEEP: u32 = 2;
@@ -35,6 +39,16 @@ pub const FLAG_REUSE_CAP: u32 = 32;
 
 pub const TOK_LOGPROBS: u32 = 1;
 pub const TOK_TOP: u32 = 2;
+
+/// A VISION_RESULT: on status 0, `data` holds `rows * 5120 * 2` bf16 bytes; otherwise `error` is
+/// not empty and no rows follow.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VisionResult {
+    pub id: u64,
+    pub rows: u32,
+    pub error: String,
+    pub data: Vec<u8>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DoneReason {
@@ -141,9 +155,11 @@ pub enum Frame {
     Submit(Submit),
     Cancel { req_id: u64 },
     Release { session_id: u64 },
+    VisionPrepare { id: u64, n_vit_h: u32, n_vit_w: u32, patches: Vec<u16> },
     HelloEngine(HelloEngine),
     Tokens(Tokens),
     Done(Done),
+    VisionResult(VisionResult),
 }
 
 // ------------------------------------------------------------------ encoding
@@ -220,6 +236,15 @@ impl Frame {
                 w.u64(*session_id);
                 w.finish()
             }
+            Frame::VisionPrepare { id, n_vit_h, n_vit_w, patches } => {
+                let mut w = W::new(T_VISION_PREPARE);
+                assert_eq!(patches.len(), (*n_vit_h as usize) * (*n_vit_w as usize) * 588);
+                w.u64(*id).u32(*n_vit_h).u32(*n_vit_w).u32(*n_vit_h * *n_vit_w).u32(0);
+                for x in patches {
+                    w.0.extend_from_slice(&x.to_le_bytes());
+                }
+                w.finish()
+            }
             Frame::HelloEngine(h) => {
                 let mut w = W::new(T_HELLO_ENGINE);
                 w.u32(h.version).u32(h.max_context).u32(h.vocab_size).u32(h.eos_id).u32(h.max_sessions);
@@ -248,6 +273,12 @@ impl Frame {
                 w.u64(d.req_id).u32(d.reason as u32).u32(d.prompt_tokens).u32(d.cached_tokens).u32(d.completion_tokens);
                 w.u64(d.queue_us).u64(d.prefill_us).u64(d.decode_us).u32(d.error.len() as u32).u32(0);
                 w.0.extend_from_slice(d.error.as_bytes());
+                w.finish()
+            }
+            Frame::VisionResult(v) => {
+                let mut w = W::new(T_VISION_RESULT);
+                w.u64(v.id).u32(v.rows).u32(if v.error.is_empty() { 0 } else { 1 }).u32(v.error.len() as u32).u32(0);
+                if v.error.is_empty() { w.0.extend_from_slice(&v.data); } else { w.0.extend_from_slice(v.error.as_bytes()); }
                 w.finish()
             }
         }
@@ -324,6 +355,19 @@ impl Frame {
             }
             T_CANCEL => Frame::Cancel { req_id: r.u64()? },
             T_RELEASE => Frame::Release { session_id: r.u64()? },
+            T_VISION_PREPARE => {
+                let id = r.u64()?;
+                let n_vit_h = r.u32()?;
+                let n_vit_w = r.u32()?;
+                let n_patches = r.u32()? as usize;
+                r.u32()?;
+                if n_patches > crate::vision::MAX_IMAGES * crate::vision::MAX_IMAGE_ROWS {
+                    return Err(format!("VISION_PREPARE with {n_patches} patches"));
+                }
+                let mut patches = Vec::with_capacity(n_patches * 588);
+                for _ in 0..n_patches * 588 { patches.push(r.u16()?); }
+                Frame::VisionPrepare { id, n_vit_h, n_vit_w, patches }
+            }
             T_HELLO_ENGINE => {
                 let version = r.u32()?;
                 let max_context = r.u32()?;
@@ -362,6 +406,21 @@ impl Frame {
                 let error = String::from_utf8_lossy(r.bytes(n)?).into_owned();
                 Frame::Done(Done { req_id, reason, prompt_tokens, cached_tokens, completion_tokens, queue_us, prefill_us, decode_us, error })
             }
+            T_VISION_RESULT => {
+                let id = r.u64()?;
+                let rows = r.u32()?;
+                let status = r.u32()?;
+                let error_len = r.u32()? as usize;
+                r.u32()?;
+                if status != 0 {
+                    let error = String::from_utf8_lossy(r.bytes(error_len)?).into_owned();
+                    Frame::VisionResult(VisionResult { id, rows, error, data: Vec::new() })
+                } else {
+                    let n = rows as usize * crate::vision::IMAGE_DIM * 2;
+                    let data = r.bytes(n)?.to_vec();
+                    Frame::VisionResult(VisionResult { id, rows, error: String::new(), data })
+                }
+            }
             _ => return Err(format!("unknown frame type {ty:#x}")),
         };
         if r.i != p.len() {
@@ -387,6 +446,9 @@ impl<'a> R<'a> {
     }
     fn u32(&mut self) -> Result<u32, String> {
         Ok(u32::from_le_bytes(self.bytes(4)?.try_into().unwrap()))
+    }
+    fn u16(&mut self) -> Result<u16, String> {
+        Ok(u16::from_le_bytes(self.bytes(2)?.try_into().unwrap()))
     }
     fn u64(&mut self) -> Result<u64, String> {
         Ok(u64::from_le_bytes(self.bytes(8)?.try_into().unwrap()))

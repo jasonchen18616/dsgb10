@@ -12,9 +12,15 @@
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use tokio_rustls::TlsConnector;
+use url::{Host, Url};
 
 /// `<｜deepseek_image｜>`: the placeholder the chat encoding writes, and the id of every span position.
 pub const IMAGE_TOKEN_ID: u32 = 129264;
@@ -249,6 +255,584 @@ pub async fn encode(addr: &str, records: &[Value], timeout: Duration, max_rows: 
         Ok::<_, String>((rows, hashes, data))
     };
     let (rows, hashes, data) = tokio::time::timeout(timeout, fut).await.map_err(|_| "the image encoder timed out".to_string())??;
+    Ok(Encoded { rows, hashes, data, ms: t0.elapsed().as_secs_f64() * 1e3 })
+}
+
+/// The encoder's per-image limits, as enforced by tools/vision/vision_encoder.py.
+const MAX_IMAGE_BYTES: usize = 32 << 20;
+const IMAGE_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_REDIRECTS: usize = 10;
+
+fn image_too_large() -> String {
+    format!("image larger than {MAX_IMAGE_BYTES} bytes")
+}
+
+fn check_image_size(raw: Vec<u8>) -> Result<Vec<u8>, String> {
+    if raw.len() > MAX_IMAGE_BYTES {
+        return Err(image_too_large());
+    }
+    Ok(raw)
+}
+
+/// Decode base64 the way the Python encoder does (`base64.b64decode`): discard bytes outside the
+/// base64 alphabet, then require standard padding.
+fn decode_base64(s: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine as _;
+    if !s.is_ascii() {
+        return Err("the image data is not ASCII base64".into());
+    }
+    let filtered: Vec<u8> =
+        s.bytes().filter(|b| b.is_ascii_alphanumeric() || matches!(*b, b'+' | b'/' | b'=')).collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(&filtered)
+        .map_err(|e| format!("the image data is not valid base64: {e}"))
+}
+
+fn decode_data_url(url: &str) -> Result<Vec<u8>, String> {
+    let (header, payload) = url.split_once(',').unwrap_or((url, ""));
+    if !header.contains(";base64") {
+        return Err(format!("Unsupported data URL encoding: {header}"));
+    }
+    decode_base64(payload)
+}
+
+/// Image bytes from a record without going to the network: `data`, Anthropic `source.data`,
+/// `source.url` (data URL) or a top-level data URL, in that order, like image_processor.py.
+fn decode_image_record(record: &Value) -> Result<Vec<u8>, String> {
+    let obj = record.as_object().ok_or("Cannot load image from record: not an object")?;
+    if let Some(Value::String(data)) = obj.get("data") {
+        return decode_base64(data);
+    }
+    if let Some(Value::Object(src)) = obj.get("source") {
+        if let Some(d) = src.get("data") {
+            if !d.is_null() {
+                let s = d.as_str().ok_or("the image source data is not a base64 string")?;
+                return decode_base64(s);
+            }
+        }
+        if crate::pyjson::truthy(src.get("url")) {
+            let u = src.get("url").and_then(Value::as_str).ok_or("Cannot load image from record: ['url']")?;
+            if u.starts_with("data:") {
+                return decode_data_url(u);
+            }
+            if u.starts_with("http://") || u.starts_with("https://") {
+                return Err("internal error: image URL was not fetched".into());
+            }
+            return Err("image url must be a data: URL or http(s)".into());
+        }
+    }
+    if let Some(Value::String(url)) = obj.get("url") {
+        if !url.is_empty() {
+            if url.starts_with("data:") {
+                return decode_data_url(url);
+            }
+            if url.starts_with("http://") || url.starts_with("https://") {
+                return Err("internal error: image URL was not fetched".into());
+            }
+            return Err("image url must be a data: URL or http(s)".into());
+        }
+    }
+    let keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+    Err(format!("Cannot load image from record: {keys:?}"))
+}
+
+/// One record's image bytes, following tools/vision/vision_encoder.py `fetch`: HTTP(S) URLs and
+/// data URLs only (never local paths), public addresses only, at most 32 MiB, 20 s per image.
+async fn fetch_image_record(record: &Value) -> Result<Vec<u8>, String> {
+    let obj = record.as_object().ok_or("Cannot load image from record: not an object")?;
+    if let Some(Value::String(url)) = obj.get("url") {
+        if url.starts_with("http://") || url.starts_with("https://") {
+            let raw = fetch_image_url(url).await?;
+            return check_image_size(raw);
+        }
+        if !url.is_empty() && !url.starts_with("data:") {
+            return Err("image url must be a data: URL or http(s)".into());
+        }
+    }
+    if let Some(Value::Object(src)) = obj.get("source") {
+        if crate::pyjson::truthy(src.get("url")) && !crate::pyjson::truthy(src.get("data")) {
+            let url = src.get("url").and_then(Value::as_str).ok_or("Cannot load image from record: ['url']")?;
+            let raw = if url.starts_with("http://") || url.starts_with("https://") {
+                fetch_image_url(url).await?
+            } else if url.starts_with("data:") {
+                decode_data_url(url)?
+            } else {
+                return Err("image url must be a data: URL or http(s)".into());
+            };
+            return check_image_size(raw);
+        }
+    }
+    check_image_size(decode_image_record(record)?)
+}
+
+/// Why an image URL/host was not fetched (kept separate so every fetch layer is checked).
+fn host_label(host: &Host<&str>) -> String {
+    match host {
+        Host::Domain(d) => d.to_string(),
+        Host::Ipv4(ip) => ip.to_string(),
+        Host::Ipv6(ip) => ip.to_string(),
+    }
+}
+
+fn is_public_v4(ip: Ipv4Addr) -> bool {
+    let x = u32::from_be_bytes(ip.octets());
+    let octet = x >> 24;
+    !(octet == 0
+        || octet == 10
+        || octet == 127
+        || (x & 0xffff_0000) == 0xa9fe_0000 // 169.254.0.0/16 link-local
+        || (x & 0xffc0_0000) == 0x6440_0000 // 100.64.0.0/10 shared
+        || (x & 0xfff0_0000) == 0xac10_0000 // 172.16.0.0/12 private
+        || (x & 0xffff_0000) == 0xc0a8_0000 // 192.168.0.0/16 private
+        || (x & 0xfffe_0000) == 0xc612_0000 // 198.18.0.0/15 benchmarking
+        || (x & 0xffff_ff00) == 0xc000_0000 // 192.0.0.0/24 protocol assignments
+        || (x & 0xffff_ff00) == 0xc000_0200 // 192.0.2.0/24 documentation
+        || (x & 0xffff_ff00) == 0xc058_6300 // 192.88.99.0/24 deprecated relay
+        || (x & 0xffff_ff00) == 0xc633_6400 // 198.51.100.0/24 documentation
+        || (x & 0xffff_ff00) == 0xcb00_7100 // 203.0.113.0/24 documentation
+        || x >= 0xe000_0000) // multicast (224/4), reserved (240/4), broadcast
+}
+
+fn is_public_v6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_public_v4(v4);
+    }
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.is_unique_local() || ip.is_unicast_link_local() {
+        return false;
+    }
+    let s = ip.segments();
+    if (s[0] & 0xffc0) == 0xfec0 {
+        return false; // deprecated site-local fec0::/10
+    }
+    if s[..6] == [0, 0, 0, 0, 0, 0] {
+        return false; // IPv4-compatible / unspecified
+    }
+    if (s[0] == 0x2001 && s[1] == 0x0db8) // 2001:db8::/32 documentation
+        || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0) // 100::/64 discard
+        || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0) // 2001:2::/48 benchmarking
+        || (s[0] == 0x2001 && ((s[1] & 0xfff0) == 0x0010 || (s[1] & 0xfff0) == 0x0020)) // ORCHID / ORCHIDv2
+        || (s[0] == 0x2001 && s[1] == 0) // Teredo 2001::/32
+        || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001) // 64:ff9b:1::/48 local-use NAT64
+    {
+        return false;
+    }
+    if s[0] == 0x2002 {
+        // 6to4 embeds the IPv4 destination in the next two segments.
+        let v4 = Ipv4Addr::new((s[1] >> 8) as u8, s[1] as u8, (s[2] >> 8) as u8, s[2] as u8);
+        return is_public_v4(v4);
+    }
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+        // NAT64 64:ff9b::/96 embeds the IPv4 destination in the last two segments.
+        let v4 = Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
+        return is_public_v4(v4);
+    }
+    true
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_v4(v4),
+        IpAddr::V6(v6) => is_public_v6(v6),
+    }
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+struct HttpResponse {
+    status: u16,
+    location: Option<String>,
+    body: Vec<u8>,
+}
+
+struct HttpReader<'a, S> {
+    stream: &'a mut S,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl<'a, S: AsyncRead + Unpin> HttpReader<'a, S> {
+    async fn fill(&mut self) -> Result<bool, String> {
+        if self.pos > 0 {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+        let mut tmp = [0u8; 8192];
+        let n = self.stream.read(&mut tmp).await.map_err(|e| format!("could not read the image: {e}"))?;
+        if n == 0 {
+            return Ok(false);
+        }
+        self.buf.extend_from_slice(&tmp[..n]);
+        Ok(true)
+    }
+
+    async fn read_line(&mut self, limit: usize) -> Result<Vec<u8>, String> {
+        loop {
+            if let Some(i) = find_bytes(&self.buf[self.pos..], b"\r\n") {
+                let line = self.buf[self.pos..self.pos + i].to_vec();
+                self.pos += i + 2;
+                return Ok(line);
+            }
+            if self.buf.len() - self.pos > limit {
+                return Err("invalid HTTP response from the image server".into());
+            }
+            if !self.fill().await? {
+                return Err("the image response ended early".into());
+            }
+        }
+    }
+
+    async fn read_exact_n(&mut self, n: usize, out: &mut Vec<u8>, max: usize) -> Result<(), String> {
+        let mut left = n;
+        while left > 0 {
+            let avail = self.buf.len() - self.pos;
+            if avail > 0 {
+                let take = avail.min(left);
+                if out.len() + take > max {
+                    return Err(image_too_large());
+                }
+                out.extend_from_slice(&self.buf[self.pos..self.pos + take]);
+                self.pos += take;
+                left -= take;
+            } else if !self.fill().await? {
+                return Err("the image response ended early".into());
+            }
+        }
+        Ok(())
+    }
+
+    async fn read_to_end(&mut self, max: usize) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        loop {
+            let avail = self.buf.len() - self.pos;
+            if avail > 0 {
+                if out.len() + avail > max {
+                    return Err(image_too_large());
+                }
+                out.extend_from_slice(&self.buf[self.pos..]);
+                self.pos = self.buf.len();
+            }
+            if !self.fill().await? {
+                break;
+            }
+        }
+        Ok(out)
+    }
+}
+
+async fn read_chunked<S: AsyncRead + Unpin>(reader: &mut HttpReader<'_, S>, max: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let line = reader.read_line(1024).await?;
+        let text = std::str::from_utf8(&line).map_err(|_| "invalid chunked HTTP response from the image server")?;
+        let hex = text.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(hex, 16)
+            .map_err(|_| "invalid chunked HTTP response from the image server".to_string())?;
+        if size == 0 {
+            loop {
+                if reader.read_line(16 << 10).await?.is_empty() {
+                    break;
+                }
+            }
+            break;
+        }
+        if size > max.saturating_sub(out.len()) {
+            return Err(image_too_large());
+        }
+        reader.read_exact_n(size, &mut out, max).await?;
+        if !reader.read_line(2).await?.is_empty() {
+            return Err("invalid chunked HTTP response from the image server".into());
+        }
+    }
+    Ok(out)
+}
+
+/// A GET over an already-connected stream. Only status 2xx bodies are read; redirects and errors
+/// return the headers and leave the connection to be dropped.
+async fn http_get<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, request: &[u8]) -> Result<HttpResponse, String> {
+    stream.write_all(request).await.map_err(|e| format!("could not send the image request: {e}"))?;
+    stream.flush().await.map_err(|e| format!("could not send the image request: {e}"))?;
+    let mut buf = Vec::with_capacity(8192);
+    let head_end = loop {
+        if let Some(i) = find_bytes(&buf, b"\r\n\r\n") {
+            break i + 4;
+        }
+        if buf.len() > 64 << 10 {
+            return Err("image response headers are too large".into());
+        }
+        let mut tmp = [0u8; 8192];
+        let n = stream.read(&mut tmp).await.map_err(|e| format!("could not read the image: {e}"))?;
+        if n == 0 {
+            return Err("the image response ended early".into());
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]);
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().ok_or("invalid HTTP response from the image server")?;
+    if !status_line.starts_with("HTTP/1.") {
+        return Err("invalid HTTP response from the image server".into());
+    }
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or("invalid HTTP status from the image server")?;
+    let mut location = None;
+    let mut content_length = None;
+    let mut chunked = false;
+    let mut transfer_encoding = false;
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, value)) = line.split_once(':') else { continue };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim();
+        match name.as_str() {
+            "location" => location = Some(value.to_string()),
+            "content-length" => {
+                content_length = Some(
+                    value.parse::<usize>().map_err(|_| "invalid Content-Length from the image server".to_string())?,
+                );
+            }
+            "transfer-encoding" => {
+                transfer_encoding = true;
+                chunked = value.split(',').any(|v| v.trim().eq_ignore_ascii_case("chunked"));
+            }
+            "content-encoding" if !value.is_empty() && !value.eq_ignore_ascii_case("identity") => {
+                return Err(format!("unsupported image Content-Encoding: {value}"));
+            }
+            _ => {}
+        }
+    }
+    if !(200..300).contains(&status) {
+        return Ok(HttpResponse { status, location, body: Vec::new() });
+    }
+    if transfer_encoding && !chunked {
+        return Err("unsupported Transfer-Encoding from the image server".into());
+    }
+    let mut reader = HttpReader { stream, buf: buf[head_end..].to_vec(), pos: 0 };
+    let body = if chunked {
+        read_chunked(&mut reader, MAX_IMAGE_BYTES).await?
+    } else if let Some(n) = content_length {
+        if n > MAX_IMAGE_BYTES {
+            return Err(image_too_large());
+        }
+        let mut body = Vec::with_capacity(n);
+        reader.read_exact_n(n, &mut body, MAX_IMAGE_BYTES).await?;
+        body
+    } else {
+        reader.read_to_end(MAX_IMAGE_BYTES).await?
+    };
+    Ok(HttpResponse { status, location, body })
+}
+
+fn tls_client_config() -> Result<Arc<ClientConfig>, String> {
+    static CONFIG: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
+    let result = CONFIG.get_or_init(|| {
+        let mut files: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(file) = std::env::var("SSL_CERT_FILE") {
+            if !file.is_empty() {
+                files.push(file.into());
+            }
+        }
+        for path in [
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/cert.pem",
+            "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+        ] {
+            if std::path::Path::new(path).exists() {
+                files.push(path.into());
+            }
+        }
+        let mut roots = RootCertStore::empty();
+        let mut added = 0usize;
+        for file in files {
+            let Ok(pem) = std::fs::read(&file) else { continue };
+            let mut reader = std::io::Cursor::new(pem.as_slice());
+            let certs: Vec<_> = rustls_pemfile::certs(&mut reader).filter_map(Result::ok).collect();
+            let (valid, _) = roots.add_parsable_certificates(certs);
+            added += valid;
+        }
+        if added == 0 {
+            return Err("no trusted CA certificates found for image URL fetching".into());
+        }
+        let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+        let config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("TLS configuration: {e}"))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Ok::<_, String>(Arc::new(config))
+    });
+    result.clone()
+}
+
+/// One GET to one hop of an image URL, after resolving its host and checking every address is
+/// public. DNS is resolved once here and the connection goes to one of those checked addresses.
+async fn fetch_url_once(url: &Url) -> Result<HttpResponse, String> {
+    let host = url.host().ok_or("image URL has no host")?;
+    let port = url.port_or_known_default().ok_or("image URL has no port")?;
+    let https = match url.scheme() {
+        "http" => false,
+        "https" => true,
+        _ => return Err("image url must be a data: URL or http(s)".into()),
+    };
+    let label = host_label(&host);
+    let addrs: Vec<SocketAddr> = match host {
+        Host::Domain(domain) => {
+            tokio::net::lookup_host((domain, port))
+                .await
+                .map_err(|e| format!("cannot resolve image URL host {domain}: {e}"))?
+                .collect()
+        }
+        Host::Ipv4(ip) => vec![SocketAddr::new(IpAddr::V4(ip), port)],
+        Host::Ipv6(ip) => vec![SocketAddr::new(IpAddr::V6(ip), port)],
+    };
+    if addrs.is_empty() {
+        return Err(format!("image URL host {label} did not resolve to any address"));
+    }
+    if addrs.iter().any(|a| !is_public_ip(a.ip())) {
+        return Err(format!("image URL host {label} is not a public address"));
+    }
+    let host_header = match host {
+        Host::Domain(d) => d.to_string(),
+        Host::Ipv4(ip) => ip.to_string(),
+        Host::Ipv6(ip) => format!("[{ip}]"),
+    };
+    let host_header = if let Some(p) = url.port() {
+        format!("{host_header}:{p}")
+    } else {
+        host_header
+    };
+    let mut target = url.path().to_string();
+    if target.is_empty() {
+        target.push('/');
+    }
+    if let Some(q) = url.query() {
+        target.push('?');
+        target.push_str(q);
+    }
+    let request = format!(
+        "GET {target} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: dsgx10-vision/1\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+    );
+    let mut tcp = None;
+    let mut last_err = String::new();
+    for addr in addrs {
+        match TcpStream::connect(addr).await {
+            Ok(s) => {
+                tcp = Some(s);
+                break;
+            }
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    let tcp = tcp.ok_or_else(|| format!("could not connect to image URL host {label}: {last_err}"))?;
+    if https {
+        let config = tls_client_config()?;
+        let connector = TlsConnector::from(config);
+        let name = ServerName::try_from(label.clone()).map_err(|_| format!("invalid TLS server name for {label}"))?;
+        let mut tls = connector
+            .connect(name, tcp)
+            .await
+            .map_err(|e| format!("could not establish TLS with image URL host {label}: {e}"))?;
+        http_get(&mut tls, request.as_bytes()).await
+    } else {
+        let mut tcp = tcp;
+        http_get(&mut tcp, request.as_bytes()).await
+    }
+}
+
+async fn fetch_image_url(url: &str) -> Result<Vec<u8>, String> {
+    let mut url = Url::parse(url).map_err(|e| format!("image URL is not valid: {e}"))?;
+    for redirects in 0..=MAX_REDIRECTS {
+        let response = fetch_url_once(&url).await?;
+        match response.status {
+            200..=299 => return Ok(response.body),
+            301 | 302 | 303 | 307 | 308 => {
+                if redirects == MAX_REDIRECTS {
+                    return Err("too many image URL redirects".into());
+                }
+                let location = response.location.ok_or("image URL redirected without a Location")?;
+                url = url.join(&location).map_err(|e| format!("image URL redirect is not valid: {e}"))?;
+                if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+                    return Err("image url must be a data: URL or http(s)".into());
+                }
+            }
+            code => return Err(format!("the server answered HTTP {code}")),
+        }
+    }
+    Err("too many image URL redirects".into())
+}
+
+/// Engine-native image encoding: fetch/preprocess each record here, ask the engine's vision tower
+/// for its span rows, and assemble the same SUBMIT image buffer as the Python encoder path. The
+/// records, row cap and request/encoder error split (`is_request_error`) stay those of `encode`.
+pub async fn encode_native(
+    engine: &crate::engine::EngineClient,
+    records: &[Value],
+    timeout: Duration,
+    max_rows: usize,
+) -> Result<Encoded, String> {
+    if records.len() > MAX_IMAGES {
+        return Err(format!("at most {MAX_IMAGES} images per request"));
+    }
+    let max_rows = max_rows.min(MAX_TOTAL_IMAGE_ROWS);
+    let t0 = Instant::now();
+    let fut = async {
+        let mut rows: Vec<u32> = Vec::with_capacity(records.len());
+        let mut hashes: Vec<u64> = Vec::with_capacity(records.len());
+        let mut blobs: Vec<Vec<u8>> = Vec::with_capacity(records.len());
+        let mut total = 0usize;
+        for record in records {
+            let raw = tokio::time::timeout(IMAGE_FETCH_TIMEOUT, fetch_image_record(record))
+                .await
+                .map_err(|_| "cannot read the image: the image fetch timed out".to_string())?
+                .map_err(|e| format!("cannot read the image: {e}"))?;
+            let digest = Sha256::digest(&raw);
+            let hash = u64::from_le_bytes(digest[..8].try_into().unwrap());
+            let prepared = tokio::task::spawn_blocking(move || crate::vision_preproc::prepare_image(&raw))
+                .await
+                .map_err(|e| format!("image preprocessing failed: {e}"))??;
+            let nrows = prepared.rows as usize;
+            if !(3..=MAX_IMAGE_ROWS).contains(&nrows) {
+                return Err("cannot read the image: bad image span".into());
+            }
+            total += nrows;
+            if total > max_rows {
+                return Err(too_many_rows(max_rows, total));
+            }
+            let (vit_h, vit_w, patches) = (prepared.vit_h, prepared.vit_w, prepared.patches);
+            let result = engine.encode_vision(vit_h, vit_w, patches).await?;
+            let expected = nrows * IMAGE_DIM * 2;
+            if result.rows as usize != nrows || result.data.len() != expected {
+                return Err(format!(
+                    "engine vision result: expected {nrows} rows ({expected} bytes), got {} rows ({} bytes)",
+                    result.rows,
+                    result.data.len()
+                ));
+            }
+            rows.push(nrows as u32);
+            hashes.push(hash);
+            blobs.push(result.data);
+        }
+        let table = span_table_len(rows.len());
+        let total_bytes = total * IMAGE_DIM * 2;
+        let mut data = vec![0u8; table + total_bytes];
+        let mut at = table;
+        for blob in blobs {
+            let end = at + blob.len();
+            data[at..end].copy_from_slice(&blob);
+            at = end;
+        }
+        debug_assert_eq!(at, data.len());
+        Ok::<_, String>((rows, hashes, data))
+    };
+    let (rows, hashes, data) =
+        tokio::time::timeout(timeout, fut).await.map_err(|_| "the image encoder timed out".to_string())??;
     Ok(Encoded { rows, hashes, data, ms: t0.elapsed().as_secs_f64() * 1e3 })
 }
 
@@ -550,5 +1134,87 @@ pub(crate) mod tests {
         let mut e4 = e.clone();
         e4.data[0] = 0xff;
         assert_eq!(row_fingerprints(&e4), f);
+    }
+
+    #[test]
+    fn image_urls_only_resolve_to_public_addresses() {
+        for ip in ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111", "2001:4860:4860::8888"] {
+            assert!(is_public_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "0.0.0.0",
+            "10.0.0.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "192.0.0.1",
+            "192.0.2.1",
+            "192.168.1.1",
+            "198.18.0.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "::ffff:127.0.0.1",
+            "fc00::1",
+            "fe80::1",
+            "fec0::1",
+            "ff02::1",
+            "2001:db8::1",
+            "2001:11::1",
+            "2001:20::1",
+            "100::1",
+            "2002:7f00:0001::1",
+            "64:ff9b::7f00:1",
+        ] {
+            assert!(!is_public_ip(ip.parse().unwrap()), "{ip}");
+        }
+        assert!(is_public_ip("2002:0808:0808::1".parse().unwrap()));
+        assert!(is_public_ip("64:ff9b::808:808".parse().unwrap()));
+    }
+
+    #[test]
+    fn data_urls_and_records_match_the_python_loader() {
+        assert_eq!(decode_data_url("data:image/png;base64,QUJD").unwrap(), b"ABC");
+        assert_eq!(decode_base64(" QU\nJD ").unwrap(), b"ABC");
+        assert!(decode_data_url("data:image/png,QUJD").unwrap_err().contains("Unsupported data URL encoding"));
+        assert!(decode_base64("QUJ").is_err());
+        // `data` wins over `url`; source.data beats source.url.
+        let rec = json!({"data": "QUJD", "url": "data:image/png;base64,REVG"});
+        assert_eq!(decode_image_record(&rec).unwrap(), b"ABC");
+        let rec = json!({"source": {"data": "QUJD", "url": "data:image/png;base64,REVG"}});
+        assert_eq!(decode_image_record(&rec).unwrap(), b"ABC");
+        let rec = json!({"source": {"url": "data:image/png;base64,REVG"}});
+        assert_eq!(decode_image_record(&rec).unwrap(), b"DEF");
+        assert!(decode_image_record(&json!({"url": "file:///etc/passwd"})).unwrap_err().contains("data: URL or http(s)"));
+    }
+
+    #[tokio::test]
+    async fn http_get_handles_fixed_and_chunked_bodies_and_the_cap() {
+        async fn exchange(reply: &'static [u8]) -> Result<HttpResponse, String> {
+            let (mut client, mut server) = tokio::io::duplex(4096);
+            let writer = tokio::spawn(async move {
+                server.write_all(reply).await.unwrap();
+                let _ = server.shutdown().await;
+                server
+            });
+            let r = http_get(&mut client, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await;
+            writer.await.unwrap();
+            r
+        }
+        let r = exchange(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nABC").await.unwrap();
+        assert_eq!((r.status, r.body.as_slice()), (200, b"ABC".as_slice()));
+        let r = exchange(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nABC\r\n2\r\nDE\r\n0\r\n\r\n").await.unwrap();
+        assert_eq!(r.body, b"ABCDE");
+        let r = exchange(b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 999999999\r\n\r\n").await.unwrap();
+        assert_eq!((r.status, r.location.as_deref()), (302, Some("/next")));
+        let e = match exchange(b"HTTP/1.1 200 OK\r\nContent-Length: 33554433\r\n\r\n").await {
+            Err(e) => e,
+            Ok(_) => panic!("a body over 32 MiB must be refused"),
+        };
+        assert_eq!(e, "image larger than 33554432 bytes");
     }
 }

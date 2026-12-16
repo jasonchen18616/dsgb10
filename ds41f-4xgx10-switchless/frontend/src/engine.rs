@@ -15,6 +15,7 @@ use tokio::sync::{mpsc, watch};
 pub enum Event {
     Tokens(Tokens),
     Done(Done),
+    Vision(crate::protocol::VisionResult),
 }
 
 struct Pending {
@@ -87,6 +88,31 @@ impl EngineClient {
             return Err("engine not connected".into());
         }
         Ok((req_id, rx))
+    }
+
+    /// Ask the engine's native vision encoder to turn one image's bf16 patches into its span rows.
+    /// This is the compatibility path while the SUBMIT still carries rows inline; the caller then
+    /// builds the same Encoded buffer as before.
+    pub async fn encode_vision(&self, n_vit_h: u32, n_vit_w: u32, patches: Vec<u16>) -> Result<crate::protocol::VisionResult, String> {
+        let req_id = self.inner.next_req.fetch_add(1, Ordering::Relaxed);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        {
+            let mut c = self.inner.conn.lock().unwrap();
+            let wtx = c.tx.clone().ok_or("engine not connected")?;
+            c.pending.insert(req_id, Pending { tx, n_top: 0 });
+            if wtx.send(Frame::VisionPrepare { id: req_id, n_vit_h, n_vit_w, patches }.encode()).is_err() {
+                c.pending.remove(&req_id);
+                return Err("engine not connected".into());
+            }
+        }
+        loop {
+            match rx.recv().await {
+                Some(Event::Vision(v)) => return if v.error.is_empty() { Ok(v) } else { Err(v.error) },
+                Some(Event::Done(d)) => return Err(if d.error.is_empty() { "engine connection lost".into() } else { d.error }),
+                Some(Event::Tokens(_)) => continue,
+                None => return Err("engine connection lost".into()),
+            }
+        }
     }
 
     pub fn cancel(&self, req_id: u64) {
@@ -201,6 +227,12 @@ async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String
                 let p = inner.conn.lock().unwrap().pending.remove(&d.req_id);
                 if let Some(p) = p {
                     let _ = p.tx.send(Event::Done(d));
+                }
+            }
+            Ok(Frame::VisionResult(v)) => {
+                let p = inner.conn.lock().unwrap().pending.remove(&v.id);
+                if let Some(p) = p {
+                    let _ = p.tx.send(Event::Vision(v));
                 }
             }
             Ok(f) => break Err(format!("unexpected frame from engine: {f:?}")),

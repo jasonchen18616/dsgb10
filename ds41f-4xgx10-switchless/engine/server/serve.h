@@ -48,5 +48,8 @@ struct ServeOptions {
 
 // Serves until SIGINT / SIGTERM, then stops the other ranks (kCmdStop). Rank 0 only.
 int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o);
+// Rank 0's native vision encoder (vision/vision.h), loaded before the session pool is sized.  A
+// missing/empty manifest leaves it off (image requests then fail at the native vision frame).
+void init_vision(const char* manifest_path);
 
 }  // namespace srv

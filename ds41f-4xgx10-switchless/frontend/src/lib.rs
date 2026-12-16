@@ -14,4 +14,5 @@ pub mod server;
 pub mod session;
 pub mod tokenizer;
 pub mod vision;
+pub mod vision_preproc;
 pub mod video;

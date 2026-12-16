@@ -16,10 +16,12 @@ enum MsgType : uint16_t {
   kSubmit = 0x02,   // SubmitHeader, uint32 stop_ids[n_stop_ids], uint32 prompt[n_prompt]
   kCancel = 0x03,   // Cancel
   kRelease = 0x04,  // Release
+  kVisionPrepare = 0x05,  // VisionPrepareHeader, bf16 patches [n_vit_h*n_vit_w][588]
   // rank 0 -> front-end
   kHelloEngine = 0x81,  // HelloEngine, char name[name_len]
   kTokens = 0x82,       // TokensHeader, uint32 ids[n], [float logprob[n]], [TopLogprob top[n * n_top]]
   kDone = 0x83,         // DoneHeader, char error[error_len]
+  kVisionResult = 0x84,  // VisionResultHeader, char error[error_len] | bf16 rows[rows][5120]
 };
 
 struct FrameHeader {
@@ -59,6 +61,18 @@ struct ImageSpan {
   uint64_t hash;  // of the image's bytes (logs)
 };
 constexpr int kImageDim = 5120;
+// Engine-native vision (mkvision): the front-end has already decoded the image with Pillow-compatible
+// rules and sends the fixed 588-wide bf16 patches.  The result carries the complete span rows back
+// in this first integration; a later protocol can replace them with a lease + digest.
+struct VisionPrepareHeader {
+  uint64_t id;
+  uint32_t n_vit_h, n_vit_w;
+  uint32_t n_patches, reserved;
+};
+struct VisionResultHeader {
+  uint64_t id;
+  uint32_t rows, status, error_len, reserved;  // status: 0 rows follow, 1 error text follows
+};
 constexpr uint32_t kMaxImages = 100;
 constexpr uint32_t kMaxImageRows = 1100;
 constexpr uint32_t kImageTokenId = 129264;

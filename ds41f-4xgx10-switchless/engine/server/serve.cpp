@@ -48,6 +48,8 @@
 #include "dspark/dspark.h"
 #include "server/serve.h"
 #include "server/copy.h"
+#include "vision/vision.h"
+#include "vision/vision_weights.h"
 
 #include <poll.h>
 #include <signal.h>
@@ -88,6 +90,7 @@ constexpr int kIoCpu = 12;
 
 std::atomic<bool> g_stop{false};
 bool g_prof = false;  // rank 0 opened nsys's capture range (--profile-from-req)
+std::unique_ptr<dsv::VisionEncoder> g_vision;
 void on_signal(int) { g_stop = true; }
 
 bool read_all(int fd, void* p, size_t n) {
@@ -172,7 +175,8 @@ struct Frame {
 
 class Io {
  public:
-  Io(const std::string& path, std::vector<char> hello) : path_(path), hello_(std::move(hello)) {
+  Io(const std::string& path, std::vector<char> hello, dsv::VisionEncoder* vision = nullptr)
+      : path_(path), hello_(std::move(hello)), vision_(vision) {
     lfd_ = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
@@ -315,6 +319,56 @@ class Io {
       e.release = true;
       e.session = x.session_id;
       push(std::move(e));
+    } else if (h.type == fe::kVisionPrepare) {
+      // Engine-native vision: patches -> span rows. This is the compatibility form (rows are returned
+      // to the front-end, which still puts them in the existing SUBMIT); the contract stays entirely
+      // inside dsgb10_rank and no Python/Torch process is involved.
+      fe::VisionResultHeader rh{};
+      std::vector<uint16_t> out;
+      std::string err;
+      fe::VisionPrepareHeader vh{};
+      if (p.size() < sizeof vh) return false;
+      std::memcpy(&vh, p.data(), sizeof vh);
+      const size_t np = (size_t)vh.n_vit_h * vh.n_vit_w;
+      if (vh.n_vit_h < 1 || vh.n_vit_w < 1 || vh.n_patches != np || vh.reserved != 0 ||
+          p.size() != sizeof vh + np * 588 * 2) return false;
+      rh.id = vh.id, rh.status = 1;
+      if (!vision_) {
+        err = "native vision is not configured";
+      } else {
+        const auto lay = dsv::VisionEncoder::layout((int)vh.n_vit_h, (int)vh.n_vit_w);
+        rh.rows = (uint32_t)lay.rows;
+        const size_t pbytes = np * 588 * 2, rbytes = (size_t)lay.rows * fe::kImageDim * 2;
+        __nv_bfloat16 *dp = nullptr, *dr = nullptr;
+        cudaStream_t vs = nullptr;
+        cudaError_t ce = cudaStreamCreateWithFlags(&vs, cudaStreamNonBlocking);
+        if (ce == cudaSuccess) ce = cudaMalloc((void**)&dp, pbytes);
+        if (ce == cudaSuccess) ce = cudaMalloc((void**)&dr, rbytes);
+        if (ce == cudaSuccess)
+          ce = cudaMemcpyAsync(dp, p.data() + sizeof vh, pbytes, cudaMemcpyHostToDevice, vs);
+        if (ce == cudaSuccess) {
+          if (!vision_->encode_patches(dp, (int)vh.n_vit_h, (int)vh.n_vit_w, dr, vs, &err)) {
+            if (err.empty()) err = "vision encode failed";
+            ce = cudaErrorInvalidValue;
+          }
+        }
+        if (ce == cudaSuccess) {
+          out.resize((size_t)lay.rows * fe::kImageDim);
+          ce = cudaMemcpyAsync(out.data(), dr, rbytes, cudaMemcpyDeviceToHost, vs);
+        }
+        if (ce == cudaSuccess) ce = cudaStreamSynchronize(vs);
+        if (ce != cudaSuccess && err.empty()) err = cudaGetErrorString(ce);
+        if (dp) cudaFree(dp);
+        if (dr) cudaFree(dr);
+        if (vs) cudaStreamDestroy(vs);
+        if (err.empty()) rh.status = 0;
+      }
+      rh.error_len = (uint32_t)err.size();
+      Frame rep(fe::kVisionResult);
+      rep.add(&rh);
+      if (rh.status == 0) rep.add(out.data(), out.size());
+      else rep.add(err.data(), err.size());
+      send(c, rep.take());
     }  // other types are skipped
     return true;
   }
@@ -359,6 +413,7 @@ class Io {
 
   std::string path_;
   std::vector<char> hello_;
+  dsv::VisionEncoder* vision_ = nullptr;
   int lfd_ = -1;
   std::atomic<bool> stop_{false};
   std::mutex mu_;
@@ -1750,7 +1805,7 @@ int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o
   const size_t budget = cap > room ? cap - room : 0;
   hi.max_sessions = (uint32_t)std::max<size_t>(1, budget / (64ull << 20));
   hi.name_len = (uint32_t)o.name.size();
-  Io io(o.socket, Frame(fe::kHelloEngine).add(&hi).add(o.name.data(), o.name.size()).take());
+  Io io(o.socket, Frame(fe::kHelloEngine).add(&hi).add(o.name.data(), o.name.size()).take(), g_vision.get());
   std::printf("serve: listening on %s (context %d, session store %.2f GiB, kept between requests %.2f GiB)\n",
               o.socket.c_str(), o.max_ctx, m.state_capacity() / 1073741824.0, budget / 1073741824.0);
   end_early();  // its line in the start log
@@ -1760,6 +1815,22 @@ int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o
   if (g_prof) CUDA_CHECK(cudaProfilerStop());
   std::printf("serve: stopped\n");
   return 0;
+}
+
+void init_vision(const char* manifest_path) {
+  if (!manifest_path || !*manifest_path || g_vision) return;
+  try {
+    auto vw = dsw::VisionWeights::load(manifest_path);
+    auto vision = std::make_unique<dsv::VisionEncoder>();
+    std::string verr;
+    dsv::Config vc;
+    if (!vision->init(vc, vw, &verr)) die("serve: native vision: %s", verr.c_str());
+    std::printf("serve: native vision loaded (%zu tensors, %.1f MB weights)\n", vw.size(),
+                (double)vw.data_bytes() / 1e6);
+    g_vision = std::move(vision);
+  } catch (const std::exception& e) {
+    die("serve: native vision weights %s: %s", manifest_path, e.what());
+  }
 }
 
 }  // namespace srv

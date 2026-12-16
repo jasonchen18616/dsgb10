@@ -58,7 +58,8 @@ pub struct ServerConfig {
     /// How long a request waits while the engine is down (the ring lent, or a restart) before it is
     /// answered 503 with Retry-After.
     pub hold: Duration,
-    /// vision: the image encoder's address (host:port); None: image input is refused as before
+    /// vision: the legacy vision encoder's address (host:port), still used for video decoding;
+    /// images themselves encode in the engine and do not require it
     pub vision_addr: Option<String>,
     /// vision: the most rows (image tokens) the images of one request may take together
     /// (--max-image-rows); memory on rank 0's box follows rows, not the number of images
@@ -692,7 +693,7 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
             return Err("only n = 1 is supported".into());
         }
     }
-    let mut messages = convert_messages(msgs, cfg.vision_addr.is_some())?;
+    let mut messages = convert_messages(msgs, true)?;
     messages.iter_mut().for_each(crate::encoding::neutralize_image_placeholder);
     // OpenAI chat's response_format is rendered by the encoder as a schema instruction on the
     // first system message. The Responses route synthesizes it from text.format; accepting the
@@ -1010,6 +1011,9 @@ impl Gen {
                         return None;
                     }
                 }
+                // Vision results belong to `EngineClient::encode_vision`'s pending request, not to
+                // a generation stream; no client of this receiver expects one.
+                EngineEvent::Vision(_) => {}
                 EngineEvent::Done(d) => {
                     self.done = true;
                     // the engine is done with it: its tokens leave the in-flight context now
@@ -1358,12 +1362,9 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
 /// the engine will reuse), because the engine does not persist span metadata across turns.
 async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::protocol::HelloEngine, received_at: Instant) -> Result<Gen, ApiError> {
     let bad = |msg: String| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
-    let Some(addr) = app.cfg.vision_addr.clone() else {
-        return Err(bad("image, audio and video input are not supported".into()));
-    };
     // Each URL fetch can take 20 s; allow a full 100-image request to finish encoding.
     let image_timeout = Duration::from_secs(90 + 20 * p.images.len().saturating_sub(1) as u64);
-    let enc = crate::vision::encode(&addr, &p.images, image_timeout, app.cfg.max_image_rows).await.map_err(|e| {
+    let enc = crate::vision::encode_native(&app.engine, &p.images, image_timeout, app.cfg.max_image_rows).await.map_err(|e| {
         if crate::vision::is_request_error(&e) { bad(e) } else { ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", e) }
     })?;
     let ids = {

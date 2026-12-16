@@ -694,6 +694,9 @@ int main(int argc, char** argv) {
   const std::string disk_base = disk_dir + "/rank" + std::to_string(a.rank) + disk_tag;
   if (a.mode == "serve") {
     if (a.spec) m.spec_graphs();
+    // Rank 0's native vision encoder: its weights + workspace are allocated before the session pool is
+    // offered, so the pool sizing sees the lower free/available memory (never allocate after ready).
+    if (a.rank == 0) srv::init_vision(getenv("DSGB10_VISION_WEIGHTS"));
     const double gib = 1073741824.0;
     // the store's disk tier first, as its staging is pinned host memory: each rank offers its directory's
     // free space less 32 GiB (its own file counted as free), at most --disk-gib; every rank takes the
