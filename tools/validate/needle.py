@@ -12,14 +12,39 @@ import time
 import urllib.request
 
 sys.dont_write_bytecode = True           # no tools/__pycache__ from importing client
-from client import URL, open_url, prose  # noqa: E402
 
 SECRET = "violet-harbor-7291"
 
 
+def _parse_args(argv: list[str]) -> tuple[str, int]:
+    pos: list[str] = []
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--url" and i + 1 < len(argv):
+            os.environ["API_URL"] = argv[i + 1]
+            i += 2
+        elif argv[i].startswith("--url="):
+            os.environ["API_URL"] = argv[i].split("=", 1)[1]
+            i += 1
+        elif argv[i] == "--model" and i + 1 < len(argv):
+            os.environ["MODEL"] = argv[i + 1]
+            i += 2
+        elif argv[i].startswith("--model="):
+            os.environ["MODEL"] = argv[i].split("=", 1)[1]
+            i += 1
+        else:
+            pos.append(argv[i])
+            i += 1
+    label = pos[0] if len(pos) > 0 else "needle"
+    size = int(pos[1]) if len(pos) > 1 else 248_000
+    return label, size
+
+
 def main() -> None:
-    label = sys.argv[1] if len(sys.argv) > 1 else "needle"
-    size = int(sys.argv[2]) if len(sys.argv) > 2 else 248_000
+    label, size = _parse_args(sys.argv[1:])
+    from client import open_url, prose  # noqa: E402
+    api_url = os.environ.get("API_URL", "http://127.0.0.1:" + os.environ.get("PORT", "8888")).rstrip("/")
+    url = api_url + "/v1/chat/completions"
     hay = prose(size, 777).split(". ")
     at = int(len(hay) * 0.6)
     hay.insert(at, f"Remember this: the secret passphrase is {SECRET}")
@@ -27,7 +52,7 @@ def main() -> None:
     body = {"model": os.environ.get("MODEL", "DeepSeek-V4.1-Flash-1214"), "max_tokens": 2048, "temperature": 0, "seed": 1234,
             "messages": [{"role": "user", "content": prompt}]}
     t0 = time.time()
-    req = urllib.request.Request(URL, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    req = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"})
     reply = json.load(open_url(req, 3600))
     content = reply["choices"][0]["message"].get("content") or ""
     ok = SECRET in content

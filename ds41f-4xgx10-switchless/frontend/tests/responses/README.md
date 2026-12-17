@@ -1,18 +1,21 @@
 # dsbg10 Responses API black-box tests
 
-Standalone client for the future `/v1/responses` endpoint. It uses only Python's
+Standalone client for the `/v1/responses` endpoint. It uses only Python's
 standard library (`urllib`) plus Pillow for the optional image probe; there is no
 OpenAI SDK dependency. It never starts, stops, or edits the service.
 
 ## Run
 
 ```powershell
-cd D:\ai\h618\responses_tests
+cd ds41f-4xgx10-switchless/frontend/tests/responses
 python responses_e2e.py
 python responses_e2e.py --stream-only --timeout 30
 python responses_e2e.py --select nonstream_text,tool_roundtrip
 python responses_e2e.py --include-optional
 python responses_e2e.py --list
+python responses_advanced.py --base-url http://127.0.0.1:19527/v1 --model YOUR_MODEL
+python responses_stream_advanced.py --base-url http://127.0.0.1:19527/v1 --model YOUR_MODEL
+python responses_reasoning_controls.py --base-url http://127.0.0.1:19527/v1 --model YOUR_MODEL
 ```
 
 Defaults: `--base-url http://127.0.0.1:9527/v1`, `--model

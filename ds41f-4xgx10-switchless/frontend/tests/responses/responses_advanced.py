@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Advanced black-box probes for dsbg10 /v1/responses beyond the basic e2e suite."""
 import json, time, urllib.request, urllib.error
-BASE = "http://127.0.0.1:9527/v1/responses"
-MODEL = "yuelan_qwen_opus_asr_gx_20260421"
+from probe_config import options
+BASE, MODEL = options()
 passed = failed = 0
 
 def call(payload, method="POST", url=BASE, expect=200):

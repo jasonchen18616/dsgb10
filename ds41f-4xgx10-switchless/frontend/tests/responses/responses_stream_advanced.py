@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import json, urllib.request, urllib.error
-URL="http://127.0.0.1:9527/v1/responses"; MODEL="yuelan_qwen_opus_asr_gx_20260421"
+from probe_config import options
+URL, MODEL = options()
 def stream(payload):
     req=urllib.request.Request(URL,data=json.dumps(payload).encode(),headers={"Content-Type":"application/json"})
     try:
@@ -44,4 +45,8 @@ for n in ("response.output_item.added","response.custom_tool_call_input.delta","
     assert n in names,n
 item=next(x for x in r["output"] if x.get("type")=="custom_tool_call")
 assert item["name"]=="freeform_note" and "STREAM-77" in item["input"],item
+pieces = [p for name, p in ev if name == 'response.custom_tool_call_input.delta']
+assert all(p['item_id'] == item['id'] for p in pieces)
+assert ''.join(p['delta'] for p in pieces) == item['input']
+assert [p['input'] for name, p in ev if name == 'response.custom_tool_call_input.done'] == [item['input']]
 print("PASS custom_tool_stream",item["input"])

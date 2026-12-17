@@ -45,16 +45,18 @@ fi
 : "${API_KEY_FILE:=none}"           # none = unauthenticated LAN serving; or path to a mode-600 key file
 : "${LISTEN_ADDRS:=auto}"           # auto = loopback + all local non-docker IPv4 addresses, or space-separated list
 : "${MAX_CTX:=1048576}"
-: "${SLOTS:=16}"
-: "${BIG_SLOTS:=16}"
+: "${SLOTS:=12}"
+: "${BIG_SLOTS:=$SLOTS}"
 : "${ENCODING:=1214}"               # 1214 = DeepSeek-V4.1-Flash-1214 tokenize_prompt (prompt-injection safe)
 : "${PREDICTION:=1}"                # 1 = accept OpenAI `prediction` copy-draft field
 : "${THINKING:=0}"                  # 0 = off unless requested; 1 = on by default
 : "${TABLE_SESSIONS:=512}"          # frontend prefix-reuse table session cap (--table-sessions)
 : "${TABLE_TOKENS:=16777216}"       # frontend prefix-reuse table aggregate token cap (--table-tokens)
 
-# --- Vision & video side-encoder (rank 0, ~1 GB GPU) ------------------------------------------------------------------
-: "${VISION:=1}"                    # 1 = enable image & video input via tools/vision/vision_encoder.py
+# --- Native image encoder and optional legacy video sidecar -----------------------------------------------------------
+: "${DSGB10_VISION_WEIGHTS:=}"       # rank-0 manifest; independent of the video sidecar
+: "${DSGB10_VISION_CACHE_DIR:=}"     # opt-in private storage outside the repository
+: "${VISION:=1}"                    # 1 = run the legacy video sidecar (not needed for native images)
 : "${VISION_PORT:=18950}"           # localhost-only TCP port for the vision side-encoder
 : "${VISION_MAX_IMAGES:=100}"       # max images/frames per request (up to 100)
 : "${VISION_MAX_ROWS:=55000}"       # max image tokens per request
@@ -67,6 +69,12 @@ fi
 : "${GSAMPLE:=2}"
 : "${GCOUPLE:=0}"
 : "${CF_MLP_FILE:=~/cfmlp_cml.bin}"
+: "${PREFILL_ROWS:=12288}"           # idle window, not the size of a typical warm turn
+: "${RING_CAP_BYTES:=16777216}"
+: "${SESSION_MARGIN_GIB:=3.25}"       # device and available-host headroom after Engram
+: "${WEAVE_ROWS:=2048}"              # prefill window with active decoders
+: "${WEAVE_MS:=76}"                  # 0 disables interleaving
+: "${DSGB10_SSE_PACE_MS:=0}"         # agent clients: immediate delivery by default
 : "${ENGINE_EXTRA_ARGS:=}"
 : "${FRONT_EXTRA_ARGS:=}"
 

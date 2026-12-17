@@ -2,12 +2,20 @@
 """Validate OpenAI HTTP & SSE output logprobs and top_logprobs on pico-dgx-ds4."""
 import json
 import math
+import os
 import sys
 import urllib.error
 import urllib.request
 
-URL = (sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8888").rstrip("/")
-MODEL = "DeepSeek-V4.1-Flash-1214"
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from client import _api_key  # noqa: E402
+
+URL = (sys.argv[1] if len(sys.argv) > 1 else os.environ.get("API_URL", "http://127.0.0.1:8888")).rstrip("/")
+MODEL = os.environ.get("MODEL", "DeepSeek-V4.1-Flash-1214")
+HEADERS = {"Content-Type": "application/json"}
+if _api_key():
+    HEADERS["Authorization"] = "Bearer " + _api_key()
 PROMPT = "Count from one to five in words, separated by commas."
 
 
@@ -15,7 +23,7 @@ def post(body):
     req = urllib.request.Request(
         f"{URL}/v1/chat/completions",
         json.dumps(body).encode(),
-        {"Content-Type": "application/json"},
+        HEADERS,
     )
     with urllib.request.urlopen(req, timeout=60) as r:
         return json.load(r)
@@ -25,7 +33,7 @@ def post_stream(body):
     req = urllib.request.Request(
         f"{URL}/v1/chat/completions",
         json.dumps(body).encode(),
-        {"Content-Type": "application/json"},
+        HEADERS,
     )
     text = []
     lps = []

@@ -10,6 +10,7 @@ Checks all 4 ranks (local + workers from scripts/local.sh) for:
   - InfiniBand/RoCE link state, rate, and hw error counters
   - Clock skew across nodes
   - Weight/Engram file extent fragmentation (read-only filefrag)
+  - Switchless ring PCI domain and path MTU consistency (opt-in --check-ring)
 """
 import argparse
 import concurrent.futures as cf
@@ -147,7 +148,6 @@ if shutil.which("filefrag"):
             except Exception:
                 pass
 out["extents"] = extents
-print(json.dumps(out))
 """
 
 
@@ -163,23 +163,124 @@ def parse_workers():
     return workers
 
 
-def probe_node(host):
+def probe_node(host, extra=""):
+    probe = NODE_PROBE + extra + "\nout['ts_end'] = time.time()\nprint(json.dumps(out))\n"
     t0 = time.time()
-    if host == "local":
-        r = subprocess.run([sys.executable, "-c", NODE_PROBE], capture_output=True, text=True, timeout=20)
-    else:
-        r = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, "python3", "-"],
-            input=NODE_PROBE, capture_output=True, text=True, timeout=25,
-        )
+    try:
+        if host == "local":
+            r = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=20)
+        else:
+            r = subprocess.run(
+                ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, "python3", "-"],
+                input=probe, capture_output=True, text=True, timeout=25,
+            )
+    except subprocess.TimeoutExpired as exc:
+        return {"target": host, "ok": False, "error": f"timed out after {exc.timeout}s"}
     t1 = time.time()
     if r.returncode != 0:
         return {"target": host, "ok": False, "error": r.stderr.strip() or f"rc={r.returncode}"}
-    data = json.loads(r.stdout)
+    try:
+        data = json.loads(r.stdout)
+    except json.JSONDecodeError as exc:
+        return {"target": host, "ok": False, "error": f"invalid probe JSON: {exc}"}
     data["target"] = host
     data["ok"] = True
-    data["clock_offset_s"] = round(data["ts"] - 0.5 * (t0 + t1), 3)
+    ts_start = data["ts"]
+    ts_end = data.pop("ts_end", ts_start)
+    # Compare remote midpoint against host midpoint so asymmetric probe duration cancels out.
+    data["clock_offset_s"] = round(0.5 * (ts_start + ts_end) - 0.5 * (t0 + t1), 3)
     return data
+
+
+def check_link(left, right):
+    """Compare PCI domains locally, MTUs across each cable and within each end."""
+    checks = {"pci": [], "peer_mtu": [], "rail_mtu": []}
+
+    def record(group, where, status, detail):
+        checks[group].append({"where": where, "status": status, "detail": detail})
+
+    def compare_mtu(group, where, a, b):
+        for field in ("net_mtu", "active_mtu"):
+            x, y = a.get(field), b.get(field)
+            if x is None or y is None:
+                record(group, where, "UNKNOWN", f"{field} unavailable")
+            elif x != y:
+                record(group, where, "WARN", f"{field} {x} vs {y}")
+
+    for side, (a, b) in (("NEXT", left), ("PREV", right)):
+        if a.get("dev") and a["dev"] == b.get("dev"):
+            record("pci", side, "WARN", f"same RDMA device ({a['dev']})")
+        elif not a.get("domain") or not b.get("domain"):
+            record("pci", side, "UNKNOWN", "PCI domain unavailable")
+        elif a["domain"] == b["domain"]:
+            record("pci", side, "WARN", f"same PCI domain ({a['domain']})")
+        compare_mtu("rail_mtu", side, a, b)
+    for i, (a, b) in enumerate(zip(left, right)):
+        compare_mtu("peer_mtu", f"path {i}", a, b)
+
+    def status(findings):
+        if any(f["status"] == "WARN" for f in findings):
+            return "WARN"
+        return "UNKNOWN" if findings else "PASS"
+
+    return {key: {"status": status(items), "findings": items} for key, items in checks.items()}
+
+
+def ring_report(results, warnings):
+    results = results + [{}] * (4 - len(results))
+    links = []
+    for rank in range(4):
+        peer = (rank + 1) % 4
+        left = results[rank].get("ring", {}).get("NEXT", [{}, {}])
+        right = results[peer].get("ring", {}).get("PREV", [{}, {}])
+        checks = check_link(left, right)
+        links.append({"src": rank, "dst": peer, **checks})
+        for name, check in checks.items():
+            if check["status"] == "WARN":
+                details = ", ".join(f["where"] + " " + f["detail"] for f in check["findings"]
+                                    if f["status"] == "WARN")
+                warnings.append(f"Ring {rank}->{peer} {name}: {details}")
+    return links
+
+
+def print_ring(links, results):
+    print("Switchless ring (advisory, NEXT -> PREV)")
+    print("  Link     PCI       peer MTU  rail MTU")
+    for link in links:
+        print(f"  {link['src']} -> {link['dst']}   {link['pci']['status']:9s} "
+              f"{link['peer_mtu']['status']:9s} {link['rail_mtu']['status']}")
+    missing = sorted({f["detail"] for link in links for k in ("pci", "peer_mtu", "rail_mtu")
+                      for f in link[k]["findings"] if f["status"] == "UNKNOWN"})
+    if missing:
+        print("  UNKNOWN: " + ", ".join(missing) + " (see --json for endpoints)")
+    for i, node in enumerate(results):
+        if "error" in node.get("ring", {}):
+            print(f"  Rank {i} UNKNOWN: {node['ring']['error']}")
+
+
+def ring_probes(nodes, fleet):
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import ring_probe
+
+    if len(nodes) != 4 or len(set(nodes)) != 4:
+        err = "need 3 distinct workers (WORKER, WORKER2, WORKER3) in scripts/local.sh in ring order"
+        return [f'out["ring"] = {{"error": {err!r}}}'] * len(nodes)
+    source = Path(ring_probe.__file__).read_text()
+    probes = []
+    for rank in range(4):
+        try:
+            paths = ring_probe.fleet_paths(fleet, rank) if fleet else None
+        except OSError as exc:
+            reason = exc.strerror or type(exc).__name__
+            probes.append(f'out["ring"] = {{"error": {f"cannot read supplied fleet ({reason})"!r}}}')
+            continue
+        except ValueError as exc:
+            probes.append(f'out["ring"] = {{"error": {f"invalid supplied fleet ({exc})"!r}}}')
+            continue
+        probes.append(source + f"\nout['ring'] = probe_ring({rank}, {paths!r})")
+    return probes
 
 
 def main():
@@ -187,11 +288,17 @@ def main():
     ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     ap.add_argument("--min-avail-gib", type=float, default=3.0, help="Minimum MemAvailable GiB per rank")
     ap.add_argument("--max-skew-s", type=float, default=1.0, help="Maximum clock skew across ranks (s)")
+    ap.add_argument("--check-ring", action="store_true", help="Compare switchless PCI domains and path MTUs")
+    ap.add_argument("--ring-fleet", type=Path, metavar="FILE",
+                    help="Check a shared fleet file on rank 0 instead of each running rank's installed file")
     args = ap.parse_args()
+    if args.ring_fleet and not args.check_ring:
+        ap.error("--ring-fleet requires --check-ring")
 
     nodes = ["local"] + parse_workers()
+    extras = ring_probes(nodes, args.ring_fleet) if args.check_ring else [""] * len(nodes)
     with cf.ThreadPoolExecutor(max_workers=len(nodes)) as ex:
-        results = list(ex.map(probe_node, nodes))
+        results = list(ex.map(probe_node, nodes, extras))
 
     issues = []
     warnings = []
@@ -254,6 +361,8 @@ def main():
         "nodes": results,
     }
 
+    if args.check_ring:
+        report["ring"] = ring_report(results, warnings)
     if args.json:
         print(json.dumps(report, indent=2))
     else:
@@ -274,6 +383,8 @@ def main():
                 f"page={r['page_size']//1024}K | gpu={gpu.get('temp_c','?')}C {gpu.get('gfx_mhz','?')}MHz | "
                 f"roce={active_roce} up | bin={exe_short} env={env_short}"
             )
+        if args.check_ring:
+            print_ring(report["ring"], results)
         if warnings:
             print("WARNINGS:")
             for w in warnings:

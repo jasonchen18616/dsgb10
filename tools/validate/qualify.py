@@ -56,6 +56,13 @@ BASELINE_CASES = [
 ]
 
 
+def _auth_headers():
+    sys.path.insert(0, str(ROOT / "tools/validate"))
+    import client
+    key = client._api_key()
+    return {"Authorization": f"Bearer {key}"} if key else {}
+
+
 def query_case(url, model, case):
     body = {
         "model": model,
@@ -66,10 +73,11 @@ def query_case(url, model, case):
         "seed": case["seed"],
         "chat_template_kwargs": {"enable_thinking": False},
     }
+    headers = {"Content-Type": "application/json", **_auth_headers()}
     req = urllib.request.Request(
         f"{url}/v1/chat/completions",
         json.dumps(body).encode(),
-        {"Content-Type": "application/json"},
+        headers,
     )
     with urllib.request.urlopen(req, timeout=180) as r:
         resp = json.load(r)
@@ -85,9 +93,9 @@ def query_case(url, model, case):
     }
 
 
-def run_cmd(name, cmd):
+def run_cmd(name, cmd, env=None):
     t0 = time.perf_counter()
-    r = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)
+    r = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, env=env)
     dt = time.perf_counter() - t0
     ok = r.returncode == 0
     print(f"[{'PASS' if ok else 'FAIL'}] {name:24s} ({dt:5.1f}s)", flush=True)
@@ -148,17 +156,20 @@ def main():
             print(f"  MISMATCH {m['id']}: exp={m['expected'][:12]} got={m['got'][:12]}", flush=True)
         gates.append({"name": "v4-baseline-hashes", "ok": ok, "seconds": round(dt, 2), "mismatches": mismatches})
 
-    gates.append(run_cmd("toolcheck", [sys.executable, "tools/validate/toolcheck.py", url]))
-    gates.append(run_cmd("anthropiccheck", [sys.executable, "tools/validate/anthropiccheck.py", url]))
-    gates.append(run_cmd("logprobs", [sys.executable, "tools/validate/logprobs.py", url]))
+    gate_env = {**os.environ, "API_URL": url, "MODEL": args.model}
+    gate_env.pop("PORT", None)
+
+    gates.append(run_cmd("toolcheck", [sys.executable, "tools/validate/toolcheck.py", url], env=gate_env))
+    gates.append(run_cmd("anthropiccheck", [sys.executable, "tools/validate/anthropiccheck.py", url], env=gate_env))
+    gates.append(run_cmd("logprobs", [sys.executable, "tools/validate/logprobs.py", url], env=gate_env))
 
     if args.profile in ("numerical", "release"):
-        gates.append(run_cmd("validate", [sys.executable, "tools/validate/validate.py", url, "--model", args.model]))
-        gates.append(run_cmd("prompt_reuse", [sys.executable, "tools/validate/prompt_reuse.py"]))
-        gates.append(run_cmd("prefix_fanout", [sys.executable, "tools/validate/prefix_fanout.py", "--url", url, "--levels", "1", "--fanout", "2", "--system-tokens", "2000", "--max-tokens", "32"]))
+        gates.append(run_cmd("validate", [sys.executable, "tools/validate/validate.py", url, "--model", args.model], env=gate_env))
+        gates.append(run_cmd("prompt_reuse", [sys.executable, "tools/validate/prompt_reuse.py"], env=gate_env))
+        gates.append(run_cmd("prefix_fanout", [sys.executable, "tools/validate/prefix_fanout.py", "--url", url, "--model", args.model, "--levels", "1", "--fanout", "2", "--system-tokens", "2000", "--max-tokens", "32"], env=gate_env))
 
     if args.profile == "release":
-        gates.append(run_cmd("needle", [sys.executable, "tools/validate/needle.py", "--url", url]))
+        gates.append(run_cmd("needle", [sys.executable, "tools/validate/needle.py", "--url", url, "--model", args.model], env=gate_env))
 
     all_ok = all(g["ok"] for g in gates)
     receipt_dir = ROOT / "logs"

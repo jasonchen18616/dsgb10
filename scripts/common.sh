@@ -17,6 +17,8 @@ load_config() {
     DERISKED HF_REPO HF_REVISION MODEL_NAME CHECKPOINT_DIR WEIGHTS_SUBDIR FLEET_FILE
     PORT API_KEY_FILE LISTEN_ADDRS MAX_CTX SLOTS BIG_SLOTS ENCODING PREDICTION THINKING
     TABLE_SESSIONS TABLE_TOKENS VISION VISION_PORT VISION_MAX_IMAGES VISION_MAX_ROWS VISION_PYTHON
+    DSGB10_VISION_WEIGHTS DSGB10_VISION_CACHE_DIR DSGB10_SSE_PACE_MS
+    SESSION_MARGIN_GIB PREFILL_ROWS RING_CAP_BYTES WEAVE_ROWS WEAVE_MS
     OEA END_EARLY COPY_DRAFTS GSAMPLE GCOUPLE CF_MLP_FILE ENGINE_EXTRA_ARGS FRONT_EXTRA_ARGS
     DRY_RUN REBUILD AUTO_DOWNLOAD FORCE_PREPARE SKIP_SMOKE LOG_KEEP LOG_ARCHIVE_DIR
   )
@@ -370,6 +372,20 @@ build_service_env() {
   addrs=$(detect_listen_addrs)
 
   local eargs="--max-ctx $MAX_CTX --slots $SLOTS --big-slots $BIG_SLOTS"
+  # Rank arguments are also transported by SSH. Refuse shell metacharacters in the new options.
+  local knob
+  for knob in PREFILL_ROWS RING_CAP_BYTES WEAVE_ROWS WEAVE_MS DSGB10_SSE_PACE_MS; do
+    [[ ${!knob} =~ ^[0-9]+$ ]] || fail E_CONFIG "$knob must be a non-negative integer"
+  done
+  [[ $SESSION_MARGIN_GIB =~ ^[0-9]+([.][0-9]+)?$ ]] || fail E_CONFIG 'bad SESSION_MARGIN_GIB'
+  eargs+=" --prefill-rows $PREFILL_ROWS --ring-cap $RING_CAP_BYTES --session-margin-gib $SESSION_MARGIN_GIB"
+  eargs+=" --weave-rows $WEAVE_ROWS --weave-ms $WEAVE_MS"
+  for knob in DSGB10_VISION_WEIGHTS DSGB10_VISION_CACHE_DIR; do
+    [[ -n ${!knob} ]] || continue
+    [[ ${!knob} =~ ^/[a-zA-Z0-9_.+/-]+$ ]] || fail E_CONFIG "$knob requires an absolute path without spaces or shell metacharacters"
+    eargs+=" --setenv $knob=${!knob}"
+  done
+  export DSGB10_SSE_PACE_MS
   eargs+=" --setenv DSGB10_BUDGET=1"
   if [[ "$OEA" != off && -n "$OEA" ]]; then
     eargs+=" --setenv DSGB10_OEA=$OEA"

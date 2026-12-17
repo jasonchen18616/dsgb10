@@ -13,12 +13,16 @@ import urllib.error
 import urllib.request
 
 sys.dont_write_bytecode = True           # no tools/__pycache__ from importing client
-from client import API_URL, open_url  # noqa: E402
+if len(sys.argv) > 1 and sys.argv[1].startswith(("http://", "https://")):
+    os.environ["API_URL"] = sys.argv[1]
+from client import API_URL, _api_key, open_url  # noqa: E402
 
 MESSAGES = API_URL + "/v1/messages"
 COUNT = MESSAGES + "/count_tokens"
 MODEL = os.environ.get("MODEL", "DeepSeek-V4.1-Flash-1214")
 HEADERS = {"Content-Type": "application/json", "anthropic-version": "2023-06-01"}
+if _api_key():
+    HEADERS["Authorization"] = "Bearer " + _api_key()
 TOOLS = [{"name": "add_tags", "description": "Attach tags to a document.",
           "input_schema": {"type": "object", "required": ["doc_id", "tags"],
                            "properties": {"doc_id": {"type": "integer"},

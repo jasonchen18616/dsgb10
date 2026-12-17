@@ -291,11 +291,24 @@ def main():
     check(o["finish"] == "stop" and o["usage"] and o["usage"]["completion_tokens_details"]["reasoning_tokens"] > 0, "stream usage with reasoning tokens")
     check(ev[-1] == "[DONE]" and ev[0]["choices"][0]["delta"].get("role") == "assistant", "stream starts with the role and ends with [DONE]")
 
+    ev = stream({"messages": hi, "logprobs": True})
+    lp = [token for e in ev if isinstance(e, dict) for ch in e.get("choices", [])
+          for token in (ch.get("logprobs") or {}).get("content", [])]
+    check(b"".join(bytes(t["bytes"]) for t in lp) == b"Mock reply to: Hello there",
+          "stream logprobs cover content exactly once in output order")
+
     # an agent turn: tool call, then the tool result, reusing the prefix
     msgs = [SYSTEM, {"role": "user", "content": 'Please read it. MOCK_TOOL read {"path": "notes.txt"}'}]
     body = {"messages": msgs, "tools": TOOLS, "stream_options": {"include_usage": True}, "chat_template_kwargs": {"thinking": True}}
     before = metrics()
-    o = collect(stream(body))
+    ev = stream(body)
+    chunks = [tc for e in ev if isinstance(e, dict) for ch in e.get("choices", [])
+              for tc in ch["delta"].get("tool_calls", [])]
+    check(len(chunks) >= 3 and chunks[0].get("id") and chunks[0].get("type") == "function"
+          and chunks[0]["function"] == {"name": "read", "arguments": ""}
+          and all(tc["index"] == 0 and "id" not in tc and set(tc["function"]) == {"arguments"} for tc in chunks[1:]),
+          "tool name and id sent once, followed by indexed argument fragments")
+    o = collect(ev)
     call = o["calls"].get(0)
     check(o["finish"] == "tool_calls" and call and call["name"] == "read" and json.loads(call["arguments"]) == {"path": "notes.txt"},
           "streamed tool call with finish_reason tool_calls")
@@ -312,6 +325,14 @@ def main():
     cached = o2["usage"]["prompt_tokens_details"]["cached_tokens"]
     check(first_total - 1 <= cached < o2["usage"]["prompt_tokens"], f"tool-result turn reuses the whole previous turn (cached {cached} of {o2['usage']['prompt_tokens']}, previous turn {first_total})")
     check_metrics(before, o2["usage"], "tool result", all_tokens_visible=True)
+
+    s, b = request("POST", "/v1/chat/completions", body)
+    check(s == 200 and b["choices"][0]["finish_reason"] == "tool_calls"
+          and b["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] == call["arguments"],
+          "non-streaming tool arguments match reassembled streaming fragments")
+    cut = collect(stream(dict(body, stop="notes.txt")))
+    check(cut["finish"] == "length" and 0 in cut["calls"] and not cut["calls"][0]["arguments"].endswith("}"),
+          "a stop inside an argument cannot complete the streamed tool call")
 
     # stop strings, max_tokens, loop guard
     before = metrics()
@@ -356,6 +377,12 @@ def main():
                 "request_prefill_seconds_sum", "time_to_first_token_seconds_sum")
     check(all(after[name] == before[name] for name in complete),
           "an abandoned stream leaves completed request counters unchanged")
+    # A cold prefill takes about 10 s at the default mock speed. No generated token is
+    # available during the 5 s wait, so cancellation cannot depend on sending a delta.
+    ev = stream({"messages": [{"role": "user", "content": uuid4().hex + " word" * 200000}]}, read_events=1)
+    check(ev[0].get("choices", [{}])[0].get("delta", {}).get("role") == "assistant", "disconnect during prefill after the role")
+    wait_for_metrics(lambda m: m["requests_running"] == m["context_tokens"] == 0,
+                     "a stream abandoned during prefill to release its gate pass and context")
     s, b = request("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "still alive?"}]})
     check(s == 200 and b["choices"][0]["message"]["content"] == "Mock reply to: still alive?", "server answers after a disconnect")
 

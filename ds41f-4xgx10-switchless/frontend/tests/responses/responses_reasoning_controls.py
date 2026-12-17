@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import json, urllib.request, urllib.error
-URL="http://127.0.0.1:9527/v1/responses"; MODEL="yuelan_qwen_opus_asr_gx_20260421"
+from probe_config import options
+URL, MODEL = options()
 passed=failed=0
 def call(payload):
     req=urllib.request.Request(URL,data=json.dumps(payload).encode(),headers={"Content-Type":"application/json"})

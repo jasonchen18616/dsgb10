@@ -10,6 +10,8 @@ import sys
 import urllib.request
 
 sys.dont_write_bytecode = True           # no tools/__pycache__ from importing client
+if len(sys.argv) > 1 and sys.argv[1].startswith(("http://", "https://")):
+    os.environ["API_URL"] = sys.argv[1]
 from client import URL, open_url  # noqa: E402
 TOOLS = [{"type": "function", "function": {
     "name": "add_tags", "description": "Attach tags to a document.",

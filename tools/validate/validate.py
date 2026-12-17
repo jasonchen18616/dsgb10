@@ -17,6 +17,8 @@ import time
 import urllib.request
 import zlib
 
+import client  # noqa: F401  (installs API_KEY / API_KEY_FILE Authorization header on urlopen)
+
 args = sys.argv[1:]
 
 
