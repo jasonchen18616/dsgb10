@@ -1,5 +1,11 @@
 # Vision input (image_url / image parts)
 
+> **Current image path (2026-12-16):** images are now encoded inside `dsgb10_rank` with the native
+> CUDA ViT/aligner and a lease-based protocol; the PyTorch sidecar (`--vision-addr`) is no longer
+> used for images. See [native-vision.md](native-vision.md) for the current architecture, limits,
+> caches and verification. This page is kept for the original sidecar design and for the legacy
+> video-frame path.
+
 DeepSeek-V4.1-Flash-1017 ships a vision tower (`vision.*`, `aligner.*`, `image_start/newline/end`, 259 tensors,
 ~0.4B parameters) and per-layer image routing biases (`ffn.gate.bias_vl`). This build serves it with no change to
 the text path: text requests run the same code, the same kernels and the same memory as before.

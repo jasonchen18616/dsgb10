@@ -2,6 +2,12 @@
 
 One configuration of [dsgx10](../README.md). It was developed as **dsgb10**, and that name stays on its binaries (`dsgb10_rank`), on its files on the boxes (`/data/dsgb10`, `~/dsgb10`) and on the service. Commands below run from this directory.
 
+**Native vision (2026-12-16):** image input now runs inside `dsgb10_rank` (CUDA ViT + aligner), with
+Rust pre-processing and a lease-based transfer; no PyTorch/Docker sidecar is needed for images.
+See [docs/native-vision.md](docs/native-vision.md) for the architecture, protocol, limits, caches and
+verification. The earlier sidecar design is still in [docs/vision.md](docs/vision.md) for history
+(video is the remaining legacy path).
+
 A from-scratch inference engine for **DeepSeek-V4.1-Flash** on **four GB10 boxes**
 (rank 0, ranks 1, 2, 3) cabled in a switchless ConnectX-7 ring. It is specialised to that
 one model and that one fleet, and it aims at prefill and single-stream decode speed for agentic use.
