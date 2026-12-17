@@ -126,22 +126,24 @@ epilogues that apply bias / BF16 rounding / residual / SwiGLU / GELU at the torc
   A 43-image tool-resend measured encoder `12683 ms -> 1602 ms` and TTFT `39.183 s -> 0.132 s`
   (`351197` cached ids; rank0 sent `0 of 43 spans`). Same image twice: `72 ms -> 11 ms`.
 
-## Limits (unchanged from the prior deployment)
+## Limits (current deployment)
 
 | limit | deployed value |
 |---|---:|
 | images per request | 100 (101 -> 400) |
 | rows per request (`--max-image-rows`) | 55,000 |
-| rows in flight (`--max-image-rows-in-flight`) | 55,000 |
+| rows in flight (`--max-image-rows-in-flight`) | 110,000 (two full requests; raised from 55,000 on 2026-12-17) |
 | max rows per image | 1,100 |
 | HTTP request body | 64 MiB by default (413 above) |
 | engine rows cache | 55,000 rows |
 | dsfront patches cache | 512 MiB / 4,096 entries |
 
-`rows_estimate(n, max_rows) = min(n*1100, max_rows)`. With 100 images it reserves all 55,000
-in-flight rows before encoding, so another image request arriving concurrently gets 429 with
-`Retry-After: 5`; the gate is not a queue. Large tool-image histories (e.g. 1280x720 screenshots
-~614 rows each) may exceed 55,000 rows at 100 images and get a clear 400. No silent truncation.
+`rows_estimate(n, max_rows) = min(n*1100, max_rows)`. A request reserves its estimate before
+encoding and shrinks it to the actual rows afterwards. With 110,000 in flight, two full-size
+100-image requests can coexist; a third request arriving while those estimates are held gets 429
+with `Retry-After: 5` (the gate is not a queue). Large tool-image histories (e.g. 1280x720
+screenshots ~614 rows each) may exceed 55,000 rows at 100 images and get a clear 400. No silent
+truncation.
 A request body of 100 big screenshots, base64-encoded, is close to the 64 MiB default body limit.
 
 ## Verification (GB10, .189, 1214 checkpoint)
@@ -193,7 +195,7 @@ cd ../frontend && cargo build --release
 # 3. Start: pass the manifest to the engine on rank 0 (service settings use --setenv)
 #    Engine args include: --setenv DSGB10_VISION_WEIGHTS=/home/jason/dsgb10/vision/vision_weights.manifest
 #    The dsfront image path no longer requires --vision-addr.
-#    Keep the deployed limits (e.g. --max-image-rows 55000 --max-image-rows-in-flight 55000).
+#    Keep the deployed limits (e.g. --max-image-rows 55000 --max-image-rows-in-flight 110000).
 ```
 
 Checks:
