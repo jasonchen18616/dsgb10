@@ -70,7 +70,7 @@ __device__ __forceinline__ float chunk_sum(const float* chunks, int nchunks, int
 
 // kMixes: chunks [nchunks][R][25] (this rank's hc_project of its copy) are summed in chunk order and sent
 // along; pre, post and comb are outputs. Otherwise they are inputs.
-template <bool kF32, bool kMixes, int RB>
+template <bool kF32, bool kMixes, int RB, bool kEarlyRes = false>
 __global__ void __launch_bounds__((ArShape<kF32, RB>::kThreads))
     k_allreduce_hc(comm::DevChannel ch, const uint8_t* part, int R, const float* chunks, int nchunks,
                    const float* scale, const float* base, const uint16_t* res, float* pre, float* post, float* comb,
@@ -98,14 +98,30 @@ __global__ void __launch_bounds__((ArShape<kF32, RB>::kThreads))
   // the stream's four copies at this item (and the mixes, when they are inputs) while the contributions travel
   Vec xin[kHc];
   float po[kHc], pr[kHc], cb[kHc * kHc];
+  float acc[kHc][N];
   if (item) {
 #pragma unroll
     for (int c = 0; c < kHc; ++c) xin[c] = *reinterpret_cast<const Vec*>(res + (size_t)r * kHcDim + (size_t)c * kDim + d0);
-    if (!kMixes) {
+    if constexpr (!kMixes) {
 #pragma unroll
       for (int j = 0; j < kHc; ++j) po[j] = post[r * kHc + j], pr[j] = yraw ? pre[r * kHc + j] : 0.f;
 #pragma unroll
       for (int j = 0; j < kHc * kHc; ++j) cb[j] = comb[r * kHc * kHc + j];
+      if constexpr (kEarlyRes) {
+#pragma unroll
+        for (int j = 0; j < N; ++j) {
+          float x[kHc];
+#pragma unroll
+          for (int c = 0; c < kHc; ++c) x[c] = bf2f(reinterpret_cast<const uint16_t*>(&xin[c])[j]);
+#pragma unroll
+          for (int c = 0; c < kHc; ++c) {
+            float a = __fadd_rn(__fmul_rn(cb[c], x[0]), __fmul_rn(cb[4 + c], x[1]));
+            a = __fadd_rn(a, __fmul_rn(cb[8 + c], x[2]));
+            a = __fadd_rn(a, __fmul_rn(cb[12 + c], x[3]));
+            acc[c][j] = a;
+          }
+        }
+      }
     }
   }
   if constexpr (kMixes) {
@@ -151,17 +167,27 @@ __global__ void __launch_bounds__((ArShape<kF32, RB>::kThreads))
   if (sub) *reinterpret_cast<Vec*>(sub + (size_t)r * kDim + d0) = pack_bf16<N>(v);
   // hc_post (attn::hc_post's arithmetic): y[i] = bf16(post[i] v + (((c0i x0 + c1i x1) + c2i x2) + c3i x3))
   float y[kHc][N];
+  if constexpr (kEarlyRes && !kMixes) {
 #pragma unroll
-  for (int j = 0; j < N; ++j) {
-    float x[kHc];
+    for (int j = 0; j < N; ++j) {
 #pragma unroll
-    for (int c = 0; c < kHc; ++c) x[c] = bf2f(reinterpret_cast<const uint16_t*>(&xin[c])[j]);
+      for (int c = 0; c < kHc; ++c) {
+        y[c][j] = bf2f(f2bf(__fadd_rn(__fmul_rn(po[c], v[j]), acc[c][j])));
+      }
+    }
+  } else {
 #pragma unroll
-    for (int c = 0; c < kHc; ++c) {
-      float a = __fadd_rn(__fmul_rn(cb[c], x[0]), __fmul_rn(cb[4 + c], x[1]));
-      a = __fadd_rn(a, __fmul_rn(cb[8 + c], x[2]));
-      a = __fadd_rn(a, __fmul_rn(cb[12 + c], x[3]));
-      y[c][j] = bf2f(f2bf(__fadd_rn(__fmul_rn(po[c], v[j]), a)));
+    for (int j = 0; j < N; ++j) {
+      float x[kHc];
+#pragma unroll
+      for (int c = 0; c < kHc; ++c) x[c] = bf2f(reinterpret_cast<const uint16_t*>(&xin[c])[j]);
+#pragma unroll
+      for (int c = 0; c < kHc; ++c) {
+        float a = __fadd_rn(__fmul_rn(cb[c], x[0]), __fmul_rn(cb[4 + c], x[1]));
+        a = __fadd_rn(a, __fmul_rn(cb[8 + c], x[2]));
+        a = __fadd_rn(a, __fmul_rn(cb[12 + c], x[3]));
+        y[c][j] = bf2f(f2bf(__fadd_rn(__fmul_rn(po[c], v[j]), a)));
+      }
     }
   }
   uint16_t* so = stream + (size_t)r * kHcDim;
@@ -433,21 +459,42 @@ void launch_allreduce_hc(const comm::DevChannel& ch, const void* part, int R, co
   const size_t bytes = (size_t)R * kDim * (kF32 ? 4 : 2) + (kMixes ? (size_t)R * kMixStride * 4 : 0);
   if (R < 1 || R > kMaxRows || bytes > ch.cap || (kMixes && (nchunks < 1 || nchunks > kMaxChunks)))
     die("allreduce_hc: %d rows, %d chunks, %zu bytes (cap %u)", R, nchunks, bytes, ch.cap);
-  if (R <= kLowRows)
-    attn::launch(k_allreduce_hc<kF32, kMixes, kLowRows>, dim3(kArGrid), dim3((ArShape<kF32, kLowRows>::kThreads)), 0, s,
+  static const bool early_res = !getenv("DSGB10_HC_RES_EARLY") || atoi(getenv("DSGB10_HC_RES_EARLY")) != 0;
+  if (R <= kLowRows) {
+    if constexpr (!kMixes) {
+      if (early_res) {
+        attn::launch(k_allreduce_hc<kF32, false, kLowRows, true>, dim3(kArGrid), dim3((ArShape<kF32, kLowRows>::kThreads)),
+                     0, s, true, ch, static_cast<const uint8_t*>(part), R, chunks, nchunks, scale, base,
+                     reinterpret_cast<const uint16_t*>(res), pre, post, comb, reinterpret_cast<uint16_t*>(stream),
+                     reinterpret_cast<uint16_t*>(yraw), reinterpret_cast<uint16_t*>(sub));
+        return;
+      }
+    }
+    attn::launch(k_allreduce_hc<kF32, kMixes, kLowRows, false>, dim3(kArGrid), dim3((ArShape<kF32, kLowRows>::kThreads)), 0, s,
                  true, ch, static_cast<const uint8_t*>(part), R, chunks, nchunks, scale, base,
                  reinterpret_cast<const uint16_t*>(res), pre, post, comb, reinterpret_cast<uint16_t*>(stream),
                  reinterpret_cast<uint16_t*>(yraw), reinterpret_cast<uint16_t*>(sub));
-  else if (R > kDecodeRows)
+  } else if (R > kDecodeRows)
     attn::launch(k_allreduce_hc_wide<kF32, kMixes>, dim3(kArGrid), dim3(kWideThreads), 0, s, true, ch,
                  static_cast<const uint8_t*>(part), R, chunks, nchunks, scale, base,
                  reinterpret_cast<const uint16_t*>(res), pre, post, comb, reinterpret_cast<uint16_t*>(stream),
                  reinterpret_cast<uint16_t*>(yraw), reinterpret_cast<uint16_t*>(sub));
-  else
-    attn::launch(k_allreduce_hc<kF32, kMixes, kDecodeRows>, dim3(kArGrid), dim3((ArShape<kF32, kDecodeRows>::kThreads)), 0, s,
+  else {
+    if constexpr (!kMixes) {
+      if (early_res) {
+        attn::launch(k_allreduce_hc<kF32, false, kDecodeRows, true>, dim3(kArGrid),
+                     dim3((ArShape<kF32, kDecodeRows>::kThreads)), 0, s, true, ch, static_cast<const uint8_t*>(part), R,
+                     chunks, nchunks, scale, base, reinterpret_cast<const uint16_t*>(res), pre, post, comb,
+                     reinterpret_cast<uint16_t*>(stream), reinterpret_cast<uint16_t*>(yraw),
+                     reinterpret_cast<uint16_t*>(sub));
+        return;
+      }
+    }
+    attn::launch(k_allreduce_hc<kF32, kMixes, kDecodeRows, false>, dim3(kArGrid), dim3((ArShape<kF32, kDecodeRows>::kThreads)), 0, s,
                  true, ch, static_cast<const uint8_t*>(part), R, chunks, nchunks, scale, base,
                  reinterpret_cast<const uint16_t*>(res), pre, post, comb, reinterpret_cast<uint16_t*>(stream),
                  reinterpret_cast<uint16_t*>(yraw), reinterpret_cast<uint16_t*>(sub));
+  }
 }
 
 }  // namespace

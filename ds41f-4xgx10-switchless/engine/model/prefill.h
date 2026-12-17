@@ -40,12 +40,16 @@ struct PLayer {
   uint8_t *ckv = nullptr, *cgate = nullptr;  // compressor wkv / wgate [512] (kv sources), bf16 tiled (L2)
   uint8_t *ewkv = nullptr, *eskv = nullptr;  // Engram wkv: [rank][6400] (L1), scales [rank][200][192]
   uint8_t *wob = nullptr, *sob = nullptr;    // wo_b: [rank][5120][2048] (L1, each rank's K slice), scales
+  // Token-owner 64-head encoder attention (DSGB10_PF_TOA, L < 20): all 4 ranks' wq_b, wo_a, and attn_sink
+  uint8_t *wqb = nullptr, *sqb = nullptr, *woa = nullptr, *soa = nullptr;
+  float* sink = nullptr;
 };
 
 struct Prefill {
   int cap = 0, Q = 0;        // Q = q_rows(cap)
   int rq = 0, r0 = 0, n = 0;  // the chunk in progress: rows per rank, this rank's first row and count
   int a_cur = 0;              // vision: the chunk's (or the replay's) first position
+  bool toa = false;           // token-owner 64-head encoder attention (DSGB10_PF_TOA, L < 20)
   // this rank's rows (row 0 = the chunk's row r0)
   bf16 *x, *mid, *y, *yraw, *sub;
   // the mixes: the attention's own (post, comb) and the FFN's pre (from x), the FFN's own and the next
@@ -78,11 +82,24 @@ struct Prefill {
   // Engram: two sets of lookups, so the next chunk's run while this one computes
   uint8_t *e_send[2][2], *e_gath, *e_xq, *e_xs, *e_part;
   uint32_t* e_off[2][2];
+  int *e_usrc = nullptr, *e_umap = nullptr;  // device staging for exact Engram projection dedup
+  int *e_usrc_h = nullptr, *e_umap_h = nullptr;  // pinned host staging
   uint64_t *e_done, *e_wait;  // pinned [set][layer]: the store's completion flags, the seqs to wait for
   size_t e_seg[2][2] = {};
   int e_pos0[2] = {-1, -1}, e_n[2] = {0, 0};  // the positions of each set's pending lookups (-1: none)
   int e_last = 1;  // the set of the chunk enqueued last: the next chunk's lookups go to the other
+  int e_ag_prepped = -1;  // layer whose Engram allgather was already launched asynchronously on p.cs
   std::vector<uint32_t> ids[2];
+  // Interruptible prefill slice continuation state (v8 Bet 1; zero extra VRAM)
+  bool sl_active = false;
+  bool sl_ced = false;
+  bool sl_replay = false;
+  int sl_slot = -1;
+  int sl_handle = -1;
+  int sl_a = 0, sl_M = 0;
+  int sl_next_L = 0;
+  int sl_set = -1;
+  std::vector<std::pair<int, uint8_t*>> sl_snaps;
   PLayer pl[kLayers];
 };
 

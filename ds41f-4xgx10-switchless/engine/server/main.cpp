@@ -55,7 +55,9 @@
 //                together, a row each per step (one alone: with drafts). --slice N: a request that
 //                comes while others decode pauses them and is prefilled; while more requests decode
 //                than there are slots, they take turns of N tokens (default 64; 0: no turns, and a
-//                request that would need the slot of another in flight waits for one to free)
+//                request that would need the slot of another in flight waits for one to free).
+//                --weave-ms N: a read of more than one chunk runs in chunks, the requests decoding
+//                get N ms of steps after each (default 250; 0: reads run whole)
 //   generate --loop: the generation runs through the decode loop (same tokens as without)
 //   --spec: DSpark drafts (mtp.* loaded) in the decode loop (decode, generate --loop; serve runs them
 //     unless --no-spec: they change the speed, never the tokens), at most
@@ -300,6 +302,8 @@ struct Args {
   bool bgraph_check = false;  // DIAGNOSTICS (B3 phase 2a): the one-session draft of every entry after the batch
                               // step's pass over them, and the words that differ, printed by --mode batch
   int slice = 64;  // serve: time-slicing's turns, in tokens (0: none)
+  int weave_ms = 76;  // serve: the prefill interleave's decode steps between a read's chunks (serve.h; 0: none)
+  int weave_rows = 512;  // serve: adaptive prefill chunk size while requests are decoding (0: prefill_rows)
   bool snap_all = false;
   size_t ring_cap = 4u << 20;  // the ring's per-rank collective size (prefill's bulk collectives post cap / 4)
   bool spec = false, no_spec = false, draft_fp8 = false, draft_bf16 = false, draft_head4 = false, draft_markov8 = false;
@@ -396,6 +400,8 @@ Args parse(int argc, char** argv) {
     else if (s == "--batch-tf") a.batch_tf = true;
     else if (s == "--batch-rows") a.batch_rows = std::atoi(val().c_str());
     else if (s == "--slice") a.slice = std::atoi(val().c_str());
+    else if (s == "--weave-ms") a.weave_ms = std::atoi(val().c_str());
+    else if (s == "--weave-rows") a.weave_rows = std::atoi(val().c_str());
     else if (s == "--snap-all") a.snap_all = true;
     else if (s == "--small-rows") a.small_rows = std::atoi(val().c_str());
     else if (s == "--ring-cap") a.ring_cap = std::strtoull(val().c_str(), nullptr, 10);
@@ -432,13 +438,21 @@ Args parse(int argc, char** argv) {
       if (v == "thresh") a.spec_gate = model::ops::kGateThresh;
       else if (v == "ratio") a.spec_gate = model::ops::kGateRatio;
       else if (v == "marginal") a.spec_gate = model::ops::kGateMarginal;
-      else die("--spec-gate takes thresh, ratio or marginal");
+      else if (v == "net") a.spec_gate = model::ops::kGateNet;
+      else die("--spec-gate takes thresh, ratio, marginal or net");
     }
     else if (s == "--spec-row-ms") {
       const std::string v = val();
       float* r = a.spec_row_ms;
-      if (std::sscanf(v.c_str(), "%f,%f,%f,%f,%f,%f", &r[0], &r[1], &r[2], &r[3], &r[4], &r[5]) != 6)
-        die("--spec-row-ms takes the ms of a step verifying 0..5 drafts, six of them");
+      const int nread = std::sscanf(v.c_str(), "%f,%f,%f,%f,%f,%f,%f,%f", &r[0], &r[1], &r[2], &r[3], &r[4], &r[5],
+                                    &r[6], &r[7]);
+      if (nread != 6 && nread != 8)
+        die("--spec-row-ms takes 6 or 8 comma-separated ms values (0..5 or 0..7 drafts)");
+      if (nread == 6) {
+        const float step = r[5] - r[4];
+        r[6] = r[5] + step;
+        r[7] = r[6] + step;
+      }
     }
     else die("unknown argument %s", s.c_str());
   }
@@ -447,6 +461,9 @@ Args parse(int argc, char** argv) {
     die("--disk-tag: at most 32 of a-z, 0-9, _ and -");
   if (a.keep_gib < 0 || !(a.keep_days > 0)) die("--keep-gib must be >= 0 and --keep-days > 0");
   if (a.slice < 0) die("--slice must be >= 0");
+  if (a.weave_ms < 0 || a.weave_ms > 10000) die("--weave-ms must be 0 (no interleave) to 10000");
+  if (a.weave_rows < 0 || (a.weave_rows > 0 && (a.weave_rows < 128 || a.weave_rows > a.prefill_rows)))
+    die("--weave-rows must be 0 or between 128 and --prefill-rows (%d)", a.prefill_rows);
   // this box's rank and files: the fleet file's, unless given
   const comm::Fleet& fl = comm::fleet(a.fleet);
   if (a.rank < 0) a.rank = comm::rank_from_hostname(a.fleet);
@@ -513,16 +530,58 @@ Args parse(int argc, char** argv) {
   return a;
 }
 
-// What a kept session's state depends on besides the store's layout (state.cu checks that): this
-// binary's bytes, the weights' and the Engram files' paths, sizes and times, and the options that change
-// what a request computes. A start whose id differs from the stop's starts clean (a new build does).
-uint64_t run_id(const Args& a) {
-  uint64_t h = keepfile::fnv("dsgb10 kept sessions", 20);
-  const int fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
-  if (fd < 0) die("run id: /proc/self/exe: %s", std::strerror(errno));
+static uint64_t hash_file(const char* path, uint64_t h) {
+  const int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) die("run id: %s: %s", path, std::strerror(errno));
   std::vector<uint8_t> buf(1 << 20);
-  for (ssize_t r; (r = read(fd, buf.data(), buf.size())) > 0;) h = keepfile::fnv(buf.data(), (size_t)r, h);
+  for (;;) {
+    const ssize_t r = read(fd, buf.data(), buf.size());
+    if (r < 0 && errno == EINTR) continue;
+    if (r < 0) die("run id: read %s: %s", path, std::strerror(errno));
+    if (r == 0) break;
+    h = keepfile::fnv(buf.data(), (size_t)r, h);
+  }
   close(fd);
+  return h;
+}
+
+// Before the first GPU collective, compare the binary, common execution shape, calibration
+// bytes and switches which change message order, size or draft decisions. No rank-local
+// weight paths, server addresses, keys or values are exchanged or printed.
+uint64_t execution_id(const Args& a) {
+  uint64_t h = hash_file("/proc/self/exe", keepfile::fnv("dsgb10 kept sessions", 20));
+  const int64_t shape[] = {a.slots, a.big_slots, a.max_ctx, a.prefill_rows, a.small_rows, a.snap_every,
+                           a.exact, a.spec, a.draft_fp8, a.draft_head4, a.draft_markov8, a.no_engram,
+                           a.layers, a.first, a.head_raw, a.graphs, a.weave_rows, a.weave_ms, a.disk_gib > 0};
+  h = keepfile::fnv(shape, sizeof shape, h);
+  for (const char* k : {"DSGB10_AG_PIECE", "DSGB10_PF_TOA", "DSGB10_PF_LOCAL_PAIR", "DSGB10_PF_TUNE",
+                        "DSGB10_PF_W2_DMR", "DSGB10_PF_UP96", "DSGB10_PF_AB_FFN", "DSGB10_PF_AB_WOB3",
+                        "DSGB10_PF_AB_WO", "DSGB10_PF_ATTN64", "DSGB10_PF_WOA_FP8", "DSGB10_PF_WOA_PQ",
+                        "DSGB10_PF_PACK_QKV", "DSGB10_PF_WPF_FUSE", "DSGB10_PF_IDX_STRIDE", "DSGB10_PF_SLICE",
+                        "DSGB10_BUDGET", "DSGB10_BATCH_GLOBAL", "DSGB10_BATCH_ALLOC_V7", "DSGB10_BATCH_GATE",
+                        "DSGB10_SOLO_NET", "DSGB10_PAUSE_DRAIN", "DSGB10_DRAFT1", "DSGB10_DRAFT_MAXB",
+                        "DSGB10_DRAFT_MAX", "DSGB10_DRAFT_DYN", "DSGB10_DRAFT_AR_BULK", "DSGB10_TARGET_MT2",
+                        "DSGB10_COPY", "DSGB10_COPY_ROWS", "DSGB10_COPY_SHARED", "DSGB10_COPY_SW", "DSGB10_COPY_DELTA",
+                        "DSGB10_WIDE", "DSGB10_WIDE_S", "DSGB10_WIDE_AR", "DSGB10_CF_ALPHA", "DSGB10_TOP2",
+                        "DSGB10_CERT", "DSGB10_BATCH_EXACT", "DSGB10_OEA", "DSGB10_WIDE_OEA", "DSGB10_NORM_EXACT",
+                        "DSGB10_EXACT_SOLO", "DSGB10_WIDE_EXACT", "DSGB10_WIDE_EXACT_MT", "DSGB10_GSAMPLE", "DSGB10_GCOUPLE"}) {
+    const char* v = std::getenv(k);
+    const char tag = v ? 1 : 0;
+    h = keepfile::fnv(k, std::strlen(k), h);
+    h = keepfile::fnv(&tag, 1, h);
+    if (v) h = keepfile::fnv(v, std::strlen(v), h);
+  }
+  if (const char* f = std::getenv("DSGB10_CF_MLP"); a.spec && f && *f) {
+    std::string path(f);
+    if (path.starts_with("~/") && getenv("HOME")) path = std::string(getenv("HOME")) + path.substr(1);
+    h = hash_file(path.c_str(), h);
+  }
+  return h;
+}
+
+// Kept state also depends on the rank-local paths and file metadata. Do not compare them
+// between ranks: these files are intentionally different shards.
+uint64_t run_id(const Args& a, uint64_t h) {
   auto file = [&](const std::string& f) {
     struct stat s{};
     const int64_t v[3] = {stat(f.c_str(), &s) == 0 ? (int64_t)s.st_size : -1, (int64_t)s.st_mtim.tv_sec,
@@ -533,19 +592,7 @@ uint64_t run_id(const Args& a) {
   file(a.weights);
   if (!a.draft_weights.empty()) file(a.draft_weights);
   if (!a.no_engram) file(a.hashmap), file(a.shard[0]), file(a.shard[1]);
-  const int64_t o[] = {a.max_ctx, a.exact, a.spec, a.draft_fp8, a.prefill_rows, a.small_rows, a.snap_every,
-                       a.no_engram, a.layers, a.first, (int64_t)a.ring_cap, a.draft_head4, a.draft_markov8};
-  h = keepfile::fnv(o, sizeof o, h);
-  // Include computation-changing environment settings so switching OEA or exactness invalidates kept KV state.
-  for (const char* k : {"DSGB10_OEA", "DSGB10_WIDE_OEA", "DSGB10_NORM_EXACT", "DSGB10_EXACT_SOLO",
-                        "DSGB10_WIDE_EXACT", "DSGB10_WIDE_EXACT_MT", "DSGB10_GSAMPLE", "DSGB10_GCOUPLE"}) {
-    const char* v = std::getenv(k);
-    const char tag = v ? 1 : 0;
-    h = keepfile::fnv(k, std::strlen(k), h);
-    h = keepfile::fnv(&tag, 1, h);
-    if (v) h = keepfile::fnv(v, std::strlen(v), h);
-  }
-  return h;
+  return keepfile::fnv(&a.ring_cap, sizeof a.ring_cap, h);
 }
 
 // /proc/meminfo's MemAvailable (free pages and the page cache the kernel can reclaim), bytes
@@ -612,6 +659,17 @@ int main(int argc, char** argv) {
   ro.rank = a.rank;
   if (a.ring_cap) ro.cap = a.ring_cap;
   comm::Ring ring(ro);
+  uint64_t signature = 0;
+  if (a.mode == "serve") {
+    signature = execution_id(a);
+    const uint64_t mine[] = {signature, sizeof(srv::Cmd)};
+    uint64_t ranks[comm::kRanks][2];
+    ring.allgather_host(mine, ranks, sizeof mine);
+    for (const auto& rank : ranks)
+      if (rank[0] != signature || rank[1] != sizeof(srv::Cmd))
+        die("rank %d: incompatible execution profiles; check rank binaries, draft calibrator and engine settings", a.rank);
+    if (!a.rank) std::printf("serve: all four rank execution signatures agree\n");
+  }
   std::unique_ptr<comm::Ring> ring2;
   if (a.wave_probe) {
     comm::Options r2 = ro;
@@ -711,7 +769,7 @@ int main(int argc, char** argv) {
       size_t kbytes = 0;
       std::string why;
       const double tk0 = now_s();
-      const uint64_t id = run_id(a);
+      const uint64_t id = run_id(a, signature);
       const double tk1 = now_s();
       const uint64_t gen = a.keep_gib > 0 ? m.state_kept_check(disk_base, id, a.keep_days * 86400, &kbytes, &why) : 0;
       const double tk2 = now_s();
@@ -786,6 +844,8 @@ int main(int argc, char** argv) {
     so.small_rows = a.small_rows;
     so.snap_every = a.snap_every;
     so.slice = a.slice;
+    so.weave_ms = a.weave_ms;
+    so.weave_rows = a.weave_rows;
     so.snap_thin = !a.snap_all;
     so.budget = (size_t)(a.session_gib * 1073741824.0);
     so.keep_index = disk_dir + "/server" + disk_tag + ".index";

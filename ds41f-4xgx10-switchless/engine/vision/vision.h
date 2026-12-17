@@ -68,6 +68,7 @@ using TensorLookup = TensorView (*)(void* user, const char* name);
 struct Config {
   int n_layers = kDefaultLayers;  // 32 for the served checkpoint; tests may use fewer
   int max_patches = 0;            // optional workspace preallocation hint (0: grow on demand)
+  int max_aligner_rows = 0;       // reserve before the engine sizes the session pool
 };
 
 // Span geometry for a vit patch grid.  rows = n_llm_h * (n_llm_w + 1) + 2.

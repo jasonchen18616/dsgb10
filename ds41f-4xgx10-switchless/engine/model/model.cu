@@ -159,6 +159,13 @@ int wide_mt() {
   static const int v = getenv("DSGB10_WIDE_EXACT_MT") ? atoi(getenv("DSGB10_WIDE_EXACT_MT")) : 1;
   return v == 2 ? 2 : 1;
 }
+// DSGB10_TARGET_MT2=bits (0..3): enable mt=2 in Model::Impl::attention for outer R<=8 (kLowRows):
+//   bit 1: final wo_b (R=1..8, local copy of c8 with wk=16)
+//   bit 2: final fused q_norm + wq_b (R=2..8, local copy of c8k with wk=8)
+int target_mt2() {
+  static const int v = getenv("DSGB10_TARGET_MT2") ? atoi(getenv("DSGB10_TARGET_MT2")) : 3;
+  return v & 3;
+}
 // exact: DSGB10_NORM_EXACT=1: the separate RMSNorm launches of a 9..64-row step (attn_norm, q_norm, ffn_norm) add each
 // row's squares in the order of the fused kernels a step of at most 8 rows runs (their thread count), so a row's normed
 // input has the same bits in a step of any size. 0 / unset: D / 8 threads, as before (the 1/rms may differ in its last
@@ -833,7 +840,9 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));  // o: scratch for the bf16 copy
     dsk::gemv_fp8_multi(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st);
   } else {
-    dsk::gemv_fp8_norm(qa, w.q_norm, kNormEps, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st);
+    dsk::GemvCfg cq = c8k;
+    if ((target_mt2() & 2) && R >= 2 && R <= dsk::kLowRows) cq.mt = 2;
+    dsk::gemv_fp8_norm(qa, w.q_norm, kNormEps, R, qseg, idx_src(L) ? 2 : 1, kQLora, cq, st);
   }
   l2pf(3, L, R);
   join(sb);
@@ -873,7 +882,9 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     dsk::gemm_fp8_p(oq, os, R, &bseg, 1, kOPart, st);
   } else {
     dsk::gemv_woa(o, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, cwoa, false, st, oq, os);
-    dsk::gemv_fp8(oq, os, R, w.wob, w.sob, kDim, kOPart, part, c8, st);
+    dsk::GemvCfg cb = c8;
+    if ((target_mt2() & 1) && R >= 1 && R <= dsk::kLowRows) cb.mt = 2;
+    dsk::gemv_fp8(oq, os, R, w.wob, w.sob, kDim, kOPart, part, cb, st);
   }
   l2pf(4, L, R);
   join(sa);

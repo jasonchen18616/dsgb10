@@ -62,7 +62,7 @@ struct AgSeg {
   void* out;
   size_t bytes;
 };
-constexpr int kMaxAgSegs = 6;
+constexpr int kMaxAgSegs = 11; // four packed Q/K, four compressed, two carry tails, optional WPF
 void allgather_multi(const DevChannel& ch, const AgSeg* segs, int nseg, cudaStream_t st, int blocks = 16);
 
 // All-to-all by rows: quarter k of each segment (rows [k rows, (k + 1) rows) of in, row stride ld_in

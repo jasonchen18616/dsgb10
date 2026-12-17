@@ -636,7 +636,10 @@ void allgather_multi(const DevChannel& ch, const AgSeg* segs, int nseg, cudaStre
     a.off[g + 1] = a.off[g] + segs[g].bytes;
   }
   blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
-  allgather_multi_kernel<<<blocks, kThreads, 0, st>>>(ch, a, ch.cap & ~63u);
+  static const uint32_t ag_cap =
+      std::getenv("DSGB10_AG_PIECE") ? (uint32_t)std::strtoul(std::getenv("DSGB10_AG_PIECE"), nullptr, 10) : (2u << 20);
+  const uint32_t piece = std::min<uint32_t>(ch.cap, ag_cap ? ag_cap : ch.cap) & ~63u;
+  allgather_multi_kernel<<<blocks, kThreads, 0, st>>>(ch, a, piece ? piece : (ch.cap & ~63u));
   CUDA_CHECK(cudaGetLastError());
 }
 

@@ -32,6 +32,25 @@ __device__ __forceinline__ void mma_e4m3_e2m1(float d[4], uint32_t a0, uint32_t 
         "r"(sfb), "h"((uint16_t)0), "h"((uint16_t)0));
 }
 
+// Same with hardware byte_id selectors for packed 4-byte ue8m0 scales (zero shift/mask per MMA).
+template <uint16_t BID_A, uint16_t BID_B>
+__device__ __forceinline__ void mma_e4m3_e2m1_bid(float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                  uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb) {
+  asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
+      "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "h"(BID_A), "h"((uint16_t)0),
+        "r"(sfb), "h"(BID_B), "h"((uint16_t)0));
+}
+
+// Eight packed e2m1 nibbles (32 bits) -> two 4-byte registers b0, b1 with values in bits 5:2 (4 insns vs 10).
+__device__ __forceinline__ void e2m1x8_expand(uint32_t pk, uint32_t& b0, uint32_t& b1) {
+  const uint32_t lo = (pk & 0x0F0F0F0Fu) << 2;
+  const uint32_t hi = (pk & 0xF0F0F0F0u) >> 2;
+  b0 = __byte_perm(lo, hi, 0x5140u);
+  b1 = __byte_perm(lo, hi, 0x7362u);
+}
+
 // D += A(16x16, bf16) * B(16x8, bf16). a0 = A[g][2t,2t+1], a1 = A[g+8][..], a2 = A[g][2t+8,2t+9],
 // a3 = A[g+8][..]; b0 = B[col g][2t,2t+1], b1 = B[col g][2t+8,2t+9].
 __device__ __forceinline__ void mma_bf16(float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,

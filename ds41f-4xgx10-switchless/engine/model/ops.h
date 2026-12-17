@@ -17,14 +17,15 @@ using bf16 = __nv_bfloat16;
 // thing, so one captured graph serves every step of its row count.
 constexpr int kInSlots = 4;
 constexpr int kDrafts = 7;  // DSpark's drafts per pass AT MOST (dspark::kDraft; blk7: the passes run dspark::draft_rows())
-enum : int32_t { kSpecOff = 0, kSpecGiven = 1, kSpecVerify = 2 };
+enum : int32_t { kSpecOff = 0, kSpecGiven = 1, kSpecVerify = 2, kSpecHostVerify = 3 };
 // How a spec step chooses the next step's drafts (StepIn::gate; spec.cu k_spec_next):
 // - kGateThresh: draft j while survival[j - 1] >= thresh;
 // - kGateRatio: the prefix of n drafts with the most expected tokens per ms,
 //   (1 + survival[0] + .. + survival[n - 1]) / step_ms[n];
 // - kGateMarginal: draft j while survival[j - 1] >= thresh * (step_ms[j] - step_ms[j - 1]), thresh then
-//   being the tokens per ms of the steps so far.
-enum : int32_t { kGateThresh = 0, kGateRatio = 1, kGateMarginal = 2 };
+//   being the tokens per ms of the steps so far;
+// - kGateNet: Dinkelbach nonlinear prefix argmax_n (1 + sum_{j<n} surv[j] - thresh * step_ms[n]).
+enum : int32_t { kGateThresh = 0, kGateRatio = 1, kGateMarginal = 2, kGateNet = 3 };
 constexpr int kMaxSess = 16;  // sessions in a step, at most (docs/batching.md, B2; wide64: no longer kMaxRows)
 // The runner's kernels whose launch geometry holds the rows (sample's grid and posted bytes, fused.cu's block
 // sizes) launch as they did before B4 up to kLowRows rows, and sized for kMaxRows past them (as dsk's
@@ -103,10 +104,11 @@ struct StepIn {
   int32_t copy_on, copy_cap;
   CopyWin copy[kCopyWin];
   int32_t copy_tok[kCopyTok];
-  // Nonlinear global R<=16 batch allocator (DSGB10_BATCH_GLOBAL=1: myopic etok/cost_us; 2: Dinkelbach etok - lambda*cost_us)
+  // Unified nonlinear batch allocator (DSGB10_BATCH_ALLOC_V7 / DSGB10_BATCH_GLOBAL: 1=myopic, 2=Dinkelbach)
   int32_t batch_global_r16;
   uint32_t batch_lambda_q;          // aggregate tok/ms * 1e6 (deterministic across all ranks)
-  uint32_t batch_cost_us[6][17];    // empirical step latency in us for active count C=0..5, rows R=0..16
+  uint32_t batch_allowed_mask;      // 25-bit mask of allowed (spec_body(R)+1) buckets
+  uint32_t batch_cost_us[25];       // calibrated step latency in us for active S, indexed by spec_body(R)+1
 };
 static_assert(sizeof(StepIn) % 4 == 0, "StepIn is copied word by word");
 // slot = *counter % kInSlots of ring -> dev, feedback tokens resolved from fb, ++*counter.
@@ -158,6 +160,7 @@ struct SpecState {
   int32_t count, pos0;  // the step's final rows: positions pos0 .. pos0 + count - 1
   int32_t bonus;        // the token after them (what the next draft pass starts from)
   int32_t next_rows, next_pos0;
+  int32_t actual_nd;    // actual draft rows produced by the step's draft pass (0 -> ops::kDrafts)
   int32_t next_tok[kMaxRows];
 };
 
@@ -215,11 +218,13 @@ void f32_to_bf16(const float* in, bf16* out, int n, cudaStream_t s);
 
 // Engram. rows: the all-gathered row segments; off [R][24] byte offsets of each cell's 264-byte record.
 // -> xq [R][6144] e4m3, xs [R][192] ue8m0: the dequantised rows' exact act_quant equivalent.
-void engram_pack(const uint8_t* rows, const uint32_t* off, int R, uint8_t* xq, uint8_t* xs, cudaStream_t s);
+void engram_pack(const uint8_t* rows, const uint32_t* off, int R, uint8_t* xq, uint8_t* xs, cudaStream_t s,
+                 const int* src_row = nullptr);
 // This rank's share of the gate: per row the 4 partial dots sum(h * w * key) and key sums of squares
 // over its 1280 columns of each copy, then its 1280 value columns (kEngramPartBytes per row).
 // kv [R][6400] from wkv; w [4][5120] = q_weight * k_weight (fp32).
-void engram_partial(const bf16* x, const bf16* kv, const float* w, int rank, int R, uint8_t* out, cudaStream_t s);
+void engram_partial(const bf16* x, const bf16* kv, const float* w, int rank, int R, uint8_t* out, cudaStream_t s,
+                    const int* kv_idx = nullptr);
 // y = bf16(h + gate * value) from the gathered parts [4][R][kEngramPartBytes]; y may alias x.
 void engram_combine(const bf16* x, const uint8_t* gath, int R, bf16* y, cudaStream_t s);
 

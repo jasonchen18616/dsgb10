@@ -25,6 +25,19 @@ struct ServeOptions {
                                    // decoding and is prefilled; while more of them decode than there are
                                    // slots (Model::slots), they take turns of this many tokens. 0: no turns
                                    // (a request that would need the slot of another in flight waits)
+  // The prefill interleave (docs/batching.md): a prompt read of more than one chunk (prefill_rows) runs in
+  // chunks between the other requests' work, not whole while they wait. After each chunk the server takes
+  // what the front-end sent (a read of one chunk runs at once), and the requests decoding get weave_ms of
+  // steps. Several reads take the chunks in turn, the one with the fewest rows left first, the one that
+  // waited longest every fourth. The reads keep most of the time, as before (prefill first): at
+  // 250 ms a read during decodes takes ~1.4 times its time alone, at 1000 ms twice or more. A pause costs
+  // the requests decoding about 70 ms of steps. A read keeps its slot: when reads hold every slot the others wait for
+  // one to end, as before. 0: no interleave (a read runs whole, as before). CED serving only.
+  int weave_ms = 76;
+  // Adaptive prefill chunk size while requests are decoding (0: always use prefill_rows). Keeping prefill_rows
+  // at 12288 preserves full idle prefill throughput, while dropping to weave_rows (default 512) during active
+  // decoding bounds prefill-induced inter-token freezes under ~145 ms.
+  int weave_rows = 512;
   // Kept sessions (docs/engine.md): a planned stop (SIGTERM) spills the sessions in device memory to the
   // disk tier, the most recently used first, up to keep_bytes (0: nothing is kept), and writes every
   // kept session's history to keep_index (beside the disk tier's files); the next start takes them back

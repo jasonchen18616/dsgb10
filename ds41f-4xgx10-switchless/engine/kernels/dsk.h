@@ -313,6 +313,9 @@ void gemm_fp8_p(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* segs,
 // out = bf16(((p0 + p1) + p2) + p3), fp32 sums of the bf16 partials p_k = part + k * slot (n elements
 // each, n a multiple of 8), rounded once: the reduce-scatter's sum, for partials made on one rank.
 void sum4_bf16_p(const __nv_bfloat16* part, size_t slot, size_t n, __nv_bfloat16* out, cudaStream_t st);
+// FP8 x FP8 GEMM for the 4th wo_b partial with rank-order sum4(((part[0]+part[1])+part[2])+this) fused into epilogue.
+void gemm_fp8_sum4_p(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg& seg, int K,
+                     const __nv_bfloat16* part, size_t slot, cudaStream_t st);
 // The shared expert's w1/w3 (each [N][K], N a multiple of 64) with SwiGLU, bf16 rounding and act_quant
 // fused: hq [M][N] e4m3, hs [M][N/32] ue8m0, ready for w2's gemm_fp8_p.
 void gemm_fp8_swiglu_p(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* w1, const uint8_t* s1,
@@ -328,6 +331,10 @@ void gemm_bf16_rows_p(const __nv_bfloat16* x, int M, int K, const uint16_t* W0, 
 // act_quant(y) into q/qs. N and group_rows multiples of 128.
 void gemm_woa_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
                 __nv_bfloat16* y, uint8_t* q, uint8_t* qs, cudaStream_t st);
+void gemm_woa_fp8_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
+                    uint8_t* q, uint8_t* qs, cudaStream_t st);
+void gemm_woa_fp8_pq_p(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W, const uint8_t* S, int N, int K,
+                       int group_rows, uint8_t* q, uint8_t* qs, cudaStream_t st);
 
 // wide64: gemv_fp8w_f32's matrix (FP8 L1 tiles, [N/32][K/32] scales, widened to bf16) as a GEMM, fp32 out, for
 // up to 128 rows in one read of W (DSpark's FP8 head in the one-pass drafter). N a multiple of 64.
@@ -367,11 +374,20 @@ struct MoePCfg {
   int phases = 31;               // 1 bucketing, 2 shared expert, 4 routed up, 8 routed down, 16 combine
   cudaStream_t side = nullptr;   // if set, the shared expert's GEMMs run there, beside the routed experts
   int col0 = 0, cols = 0;        // down and combine: output columns [col0, col0 + cols) (0: all), multiples of 128
+  bool hq_perm = false;          // store routed up hq in ldmatrix.x4-ready word order for Direct-MR W2
 };
 void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, int E,
                  const MoeWeights& w, void* ws, float* y, cudaStream_t st, MoePCfg cfg = MoePCfg{});
 // Whether moe_prefill runs the combine inside the down kernel at M rows (outputs kept in L2).
 bool moe_prefill_fuses(int M);
+// Returns true if DSGB10_PF_W2_P24A fused banded combine is active for M, setting ymoe/ysum inside ws (zero extra VRAM).
+bool moe_p24a_out_ptrs(void* ws, int M, int E, int rq, float** ymoe, float** ysum);
+void moe_shared_slice(const uint8_t* xq, const uint8_t* xs, int M_full, int M_slice, int row_off, int E,
+                      const MoeWeights& w, void* ws, cudaStream_t st);
+bool moe_down_p24a_dmr_can(const comm::DevChannel& ch, int M, int rq);
+bool moe_down_p24a_dmr(const comm::DevChannel& ch, void* ws, int M, int E, int rq, const MoeWeights& w,
+                       __nv_bfloat16* out, size_t ld_out, cudaStream_t st, cudaStream_t cs, int rs_blocks,
+                       bool ab_remap = false, bool hq_perm = false);
 // For chunks it does not fuse: the combine of output columns [col0, col0 + cols) (multiples of 128;
 // down done for them) fused into their reduce-scatter by rows over the ring. Rank k gets rows
 // [k rq, (k + 1) rq) (rows past M count as zeros): the four ranks' sums added in rank order and

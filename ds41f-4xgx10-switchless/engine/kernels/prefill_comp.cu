@@ -192,7 +192,28 @@ __global__ void carry_p_kernel(const float* kv, const float* score, const int* p
   }
 }
 
+// All ranks need the same uncompressed 16 projections when a later fork rolls back to
+// an odd position. A ragged last shard can contain fewer than 16, or even zero rows.
+__global__ void pair_carry_kernel(const float* kv, const float* score, int pos0, int rows, int Q,
+                                 attn::CompressorCarry carry) {
+  const int row = rows - 1 - int(blockIdx.x);
+  const int owner = row / Q;
+  const int count = min(Q, rows - owner * Q);
+  const int src = owner * 16 + row % Q - max(0, count - 16);
+  const int slot = (pos0 + row) & 15;
+  for (int c = threadIdx.x; c < kHead; c += blockDim.x) {
+    carry.kv[slot * kHead + c] = kv[src * kHead + c];
+    carry.score[slot * kHead + c] = score[src * kHead + c];
+  }
+}
+
 }  // namespace
+
+void compressor_carry_p(const float* kv, const float* score, int pos0, int rows, int Q,
+                        attn::CompressorCarry carry, cudaStream_t s) {
+  pair_carry_kernel<<<16, 128, 0, s>>>(kv, score, pos0, rows, Q, carry);
+  CUDA_CHECK(cudaGetLastError());
+}
 
 void compressor_project_p(const uint16_t* x, const attn::CompressorWeights& w, float* kv, float* score, int rows,
                           cudaStream_t s) {
@@ -202,12 +223,12 @@ void compressor_project_p(const uint16_t* x, const attn::CompressorWeights& w, f
 
 void compressor_emit_p(const float* kv, const float* score, const int* pos, int rows, const attn::CompressorWeights& w,
                        attn::CompressorCarry carry, const float2* table, attn::Compressed ckv, attn::IndexKeys ik,
-                       cudaStream_t s) {
+                       cudaStream_t s, bool save_carry) {
   if (rows < 1 || (w.ratio != 1 && w.ratio != 2)) die("compressor_emit_p: rows %d ratio %d", rows, w.ratio);
   const int per = kEE * w.ratio;
   emit_p_kernel<<<(rows + per - 1) / per, kEThreads, 0, s>>>(kv, score, pos, rows, w, carry, table, ckv, ik);
   CUDA_CHECK(cudaGetLastError());
-  if (w.ratio > 1) {
+  if (w.ratio > 1 && save_carry) {
     carry_p_kernel<<<rows < 16 ? rows : 16, 128, 0, s>>>(kv, score, pos, rows, carry);
     CUDA_CHECK(cudaGetLastError());
   }

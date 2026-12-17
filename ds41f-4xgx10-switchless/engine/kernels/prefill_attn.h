@@ -21,6 +21,15 @@ void sparse_attn_p(const uint16_t* q_pre, const int* pos, int rows, const float2
                    attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, cudaStream_t s,
                    int win_lo = 0);
 
+// Token-owner 64-head shared-KV sparse attention (CQSP-64): 1 CTA (512 threads = 4 head groups x 4 warps)
+// owns 1 query across all 64 heads, loading each packed KV block once for all 4 head groups (4x less global
+// KV traffic). q_pre / out are group-major: group g in 0..3 starts at base + g * grp_stride (in uint16_t).
+// sink64: [64] floats (4 groups of 16). Preserves independent per-16-head lazy-max and exact fp16 MMA math.
+void sparse_attn_p64(const uint16_t* q_pre, size_t grp_stride, const int* pos, int rows, const float2* table,
+                     attn::Window win, attn::Compressed ckv, const int* topk, int kmax, const float* sink64,
+                     uint16_t* out, cudaStream_t s, int win_lo = 0, uint8_t* out_q = nullptr,
+                     uint8_t* out_s = nullptr);
+
 // ---- indexer (prefill_index.cu) ---------------------------------------------------------------------
 // attn::index_score's dense scan (one part) for many rows, bit-identical: keys[r][i] for positions
 // i < n = (pos[rows-1]+1)/ratio (0 past row r's own length), and with bkeys the block maxima (the row's
@@ -34,7 +43,7 @@ void index_score_p(const attn::IndexQ& q, const int* pos, int rows, int ratio, a
 // layer 20: the best pool_k blocks of 8 positions [rows][pool_k].
 void index_topk_p(const attn::IndexQ& q, const int* pos, int rows, int ratio, attn::IndexKeys ik, int max_n, int batch,
                   uint16_t* keys, int keys_stride, int kmax, int* out_pos, uint16_t* out_key, uint16_t* bkeys,
-                  int pool_k, int* pool_pos, uint16_t* pool_key, cudaStream_t s);
+                  int pool_k, int* pool_pos, uint16_t* pool_key, cudaStream_t s, int pos0 = -1, int pos_stride = 1);
 
 // ---- compressor (prefill_comp.cu) -------------------------------------------------------------------
 // attn::compressor_project as a tensor-core GEMM (x [rows][5120] bf16 -> kv, score fp32 [rows][512];
@@ -47,7 +56,10 @@ void compressor_project_p(const uint16_t* x, const attn::CompressorWeights& w, f
 // runs on tensor cores in another summation order (rare one-step differences in index-key elements).
 void compressor_emit_p(const float* kv, const float* score, const int* pos, int rows, const attn::CompressorWeights& w,
                        attn::CompressorCarry carry, const float2* table, attn::Compressed ckv, attn::IndexKeys ik,
-                       cudaStream_t s);
+                       cudaStream_t s, bool save_carry = true);
+// Rebuild the shared raw carry ring from four rank-local tails.
+void compressor_carry_p(const float* kv, const float* score, int pos0, int rows, int per_rank,
+                        attn::CompressorCarry carry, cudaStream_t s);
 
 // ---- mHC (prefill_mhc.cu) ---------------------------------------------------------------------------
 // hc_fn [24][20480] fp32 as three bf16 parts in MMA fragment order (exact), made once per weight.

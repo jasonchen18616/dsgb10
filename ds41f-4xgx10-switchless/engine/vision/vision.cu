@@ -358,8 +358,8 @@ struct VisionEncoder::Impl {
     for (void* p : temps) cudaFree(p);
     temps.clear();
     loaded = true;
-    if (max_patches_hint > 0) {
-      if (!ensure_workspace(max_patches_hint, 0, err)) {
+    if (max_patches_hint > 0 || cfg.max_aligner_rows > 0) {
+      if (!ensure_workspace(max_patches_hint, cfg.max_aligner_rows, err)) {
         release_all();
         return false;
       }

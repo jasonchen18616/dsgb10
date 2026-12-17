@@ -133,6 +133,7 @@ class Ring {
   ProxyStats stats() const;
   const TraceRec* trace() const;       // Options::trace records, indexed by seq (valid once idle)
   std::string describe() const;        // proxy and flag state, for diagnosing a hang
+  [[noreturn]] void watchdog_exit(int seconds) const;
 
   // Host-side helpers over the bootstrap sockets (setup and tests only, ~100 µs).
   void barrier();

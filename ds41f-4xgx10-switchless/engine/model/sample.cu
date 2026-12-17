@@ -209,7 +209,9 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
     // candidates first so we know nc before deciding whether a full-vocab Gumbel pass is needed
     float tcut = -INFINITY;
     int nc = 0;
-    if (cand) {
+    // row_bad is block-uniform. Never bin a nonfinite logit (+inf could index hist before
+    // its start). Still post this rank's negative z sentinel in the usual collective.
+    if (cand && !row_bad) {
       for (int k = t; k < 257; k += kThreads) hist[k] = 0;
       if (t == 0) s_n = 0;
       __syncthreads();
@@ -265,9 +267,9 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
     float z = 1.f, gv = -INFINITY, gl = 0.f;
     float tlo = 0.f, thi = 0.f, tu = -INFINITY;
     int gi = INT_MAX;
-    const bool need_gum = !greedy && (!trunc || nc == 0);
+    const bool need_gum = !row_bad && !greedy && (!trunc || nc == 0);
     const bool need_z = !greedy || n_top > 0 || relax > 0.f;
-    if (need_z || need_gum || cert_mode2) {
+    if (!row_bad && (need_z || need_gum || cert_mode2)) {
       z = 0.f;
       const uint64_t base = mix64(sp.seed) ^ ((uint64_t)(uint32_t)pos * 0x9E3779B97F4A7C15ull);
       const float4* c4 = cert_mode2 ? reinterpret_cast<const float4*>(cert.clog + (size_t)b * kVocabPart) : nullptr;
@@ -311,7 +313,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
         const int my = gi;
         const float myl = gl;
         block_argmax(gv, gi, sv, si);
-        if (my == gi) s_gl = myl;
+        if (gi == INT_MAX ? t == 0 : my == gi) s_gl = myl;
       }
       if (cert_mode2) {
         tlo = block_sum(tlo, sv);
@@ -522,6 +524,12 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
           if (d != tok) tok = d, val = D, lp = (D - M) * invT - log_z_rel;
         }
       }
+      // Only decide from the gathered row. A queued step (or this step's drafter) can
+      // index the embedding with fb before the host sees the error and drops the session.
+      if (num_bad || tok < 0 || tok >= kVocab) {
+        fl |= kSampNumerical;
+        tok = 0, lp = val = 0.f;
+      }
       o.row[b] = SampleRow{tok, lp, val, fl};
       fb[b] = tok;
       for (int i = 0; i < n_top; ++i) {
@@ -540,8 +548,8 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
     *counter = 0;
     __threadfence_system();
     if (cert.fb_flag) {
-      const uint32_t need_fb = cert_on ? *cert.fb_flag : 0u;
-      *cert.fb_flag = 0u;
+      const uint32_t raw_fb = atomicExch(cert.fb_flag, 0u);
+      const uint32_t need_fb = cert_on ? raw_fb : 0u;
       if (cert.has_hfb) {
         const unsigned val = need_fb ? (cert.fb_switch ? (R <= kLowRows ? 1u : 2u) : 1u) : 0u;
         cudaGraphSetConditional(cert.h_fb, val);
@@ -568,7 +576,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
       // one-session rule below (spec_batch.h; no row reads another entry's). Entry k's rows are consecutive,
       // sess[r] = k; the step is published after the entries' draft passes (spec.cu, k_spec_publish_batch).
       SpecVerdict v[kMaxSess];
-      spec_batch_verdicts(*in, vfb, spec == kSpecVerify, v);
+      spec_batch_verdicts(*in, vfb, spec == kSpecVerify || spec == kSpecHostVerify, v);
       for (int k = 0; k < kMaxSess; ++k) {
         o.sess_row0[k] = v[k].row0, o.sess_step_rows[k] = v[k].step_rows, o.sess_rows[k] = v[k].rows;
         o.sess_pos0[k] = v[k].pos0;
@@ -587,7 +595,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
     // before it (row[] then holds exactly the tokens it emits), and the token after them. Published
     // after the draft pass (spec.cu).
     int n = R - 1;
-    if (spec == kSpecVerify) {
+    if (spec == kSpecVerify || spec == kSpecHostVerify) {
       n = 0;
       while (n < R - 1 && vfb[n] == in->tokens[n + 1]) ++n;
     }

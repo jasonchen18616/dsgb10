@@ -100,7 +100,13 @@ struct SpecBatch {
   int32_t copy_tok[ops::kCopyTok] = {};
   int32_t global_r16 = 0;
   uint32_t lambda_q = 0;
-  uint32_t cost_us[6][17] = {};
+  uint32_t allowed_mask = 0;
+  uint32_t cost_us[25] = {};
+  // Host-provided speculative continuation (kSpecHostVerify): when verify=true, entry k with rows[k] > 1
+  // supplies rtok[k][0..rows[k]-1] (bonus token + retained draft prefix) on the initial step.
+  bool verify = false;
+  int rows[ops::kMaxSess] = {};
+  int32_t rtok[ops::kMaxSess][ops::kSessTok] = {};
 };
 
 // One step, as rank 0 decided it (the golden and bench modes: every rank receives the same).
@@ -226,7 +232,7 @@ class Model {
   // startup: ~0.2 GiB of device memory each)
   void spec_graphs();
   bool spec() const;
-  uint64_t launch_spec(int R, int pos0, const int32_t* tokens, const Sampling& sp, const SpecCfg& c);
+  uint64_t launch_spec(int R, int pos0, const int32_t* tokens, const Sampling& sp, const SpecCfg& c, bool verify = false);
   uint64_t launch_verify(const Sampling& sp, const SpecCfg& c, int pos_bound);
   // B3 (docs/batching.md): drafts across sessions, a spec step of several sessions' rows (SpecBatch;
   // Options::slots > 1). launch_spec_batch: a given step, one row per entry on; launch_verify_batch: the
@@ -277,13 +283,21 @@ class Model {
   // alone. The history (set_tokens) must hold -1 at those positions. Text requests never call it.
   void set_images(int n, const int32_t* lo, const int32_t* hi, const uint16_t* rows);
   void prefill_lookup(int a, int M);
+  // The next prefill chunk does not go on from the prefill chunk before it (another slot's chunk, or a
+  // request that ended early, ran in between): pending Engram lookups started for a chunk that will not
+  // come are not this chunk's (they are matched by position only), and CED's kept positions start a new run.
+  void prefill_fresh();
   // The prefill path's buffers and the weights it gathers, made now instead of by the first prefill:
   // every rank at the same point, after set_engram(). This rank's allocations come before ring's host
   // barrier and the weights' all-gathers after it, so a rank that cannot allocate stops every rank at
   // the barrier. Returns this rank's free device memory afterwards.
   size_t prefill_init(comm::Ring& ring);
   uint64_t prefill(int a, int M, const Sampling* sp = nullptr, int handle = -1, const std::vector<int>& snaps = {},
-                   bool ced = false);
+                   bool ced = false, int lbeg = 0, int lend = 0);
+  // Standalone CED decoder replay over [P - 128, P) + head + sample + DSpark accept, using the layer-20
+  // rows already kept by the encoder phase ending at P (p.ced_end == P). Zero extra VRAM.
+  uint64_t prefill_ced_replay(int P, const Sampling& sp, int handle = -1, const std::vector<int>& snaps = {},
+                              int lbeg = 0, int lend = 0);
   // The last prefill chunk's GPU time in ms (waits for the chunk): [0] the encoder (layers 0-19; every
   // layer without ced), [1] CED's projection, keep and replay, [2] the head and the sampling, [3] the
   // draft module's windows.

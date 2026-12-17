@@ -36,7 +36,7 @@ if [ "${1:-}" = stop ]; then
   fi
   # Rank 0 first: a server on SIGTERM ends the request in flight and stops the other ranks (kCmdStop),
   # and all four leave the ring together. A worker killed first fails the others in the middle of that
-  # ("socket read: peer closed", core dumps). Then whatever is left.
+  # (they leave the ring, exit 3). Then whatever is left.
   pkill -x $NAME
   bash -c "$(reap 30)"
   ssh $W1 "$(reap 10)" &

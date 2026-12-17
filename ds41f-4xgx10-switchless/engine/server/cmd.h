@@ -26,6 +26,18 @@ struct Watchdog {
   ~Watchdog();
 };
 
+// Arms Watchdog for the scope if not already armed (safe for nested calls).
+struct WatchdogGuard {
+  Watchdog& wd;
+  bool active;
+  explicit WatchdogGuard(Watchdog& w) : wd(w), active(w.started.load() == 0) {
+    if (active) wd.started = now_s();
+  }
+  ~WatchdogGuard() {
+    if (active) wd.started = 0;
+  }
+};
+
 // A session's state operation (model.h state_*), applied by every rank in order.
 enum : int32_t {
   kStSave = 1,     // state_save(h, a, b)
@@ -50,7 +62,7 @@ void apply_state(model::Model& m, const StateOp& o);
 // What rank 0 tells every rank to do next (Ring::allgather_host on the bootstrap sockets, ~0.1-2 ms:
 // once per request or chunk, never per decode step).
 constexpr int kMaxStop = 32;
-constexpr int kMaxSnaps = 8;
+constexpr int kMaxSnaps = 16;
 constexpr int kMaxOps = 12;
 enum : int32_t {
   kCmdStop = 0,     // leave the command loop
@@ -69,7 +81,9 @@ enum : int32_t {
   // them); their bounds (int32 lo[n], hi[n]) and rows (bf16 [rows][5120]) follow as payloads
   kCmdImages = 21,
 };
-enum : uint32_t { kPfSample = 1, kPfCed = 2 };  // kPfCed: a CED chunk (Model::prefill's ced, docs/ced.md)
+// kPfCed: a CED chunk (Model::prefill's ced, docs/ced.md). kPfFresh: the chunk does not go on from the prefill
+// chunk issued before it (Model::prefill_fresh): the first chunk of a read, or one after another read's chunk
+enum : uint32_t { kPfSample = 1, kPfCed = 2, kPfFresh = 4, kPfReplayOnly = 8 };
 struct Cmd {
   int32_t op = kCmdStop;
   int32_t rows = 0, pos0 = 0;  // kCmdStep, kCmdRows, kCmdPrefill: the rows; kCmdDecode: the first position
@@ -87,8 +101,10 @@ struct Cmd {
   int32_t n_stop = 0;   // kCmdDecode: ids that end the loop
   int32_t stop[kMaxStop] = {};
   int32_t ahead = 1;       // kCmdDecode: queue the next step before the current one ends (0: diagnostics)
+  int32_t max_steps = 0;   // kCmdSpecBatch: planned step budget for woven runs (0: unbounded; stops ahead-launch cleanly)
   int32_t n = 0;           // kCmdTokens; kCmdBatch: the entries
   int32_t next = 0;        // kCmdPrefill: rows of the chunk after this one (its Engram lookups start now)
+  int32_t pf_lbeg = 0, pf_lend = 0;  // kCmdPrefill: layer slice [pf_lbeg, pf_lend); (0, 0) = unsliced
   int32_t handle = -1;     // the session whose window snapshots are taken
   int32_t snap_every = 0;  // kCmdDecode: a window snapshot at every multiple of this position (0: none)
   int32_t n_snaps = 0;     // kCmdPrefill: snapshots inside the chunk; kCmdRows: after the step
@@ -164,13 +180,19 @@ struct DecodeEnd {
   int gate_n = 0;
   double spec_tok = 1, spec_ms = 0;  // the drafts' rate (SpecRate) at the end: the next slice's start
   int copy_steps = 0, copy_rows = 0, copy_acc = 0;  // copy drafts: steps with them, their drafts, the accepted ones
+  // Saved speculative continuation from the final step on kEndPause (next_rows > 1: bonus + retained drafts).
+  int next_rows = 0, next_pos0 = 0;
+  int32_t next_tok[model::ops::kSessTok] = {};
+  int pause_drained = 0, pause_discarded = 0;
   void gate(float t) {
     gate_min = gate_n ? std::min(gate_min, t) : t, gate_max = gate_n ? std::max(gate_max, t) : t;
     gate_sum += t, ++gate_n;
   }
 };
 using OnSample = std::function<void(int i, const model::SampleOut& o, int row)>;  // tok_{i+1} is o.row[row]
-DecodeEnd decode_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample& on);
+using OnStepFlush = std::function<void()>;
+DecodeEnd decode_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample& on,
+                      const OnStepFlush& on_flush = nullptr);
 // The threshold the loop gives a spec step: c.spec_thresh, or lambda * dC with lambda the tokens per ms
 // of the steps so far (their emitted tokens over their modelled times, spec_cost; the same on every rank).
 // With the other gates, lambda itself, the steps' times modelled by spec_row_ms (kGateRatio ignores it).
@@ -201,7 +223,12 @@ struct BatchEntry {
   int32_t stop[kMaxStop] = {};
   model::Sampling sp{};
   double spec_tok = 1, spec_ms = 0;  // kCmdSpecBatch: the entry's drafts' rate (SpecRate) to start from
+  // Host-provided speculative continuation (kSpecHostVerify): resume_rows > 1 supplies bonus token at [0]
+  // and retained draft prefix at [1..resume_rows-1].
+  int32_t resume_rows = 0;
+  int32_t resume_tokens[model::ops::kSessTok] = {};
 };
+constexpr uint32_t kCtlCancel = 1u;
 constexpr uint32_t kCtlPause = 1u << 31;
 enum : uint32_t { kBatchSolo = 1 };  // kCmdBatch's flags
 struct BatchEnd {
@@ -245,15 +272,17 @@ struct SpecBatchStats {
   int emitted = 0;  // tokens emitted, every entry's
   double gpu_ms[model::kMaxRows + 1] = {};  // the steps' GPU ms by their rows, summed (past the first few)
   int gpu_n[model::kMaxRows + 1] = {};
+  int pause_drained = 0, pause_discarded = 0, kv_retire = 0;
 };
 // Copy drafts (server/copy.h, DSGB10_COPY=1): every entry whose reply repeats its prompt (or its prediction) offers
 // the device a copy window per step. solo (decode_loop's use, one entry): the control word ends the entry as it ends
 // the speculative loop (any bit: kEndCancel), and after `solo` steps without a copy the entry ends with kEndSwitch;
 // ext: its copy state, kept by the caller.
 struct CopySrc;
+using OnBatchFlush = std::function<void(int k)>;
 std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e, Watchdog& wd,
                                        const OnBatch& on, SpecBatchStats* st = nullptr, CopySrc* ext = nullptr,
-                                       int solo = 0);
+                                       int solo = 0, const OnBatchFlush& on_flush = nullptr);
 
 // Host timeline of the last decode loop (diagnostics): per step, when its sample arrived, when the
 // next step's Engram lookups were submitted, and when the step after was launched.

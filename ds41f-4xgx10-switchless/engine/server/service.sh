@@ -197,8 +197,34 @@ freeze_boxes() {  # the frozen engine and fleet file on every worker, once, befo
 
 avail_gib() { awk '/^MemAvailable:/ { printf "%d", $2 / 1048576 }' /proc/meminfo; }
 
+# The driver may release unified memory asynchronously long after the old PIDs disappear.
+# Recheck briefly before spending a supervisor failure/restart; never relax the threshold.
+memory_ready() {
+  local limit=$((SECONDS + 60)) low a w
+  while [ -z "$STOP" ]; do
+    low=
+    a=$(avail_gib)
+    [[ $a =~ ^[0-9]+$ ]] || return 1
+    [ "$a" -ge "$MIN_AVAIL_GIB" ] || low="${FLEET_RANK0_NAME:-rank 0} $a GiB"
+    for w in "${WS[@]}"; do
+      a=$("${SSH[@]}" "$w" "awk '/^MemAvailable:/ { printf \"%d\", \$2 / 1048576 }' /proc/meminfo") || return 1
+      [[ $a =~ ^[0-9]+$ ]] || return 1
+      [ "$a" -ge "$MIN_AVAIL_GIB" ] || low="$low${low:+, }$w $a GiB"
+    done
+    [ -z "$STOP" ] || return 1
+    [ -z "$low" ] && return 0
+    if ((SECONDS >= limit)); then
+      log "not starting: MemAvailable under $MIN_AVAIL_GIB GiB on $low (another model loaded?)"
+      return 1
+    fi
+    log "waiting for memory: MemAvailable under $MIN_AVAIL_GIB GiB on $low"
+    sleep 3
+  done
+  return 1
+}
+
 start_engine() {  # strays out, the model files' page cache dropped, memory checked; ranks 1-3, then rank 0
-  local ps=() w r a low= old
+  local ps=() w r old
   if [ "$MOCK" = 1 ]; then  # dsfront's mock engine in place of the four ranks
     rotate "$LOGS/rank.0.log"
     rm -f "$SOCK"
@@ -218,16 +244,7 @@ start_engine() {  # strays out, the model files' page cache dropped, memory chec
     r=$((r + 1))
   done
   wait "${ps[@]}"
-  a=$(avail_gib)
-  [ "${a:-0}" -ge "$MIN_AVAIL_GIB" ] || low="${FLEET_RANK0_NAME:-rank 0} $a GiB"
-  for w in "${WS[@]}"; do
-    a=$("${SSH[@]}" "$w" "awk '/^MemAvailable:/ { printf \"%d\", \$2 / 1048576 }' /proc/meminfo")
-    [ "${a:-0}" -ge "$MIN_AVAIL_GIB" ] || low="$low${low:+, }$w ${a:-?} GiB"
-  done
-  if [ -n "$low" ]; then
-    log "not starting: MemAvailable under $MIN_AVAIL_GIB GiB on $low (another model loaded?)"
-    return 1
-  fi
+  memory_ready || return 1
   ARGS="--mode serve --socket $SOCK --disk-tag service --keep-gib ${KEEP_GIB:-4} $EARGS"
   r=1
   for w in "${WS[@]}"; do
@@ -474,8 +491,8 @@ supervise() {
       kill -9 "$R0"
       KILL_AT=$((now + 3600))
     fi
-    # every minute: ranks 1-3 still running (a worker that died between requests fails rank 0 only at
-    # the next request), and the logs
+    # every minute: ranks 1-3 still running (a worker whose process dies takes rank 0 with it at once,
+    # but one whose box went without closing its sockets fails rank 0 only at the next request), and the logs
     if ((now - last_w >= 60)); then
       last_w=$now
       if [ "$READY" = 1 ] && ((KILL_AT == 0)); then

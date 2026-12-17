@@ -103,11 +103,13 @@ __global__ void k_mul_bf16(const bf16* a, const bf16* b, float* out, int n) {
 }
 
 // One block per row: 24 records of 264 bytes (8-byte aligned) -> 256 values + 8 scales each.
-__global__ void k_engram_pack(const uint8_t* rows, const uint32_t* off, uint8_t* xq, uint8_t* xs) {
+__global__ void k_engram_pack(const uint8_t* rows, const uint32_t* off, uint8_t* xq, uint8_t* xs,
+                              const int* src_row) {
   const int p = blockIdx.x;
+  const int sp = src_row ? src_row[p] : p;
   for (int i = threadIdx.x; i < kEngramCols * 33; i += blockDim.x) {
     const int c = i / 33, w = i % 33;
-    const uint2 v = reinterpret_cast<const uint2*>(rows + off[p * kEngramCols + c])[w];
+    const uint2 v = reinterpret_cast<const uint2*>(rows + off[(size_t)sp * kEngramCols + c])[w];
     if (w < 32)
       reinterpret_cast<uint2*>(xq + (size_t)p * kEngramK + c * 256)[w] = v;
     else
@@ -116,10 +118,12 @@ __global__ void k_engram_pack(const uint8_t* rows, const uint32_t* off, uint8_t*
 }
 
 // grid (R, 5): y < 4 -> copy y's partial dot and key sum of squares; y == 4 -> the value slice.
-__global__ void k_engram_partial(const bf16* x, const bf16* kv, const float* w, int rank, uint8_t* out) {
+__global__ void k_engram_partial(const bf16* x, const bf16* kv, const float* w, int rank, uint8_t* out,
+                                 const int* kv_idx) {
   __shared__ float red[32];
   const int p = blockIdx.x, c = blockIdx.y;
-  const bf16* kvp = kv + (size_t)p * kEngramN;
+  const int kp = kv_idx ? kv_idx[p] : p;
+  const bf16* kvp = kv + (size_t)kp * kEngramN;
   uint8_t* o = out + (size_t)p * kEngramPartBytes;
   if (c == 4) {
     bf16* v = reinterpret_cast<bf16*>(o + 32);
@@ -240,13 +244,15 @@ void mul_bf16(const bf16* a, const bf16* b, float* out, int n, cudaStream_t s) {
   CUDA_CHECK(cudaGetLastError());
 }
 
-void engram_pack(const uint8_t* rows, const uint32_t* off, int R, uint8_t* xq, uint8_t* xs, cudaStream_t s) {
-  k_engram_pack<<<R, 256, 0, s>>>(rows, off, xq, xs);
+void engram_pack(const uint8_t* rows, const uint32_t* off, int R, uint8_t* xq, uint8_t* xs, cudaStream_t s,
+                 const int* src_row) {
+  k_engram_pack<<<R, 256, 0, s>>>(rows, off, xq, xs, src_row);
   CUDA_CHECK(cudaGetLastError());
 }
 
-void engram_partial(const bf16* x, const bf16* kv, const float* w, int rank, int R, uint8_t* out, cudaStream_t s) {
-  k_engram_partial<<<dim3(R, 5), 256, 0, s>>>(x, kv, w, rank, out);
+void engram_partial(const bf16* x, const bf16* kv, const float* w, int rank, int R, uint8_t* out, cudaStream_t s,
+                    const int* kv_idx) {
+  k_engram_partial<<<dim3(R, 5), 256, 0, s>>>(x, kv, w, rank, out, kv_idx);
   CUDA_CHECK(cudaGetLastError());
 }
 

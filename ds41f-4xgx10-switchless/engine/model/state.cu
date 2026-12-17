@@ -635,6 +635,14 @@ uint8_t* Model::Impl::state_snap_buf(int h, int pos) {
   return b;
 }
 
+uint8_t* Model::Impl::state_snap_find(int h, int pos) {
+  const Store& s = store_of();
+  const auto it = s.sess.find(h);
+  if (it == s.sess.end() || it->second.disk) return nullptr;
+  const auto b = it->second.snaps.find(pos);
+  return b != it->second.snaps.end() ? b->second : nullptr;
+}
+
 void Model::Impl::state_snap(int h, int pos) {
   if (pos < kSnapRows) die("state: snapshot at %d", pos);
   uint8_t* b = state_snap_buf(h, pos);

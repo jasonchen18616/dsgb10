@@ -260,6 +260,9 @@ __device__ __forceinline__ Cand2 shfl_xor_cand2(Cand2 a, int o) {
   return b;
 }
 __device__ __forceinline__ int pick_top2(const Cand2& gc, const NoiseSamp* nz, int en, int pos, Top2Cfg cfg) {
+  // A non-finite draft shard may leave an argmax sentinel. The target still verifies this
+  // proposal; never index the next draft embedding with an invalid id.
+  if (gc.id1 < 0 || gc.id1 >= kVocab) return 0;
   if (!cfg.on || !nz || gc.id2 >= kVocab || gc.id2 < 0) return gc.id1;
   const NoiseSamp sp = nz[en];
   if (!(sp.temperature > 0.f) || sp.top_k <= 0 || !(sp.top_k & kNoiseGumbel)) return gc.id1;
@@ -276,6 +279,7 @@ __device__ __forceinline__ int pick_top2(const Cand2& gc, const NoiseSamp* nz, i
 __device__ __forceinline__ int pick_top8(const Cand2* raw4, const Cand2& gc, const NoiseSamp* nz, int en, int pos,
                                          Top2Cfg cfg) {
   if (!raw4) return pick_top2(gc, nz, en, pos, cfg);
+  if (gc.id1 < 0 || gc.id1 >= kVocab) return 0;
   if (!cfg.on || !nz || gc.id2 >= kVocab || gc.id2 < 0) return gc.id1;
   const NoiseSamp sp = nz[en];
   if (!(sp.temperature > 0.f) || sp.top_k <= 0 || !(sp.top_k & kNoiseGumbel)) return gc.id1;

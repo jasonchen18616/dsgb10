@@ -220,15 +220,19 @@ void index_score_p(const attn::IndexQ& q, const int* pos, int rows, int ratio, a
 
 void index_topk_p(const attn::IndexQ& q, const int* pos, int rows, int ratio, attn::IndexKeys ik, int max_n, int batch,
                   uint16_t* keys, int keys_stride, int kmax, int* out_pos, uint16_t* out_key, uint16_t* bkeys,
-                  int pool_k, int* pool_pos, uint16_t* pool_key, cudaStream_t s) {
+                  int pool_k, int* pool_pos, uint16_t* pool_key, cudaStream_t s, int pos0, int pos_stride) {
   for (int r0 = 0; r0 < rows; r0 += batch) {
     const int nr = std::min(batch, rows - r0);
+    const int bmax = (pos0 >= 0)
+                         ? std::min(max_n, ((pos0 + (r0 + nr - 1) * pos_stride + 1) / ratio + attn::kScoreAlign) /
+                                               attn::kScoreAlign * attn::kScoreAlign)
+                         : max_n;
     const attn::IndexQ qb{q.q + (size_t)r0 * kIdxHeads * 64, q.sc + (size_t)r0 * kIdxHeads, q.w + (size_t)r0 * kIdxHeads};
-    index_score_p(qb, pos + r0, nr, ratio, ik, max_n, keys, keys_stride, bkeys, keys_stride / 8, s);
-    attn::index_topk(keys, keys_stride, pos + r0, nr, ratio, attn::IndexScan{}, max_n, false, kmax,
+    index_score_p(qb, pos + r0, nr, ratio, ik, bmax, keys, keys_stride, bkeys, keys_stride / 8, s);
+    attn::index_topk(keys, keys_stride, pos + r0, nr, ratio, attn::IndexScan{}, bmax, false, kmax,
                      out_pos + (size_t)r0 * kmax, out_key + (size_t)r0 * kmax, kmax, s);
     if (bkeys)
-      attn::index_topk(bkeys, keys_stride / 8, pos + r0, nr, ratio, attn::IndexScan{}, max_n, true, pool_k,
+      attn::index_topk(bkeys, keys_stride / 8, pos + r0, nr, ratio, attn::IndexScan{}, bmax, true, pool_k,
                        pool_pos + (size_t)r0 * pool_k, pool_key + (size_t)r0 * pool_k, pool_k, s);
   }
 }

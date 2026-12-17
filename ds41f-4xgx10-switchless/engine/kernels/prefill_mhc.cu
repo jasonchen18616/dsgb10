@@ -395,9 +395,13 @@ __global__ void __launch_bounds__(kBThreads) hc_boundary_kernel(HcBoundary a, in
           mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
           mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
           const uint32_t sb = act_scale_byte(mx);
-          uint2 qv = make_uint2(0, 0);
-#pragma unroll
-          for (int e = 0; e < 8; ++e) (e < 4 ? qv.x : qv.y) |= quant_e4m3(o[e], sb) << (8 * (e & 3));
+          const float inv = __uint_as_float((254u - sb) << 23);
+          uint16_t p0, p1, p2, p3;
+          asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(p0) : "f"(o[1] * inv), "f"(o[0] * inv));
+          asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(p1) : "f"(o[3] * inv), "f"(o[2] * inv));
+          asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(p2) : "f"(o[5] * inv), "f"(o[4] * inv));
+          asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(p3) : "f"(o[7] * inv), "f"(o[6] * inv));
+          const uint2 qv = make_uint2((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16));
           *reinterpret_cast<uint2*>(a.xq + ro + 8 * c) = qv;
           if ((lane & 3) == 0) a.xs[(size_t)(r0 + rr) * (kDim / 32) + c / 4] = (uint8_t)sb;
         }
@@ -712,9 +716,13 @@ __global__ void __launch_bounds__(kSThreads) hc_bsplit_kernel(HcBoundary a, int 
           mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
           mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
           const uint32_t sb = act_scale_byte(mx);
-          uint2 qv = make_uint2(0, 0);
-#pragma unroll
-          for (int e = 0; e < 8; ++e) (e < 4 ? qv.x : qv.y) |= quant_e4m3(o[e], sb) << (8 * (e & 3));
+          const float inv = __uint_as_float((254u - sb) << 23);
+          uint16_t p0, p1, p2, p3;
+          asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(p0) : "f"(o[1] * inv), "f"(o[0] * inv));
+          asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(p1) : "f"(o[3] * inv), "f"(o[2] * inv));
+          asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(p2) : "f"(o[5] * inv), "f"(o[4] * inv));
+          asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(p3) : "f"(o[7] * inv), "f"(o[6] * inv));
+          const uint2 qv = make_uint2((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16));
           *reinterpret_cast<uint2*>(a.xq + ro + 8 * c) = qv;
           if ((lane & 3) == 0) a.xs[(size_t)(r0 + rr) * (kDim / 32) + c / 4] = (uint8_t)sb;
         }
