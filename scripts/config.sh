@@ -58,7 +58,6 @@ fi
 : "${VISION_PORT:=18950}"           # localhost-only TCP port for the vision side-encoder
 : "${VISION_MAX_IMAGES:=100}"       # max images/frames per request (up to 100)
 : "${VISION_MAX_ROWS:=55000}"       # max image tokens per request
-: "${VISION_MAX_ROWS_IN_FLIGHT:=55000}"
 : "${VISION_PYTHON:=auto}"          # auto = find python with torch+PIL+safetensors, or explicit path
 
 # --- Engine optimization stack (DeepSeek-V4.1-Flash on GB10) ---------------------------------------------------------

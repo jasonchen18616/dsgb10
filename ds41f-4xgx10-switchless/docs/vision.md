@@ -5,6 +5,12 @@
 > used for images. See [native-vision.md](native-vision.md) for the current architecture, limits,
 > caches and verification. This page is kept for the original sidecar design and for the legacy
 > video-frame path.
+>
+> **Update 2026-12-17:** the front-end `--max-image-rows-in-flight` estimate gate described below
+> no longer exists. Native image rows are immutable shared blocks (cache/lease/request share
+> references) admitted by an engine ledger of actual unique resident rows; see
+> [native-vision.md](native-vision.md#caches-and-memory). The text below describes the retired
+> sidecar path.
 
 DeepSeek-V4.1-Flash-1017 ships a vision tower (`vision.*`, `aligner.*`, `image_start/newline/end`, 259 tensors,
 ~0.4B parameters) and per-layer image routing biases (`ffn.gate.bias_vl`). This build serves it with no change to

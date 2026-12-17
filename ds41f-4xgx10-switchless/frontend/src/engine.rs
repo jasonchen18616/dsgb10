@@ -114,6 +114,12 @@ impl EngineClient {
         }
     }
 
+    /// Return an image-row lease that will not be submitted. Unknown/repeated ids are ignored by the
+    /// engine, so retrying or racing with a disconnect is harmless.
+    pub fn release_vision(&self, lease: u64) {
+        self.send(Frame::VisionRelease { lease });
+    }
+
     pub fn cancel(&self, req_id: u64) {
         self.send(Frame::Cancel { req_id });
     }
@@ -229,9 +235,19 @@ async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String
                 }
             }
             Ok(Frame::VisionResult(v)) => {
+                let lease = v.lease;
                 let p = inner.conn.lock().unwrap().pending.remove(&v.id);
-                if let Some(p) = p {
-                    let _ = p.tx.send(Event::Vision(v));
+                let lost = match p {
+                    Some(p) => p.tx.send(Event::Vision(v)).is_err(),
+                    None => true,
+                };
+                if lost && lease != 0 {
+                    // The caller was dropped (timeout/cancel) before the result arrived. Nobody owns
+                    // this lease: return it so its shared rows and ledger charge are not pinned until
+                    // the connection is replaced.
+                    if let Some(tx) = &inner.conn.lock().unwrap().tx {
+                        let _ = tx.send(Frame::VisionRelease { lease }.encode());
+                    }
                 }
             }
             Ok(f) => break Err(format!("unexpected frame from engine: {f:?}")),
@@ -308,5 +324,51 @@ mod tests {
             task.await.unwrap().unwrap();
             assert_eq!(client.generation_tokens(), 5, "decoded tokens count after the HTTP request drops");
         }).await.expect("rank-zero exchange timed out");
+    }
+
+    #[tokio::test]
+    async fn vision_result_for_a_dropped_caller_releases_its_lease() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (socket, mut peer) = UnixStream::pair().unwrap();
+            let (info, _) = watch::channel(None);
+            let inner = Arc::new(Inner {
+                path: PathBuf::new(),
+                conn: Mutex::new(Conn::default()),
+                next_req: AtomicU64::new(1),
+                generation_tokens: AtomicU64::new(0),
+                info,
+            });
+            let client = EngineClient { inner: inner.clone() };
+            let task = tokio::spawn(async move { connection(&inner, socket).await });
+            let (ty, payload) = read_frame(&mut peer).await.unwrap().unwrap();
+            assert!(matches!(Frame::decode(ty, &payload, |_| 0).unwrap(), Frame::Hello { version: VERSION }));
+            let hello = Frame::HelloEngine(HelloEngine {
+                version: VERSION, max_context: 128, vocab_size: 10, eos_id: 1, max_sessions: 2, name: "test".into(),
+            });
+            peer.write_all(&hello.encode()).await.unwrap();
+            assert!(client.wait_connected(Duration::from_secs(2)).await.is_some());
+
+            let waiting = tokio::spawn({
+                let client = client.clone();
+                async move { client.encode_vision(1, 1, vec![0u16; 588]).await }
+            });
+            let (ty, payload) = read_frame(&mut peer).await.unwrap().unwrap();
+            assert_eq!(ty, crate::protocol::T_VISION_PREPARE);
+            let id = u64::from_le_bytes(payload[..8].try_into().unwrap());
+            waiting.abort();
+            assert!(waiting.await.unwrap_err().is_cancelled());
+
+            // The engine's successful result arrives after the waiter (and its receiver) is gone:
+            // connection must give the lease straight back instead of dropping it.
+            let result = Frame::VisionResult(crate::protocol::VisionResult {
+                id, rows: 3, error: String::new(), data: Vec::new(), lease: 77, digest: [7; 32],
+            });
+            peer.write_all(&result.encode()).await.unwrap();
+            let (ty, payload) = read_frame(&mut peer).await.unwrap().unwrap();
+            assert_eq!(ty, crate::protocol::T_VISION_RELEASE);
+            assert_eq!(Frame::decode(ty, &payload, |_| 0).unwrap(), Frame::VisionRelease { lease: 77 });
+            drop(peer);
+            task.await.unwrap().unwrap();
+        }).await.expect("dropped-caller vision release timed out");
     }
 }

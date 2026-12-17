@@ -38,76 +38,6 @@ pub const DEFAULT_MAX_IMAGE_ROWS: usize = 40_000;
 /// What the engine's frame limit has room for; --max-image-rows cannot be raised past it.
 pub const MAX_TOTAL_IMAGE_ROWS: usize = MAX_IMAGES * MAX_IMAGE_ROWS;
 
-/// The default for --max-image-rows-in-flight: two requests at the default request cap.
-pub const DEFAULT_MAX_IMAGE_ROWS_IN_FLIGHT: usize = 2 * DEFAULT_MAX_IMAGE_ROWS;
-
-/// The most rows `n_images` images can take, before the encoder has said what they do take:
-/// MAX_IMAGE_ROWS each, and no more than the request cap (over it the request is refused anyway).
-pub fn rows_estimate(n_images: usize, max_rows: usize) -> usize {
-    (n_images * MAX_IMAGE_ROWS).min(max_rows.min(MAX_TOTAL_IMAGE_ROWS))
-}
-
-/// The rows held by the image requests in flight, against a limit (server.rs `hold_image_rows`).
-#[derive(Debug)]
-pub struct RowsInFlight {
-    max: usize,
-    held: std::sync::Mutex<usize>,
-}
-
-/// One request's share of the rows in flight; dropping it gives the rows back.
-#[derive(Debug)]
-pub struct RowsHeld {
-    budget: std::sync::Arc<RowsInFlight>,
-    rows: std::sync::Mutex<usize>,
-}
-
-impl RowsInFlight {
-    pub fn new(max: usize) -> std::sync::Arc<RowsInFlight> {
-        std::sync::Arc::new(RowsInFlight { max, held: std::sync::Mutex::new(0) })
-    }
-
-    pub fn max(&self) -> usize {
-        self.max
-    }
-
-    pub fn in_flight(&self) -> usize {
-        *self.held.lock().unwrap()
-    }
-
-    /// Hold `rows` if they fit under the limit with what is held already; otherwise the rows in flight.
-    pub fn reserve(self: &std::sync::Arc<Self>, rows: usize) -> Result<RowsHeld, usize> {
-        let mut held = self.held.lock().unwrap();
-        if *held + rows > self.max {
-            return Err(*held);
-        }
-        *held += rows;
-        Ok(RowsHeld { budget: self.clone(), rows: std::sync::Mutex::new(rows) })
-    }
-}
-
-impl RowsHeld {
-    pub fn rows(&self) -> usize {
-        *self.rows.lock().unwrap()
-    }
-
-    /// Hold `rows` from now on, when that is less than what is held (it never grows: growing could
-    /// pass the limit).
-    pub fn shrink_to(&self, rows: usize) {
-        let mut mine = self.rows.lock().unwrap();
-        if rows < *mine {
-            *self.budget.held.lock().unwrap() -= *mine - rows;
-            *mine = rows;
-        }
-    }
-}
-
-impl Drop for RowsHeld {
-    fn drop(&mut self) {
-        let mine = *self.rows.lock().unwrap();
-        *self.budget.held.lock().unwrap() -= mine;
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct Encoded {
     /// rows per image, in prompt order
@@ -151,6 +81,41 @@ pub fn row_fingerprints(e: &Encoded) -> Vec<[u8; 32]> {
     out
 }
 
+/// Native-vision leases obtained from the engine but not yet committed to a SUBMIT. Dropping the
+/// guard returns them (VISION_RELEASE); call `disarm` once the SUBMIT has been handed to the engine.
+/// Shared immutable rows stay alive in the engine while any lease or request references them, so a
+/// failed encode or a cancelled request must not leave these leases behind.
+pub struct LeaseReturn<'a> {
+    engine: &'a crate::engine::EngineClient,
+    leases: Vec<u64>,
+}
+
+impl<'a> LeaseReturn<'a> {
+    pub fn new(engine: &'a crate::engine::EngineClient) -> Self {
+        LeaseReturn { engine, leases: Vec::new() }
+    }
+
+    pub fn push(&mut self, lease: u64) {
+        self.leases.push(lease);
+    }
+
+    pub fn take(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.leases)
+    }
+
+    pub fn disarm(&mut self) {
+        self.leases.clear();
+    }
+}
+
+impl Drop for LeaseReturn<'_> {
+    fn drop(&mut self) {
+        for lease in self.leases.drain(..) {
+            self.engine.release_vision(lease);
+        }
+    }
+}
+
 /// A loopback encoder RPC whose answer is its JSON header: video expansion (video.rs), which returns
 /// frame records and no binary data. Image rows go through `encode`, which checks the header against
 /// the row cap before it reads them.
@@ -188,6 +153,12 @@ pub(crate) async fn exchange(addr: &str, body: &Value, timeout: Duration, max_da
 /// Whether an error of `encode` is the request's fault (answered 400) rather than the encoder's (503).
 pub fn is_request_error(e: &str) -> bool {
     e.starts_with("cannot read") || e.starts_with("at most ")
+}
+
+/// Whether an error of `encode_native` is the engine's unique-row store being full: an actual
+/// capacity wait (429 + Retry-After), not a malformed request and not a failed encoder.
+pub fn is_row_store_busy(e: &str) -> bool {
+    e.starts_with("native vision row store is busy: ")
 }
 
 fn too_many_rows(max_rows: usize, total: usize) -> String {
@@ -856,10 +827,10 @@ pub async fn encode_native(
     }
     let max_rows = max_rows.min(MAX_TOTAL_IMAGE_ROWS);
     let t0 = Instant::now();
+    let mut pending = LeaseReturn::new(engine);
     let fut = async {
         let mut rows: Vec<u32> = Vec::with_capacity(records.len());
         let mut hashes: Vec<u64> = Vec::with_capacity(records.len());
-        let mut leases: Vec<u64> = Vec::with_capacity(records.len());
         let mut fingerprints: Vec<[u8; 32]> = Vec::with_capacity(records.len());
         let mut total = 0usize;
         for record in records {
@@ -891,6 +862,9 @@ pub async fn encode_native(
                 return Err(too_many_rows(max_rows, total));
             }
             let result = engine.encode_vision(vit_h, vit_w, patches.as_ref().clone()).await?;
+            if result.lease != 0 {
+                pending.push(result.lease);
+            }
             if result.rows as usize != nrows {
                 return Err(format!("engine vision result: expected {nrows} rows, got {} rows", result.rows));
             }
@@ -899,13 +873,13 @@ pub async fn encode_native(
             }
             rows.push(nrows as u32);
             hashes.push(hash);
-            leases.push(result.lease);
             fingerprints.push(result.digest);
         }
-        Ok::<_, String>((rows, hashes, leases, fingerprints))
+        Ok::<_, String>((rows, hashes, fingerprints))
     };
-    let (rows, hashes, leases, fingerprints) =
+    let (rows, hashes, fingerprints) =
         tokio::time::timeout(timeout, fut).await.map_err(|_| "the image encoder timed out".to_string())??;
+    let leases = pending.take();
     Ok(Encoded {
         rows,
         hashes,
@@ -1091,51 +1065,6 @@ pub(crate) mod tests {
     }
 
     const T: Duration = Duration::from_secs(20);
-
-    #[test]
-    fn rows_in_flight() {
-        assert_eq!(DEFAULT_MAX_IMAGE_ROWS_IN_FLIGHT, 80_000);
-        // the estimate before the encoder answers: 1100 a picture, at most the request cap
-        assert_eq!(rows_estimate(1, DEFAULT_MAX_IMAGE_ROWS), 1100);
-        assert_eq!(rows_estimate(36, DEFAULT_MAX_IMAGE_ROWS), 39_600);
-        assert_eq!(rows_estimate(37, DEFAULT_MAX_IMAGE_ROWS), 40_000);
-        assert_eq!(rows_estimate(100, usize::MAX), MAX_TOTAL_IMAGE_ROWS);
-        let b = RowsInFlight::new(10);
-        let x = b.reserve(6).unwrap();
-        assert_eq!(b.reserve(5).unwrap_err(), 6, "5 more do not fit: told what is in flight, and nothing is taken");
-        let y = b.reserve(4).unwrap();
-        assert_eq!((b.in_flight(), b.reserve(1).is_err()), (10, true));
-        x.shrink_to(2);
-        assert_eq!((x.rows(), b.in_flight()), (2, 6));
-        x.shrink_to(9); // never grows
-        assert_eq!((x.rows(), b.in_flight()), (2, 6));
-        drop(y);
-        assert_eq!(b.in_flight(), 2);
-        drop(x);
-        assert_eq!(b.in_flight(), 0);
-        assert!(b.reserve(11).is_err() && b.reserve(10).is_ok());
-        // from many threads at once the limit holds and everything comes back
-        let b = RowsInFlight::new(1000);
-        let over = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let threads: Vec<_> = (0..8)
-            .map(|_| {
-                let (b, over) = (b.clone(), over.clone());
-                std::thread::spawn(move || {
-                    for i in 0..20_000 {
-                        if let Ok(h) = b.reserve(300 + i % 7) {
-                            if b.in_flight() > 1000 {
-                                over.store(true, std::sync::atomic::Ordering::Relaxed);
-                            }
-                            h.shrink_to(100);
-                        }
-                    }
-                })
-            })
-            .collect();
-        threads.into_iter().for_each(|t| t.join().unwrap());
-        assert!(!over.load(std::sync::atomic::Ordering::Relaxed));
-        assert_eq!(b.in_flight(), 0);
-    }
 
     #[tokio::test]
     async fn hundred_small_images_pass() {

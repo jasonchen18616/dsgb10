@@ -66,9 +66,6 @@ pub struct ServerConfig {
     pub max_image_rows: usize,
     /// The largest request body taken, in bytes (--max-body-mb); a larger one is answered 413.
     pub max_body_bytes: usize,
-    /// vision: the most rows the image requests being answered may take together
-    /// (--max-image-rows-in-flight); a request that does not fit is answered 429 with Retry-After
-    pub max_image_rows_in_flight: usize,
     /// Maximum sessions tracked in the frontend prefix-reuse table (--table-sessions).
     pub table_max_sessions: usize,
     /// Maximum aggregate token IDs held across the frontend prefix-reuse table (--table-tokens).
@@ -124,8 +121,6 @@ pub struct App {
     pub engine: EngineClient,
     pub gate: Arc<Gate>,
     pub pressure: crate::pressure::PressureMonitor,
-    /// vision: the rows held by the image requests in flight (text requests never touch it)
-    pub image_rows: Arc<crate::vision::RowsInFlight>,
     /// Anthropic route: the arguments of the tool calls answered, as the model wrote them (anthropic.rs)
     pub tool_memory: crate::anthropic::ToolMemory,
     sessions: Mutex<SessionTable>,
@@ -146,7 +141,6 @@ impl App {
         let eos_id = tok.token_id(EOS);
         let dsml_id = tok.token_id(DSML);
         let gate = Gate::new(cfg.hold);
-        let image_rows = crate::vision::RowsInFlight::new(cfg.max_image_rows_in_flight);
         let max_sessions = cfg.table_max_sessions.max(1);
         let max_tokens = cfg.table_max_tokens.max(1);
         let pressure_on = std::env::var("DSGB10_MEMORY_GUARD").map(|v| v != "0").unwrap_or(true);
@@ -156,7 +150,6 @@ impl App {
             engine,
             gate,
             pressure: crate::pressure::PressureMonitor::new(pressure_on),
-            image_rows,
             tool_memory: crate::anthropic::ToolMemory::new(16384, 64 << 20),
             sessions: Mutex::new(SessionTable::new(max_sessions, max_tokens)),
             think_end_id,
@@ -348,52 +341,10 @@ pub(crate) fn refused(r: Refused) -> ApiError {
     ApiError { retry_after: Some(RETRY_AFTER_S), ..ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", msg) }
 }
 
-/// What a request refused for the image rows in flight is told to wait before it tries again: image
-/// requests take seconds (about half a second per full-size image to encode, then the prefill).
+/// What a request refused by the engine's native-vision row store is told to wait before trying
+/// again. The engine admits on actual unique resident rows, so this is a rare capacity fallback,
+/// not the old per-request `1100 × images` estimate gate.
 const IMAGE_RETRY_AFTER_S: u64 = 5;
-
-/// The limit on image work in flight (--max-image-rows-in-flight). The cap on one request's rows
-/// (--max-image-rows) bounds one request; several at once multiply it, on a box where running out of
-/// memory hangs rank 0. So a request with images takes its share of a budget of rows before anything
-/// is done for it (before the encoder, the read of the rows and the engine), and gives it back when
-/// it ends: answered, failed or abandoned by its client. What it will take is not known until the
-/// encoder has answered, so it first holds the most its images can take (1100 rows each, at most the
-/// request cap), and from the encoder's answer on what they do take. A clip's frames are image parts
-/// by the time a request gets here (video.rs), so they are counted like any other image; the decoding
-/// before that is one clip at a time in the encoder.
-///
-/// A request that does not fit is refused at once: 429 with Retry-After. It is not queued, because a
-/// waiting request is its body held in memory (megabytes of inline images each) for as long as the
-/// ones ahead of it take, and that queue would need a bound and a time limit of its own; the clients'
-/// SDKs retry a 429 after Retry-After by themselves. A text request has no images and is never
-/// counted, delayed or refused here.
-#[cfg(test)]
-pub(crate) fn hold_image_rows(cfg: &ServerConfig, budget: &Arc<crate::vision::RowsInFlight>, p: &mut Prepared) -> Result<(), Response> {
-    hold_image_rows_or(cfg, budget, p).map_err(|e| e.response())
-}
-
-/// hold_image_rows, its refusal still to be written in the request's API.
-pub(crate) fn hold_image_rows_or(cfg: &ServerConfig, budget: &Arc<crate::vision::RowsInFlight>, p: &mut Prepared) -> Result<(), ApiError> {
-    if p.images.is_empty() {
-        return Ok(());
-    }
-    let rows = crate::vision::rows_estimate(p.images.len(), cfg.max_image_rows);
-    match budget.reserve(rows) {
-        Ok(held) => {
-            p.rows_held = Some(held);
-            Ok(())
-        }
-        Err(in_flight) => {
-            eprintln!("image rows in flight: {in_flight} of {}; a request with {} images and video frames (up to {rows} rows) is answered 429", budget.max(), p.images.len());
-            let msg = format!(
-                "too much image work in flight: the image requests being answered hold {in_flight} of {} image tokens (--max-image-rows-in-flight) and this request's {} images and video frames may take up to {rows}; try again in a few seconds",
-                budget.max(),
-                p.images.len()
-            );
-            Err(ApiError { retry_after: Some(IMAGE_RETRY_AFTER_S), ..ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", msg) })
-        }
-    }
-}
 
 /// A stream that waits for the engine carries an SSE comment this often, so that a client's idle
 /// timeout sees bytes (and so does a long prefill's wait for its first token).
@@ -521,9 +472,6 @@ pub struct Prepared {
     pub ignore_eos: bool,
     /// vision: the image records in prompt order (encoding.py's), one per placeholder; empty for text
     pub images: Vec<Value>,
-    /// vision: this request's share of the image rows in flight (`hold_image_rows`), given back when
-    /// the request ends, however it ends; None for text
-    pub rows_held: Option<crate::vision::RowsHeld>,
     /// copy drafts: the texts of the request's `prediction` (OpenAI's predicted outputs), in order; empty
     /// for none or for a shape this server does not know
     pub prediction: Vec<String>,
@@ -877,7 +825,6 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
         ignore_eos,
         prediction: if cfg.prediction { prediction_texts(r.get("prediction")) } else { Vec::new() },
         images,
-        rows_held: None,
     })
 }
 
@@ -1413,8 +1360,20 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     // Each URL fetch can take 20 s; allow a full 100-image request to finish encoding.
     let image_timeout = Duration::from_secs(90 + 20 * p.images.len().saturating_sub(1) as u64);
     let enc = crate::vision::encode_native(&app.engine, &p.images, image_timeout, app.cfg.max_image_rows).await.map_err(|e| {
-        if crate::vision::is_request_error(&e) { bad(e) } else { ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", e) }
+        if crate::vision::is_request_error(&e) {
+            bad(e)
+        } else if crate::vision::is_row_store_busy(&e) {
+            ApiError { retry_after: Some(IMAGE_RETRY_AFTER_S), ..ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", e) }
+        } else {
+            ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", e)
+        }
     })?;
+    // These leases are not committed to the engine until `submit` succeeds. If tokenization,
+    // validation or anything else fails in between, return them instead of pinning their shared rows.
+    let mut pending_leases = crate::vision::LeaseReturn::new(&app.engine);
+    for &lease in &enc.leases {
+        pending_leases.push(lease);
+    }
     let use_lease = !enc.leases.is_empty();
     let ids = {
         let (app2, ep) = (app.clone(), EncodedPrompt { text: p.prompt.clone(), special_spans: p.special_spans.clone() });
@@ -1430,10 +1389,6 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     let marks: Vec<ImageMark> = (0..n_images)
         .map(|i| ImageMark { start: starts[i] as usize, rows: enc.rows[i], fingerprint: fingerprints[i] })
         .collect();
-    // the encoder has said what the images really take: hold that, not the estimate
-    if let Some(held) = &p.rows_held {
-        held.shrink_to(n_rows as usize);
-    }
     let ctx = info.max_context as usize;
     if ids.len() >= ctx {
         return Err(bad(format!("the prompt is {} tokens with its images; the context window is {ctx}", ids.len())));
@@ -1489,6 +1444,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     let (req_id, rx) = match app.engine.submit(submit) {
         Ok(x) => {
             guard.disarm();
+            pending_leases.disarm();
             x
         }
         Err(e) => {
@@ -1546,7 +1502,7 @@ pub(crate) struct Admitted {
 }
 
 /// What every generating route does with an OpenAI-shaped request before it answers: video expanded,
-/// the prompt rendered, the image budget held, and the gate. `record` is what --dump-dir writes as the
+/// the prompt rendered, and the gate. `record` is what --dump-dir writes as the
 /// request (the client's own body when the route translated it), by default `req` itself.
 pub(crate) async fn admit(app: &Arc<App>, mut req: Value, record: Option<Value>, received_at: Instant) -> Result<Admitted, ApiError> {
     let has_media = req.get("messages").and_then(Value::as_array).map_or(false, |ms| {
@@ -1566,8 +1522,7 @@ pub(crate) async fn admit(app: &Arc<App>, mut req: Value, record: Option<Value>,
     if let Err(e) = crate::video::expand(&mut req, app.cfg.vision_addr.as_deref()).await {
         return Err(if e.starts_with("cannot read") { ApiError::bad_request(e) } else { ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", e) });
     }
-    let mut p = prepare(&app.cfg, &req).map_err(ApiError::bad_request)?;
-    hold_image_rows_or(&app.cfg, &app.image_rows, &mut p)?;
+    let p = prepare(&app.cfg, &req).map_err(ApiError::bad_request)?;
     // The parsed request is only read again by --dump-dir's record.
     let req = if app.cfg.dump_dir.is_some() { record.unwrap_or(req) } else { Value::Null };
     // While the engine is down (the ring lent to a job, or a restart) a request waits at the gate. A
@@ -1863,7 +1818,6 @@ pub(crate) mod tests {
             vision_addr: None,
             max_image_rows: crate::vision::DEFAULT_MAX_IMAGE_ROWS,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
-            max_image_rows_in_flight: crate::vision::DEFAULT_MAX_IMAGE_ROWS_IN_FLIGHT,
             table_max_sessions: 256,
             table_max_tokens: 16 << 20,
         }
@@ -2354,67 +2308,6 @@ pub(crate) mod tests {
     fn image_request(n: usize) -> Value {
         let image = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}});
         json!({"messages": [{"role": "user", "content": vec![image; n]}]})
-    }
-
-    #[test]
-    fn image_rows_in_flight_are_limited() {
-        use crate::vision::{RowsInFlight, DEFAULT_MAX_IMAGE_ROWS_IN_FLIGHT, MAX_IMAGE_ROWS};
-        let mut cfg = cfg();
-        cfg.vision_addr = Some("127.0.0.1:18950".into());
-        assert_eq!(cfg.max_image_rows_in_flight, 80_000, "the default: two requests at the default request cap");
-        let budget = RowsInFlight::new(DEFAULT_MAX_IMAGE_ROWS_IN_FLIGHT);
-        // a request with images holds the most they can take: 1100 rows each, at most the request cap
-        let mut one = prepare(&cfg, &image_request(1)).unwrap();
-        hold_image_rows(&cfg, &budget, &mut one).map_err(|_| ()).unwrap();
-        assert_eq!(budget.in_flight(), MAX_IMAGE_ROWS);
-        let mut a = prepare(&cfg, &image_request(100)).unwrap();
-        hold_image_rows(&cfg, &budget, &mut a).map_err(|_| ()).unwrap();
-        assert_eq!(budget.in_flight(), MAX_IMAGE_ROWS + 40_000);
-        drop(one);
-        // two full requests fit; the third is refused at once: 429, Retry-After, and it holds nothing
-        let mut b = prepare(&cfg, &image_request(40)).unwrap();
-        hold_image_rows(&cfg, &budget, &mut b).map_err(|_| ()).unwrap();
-        assert_eq!(budget.in_flight(), 80_000);
-        for n in [1, 40, 100] {
-            let mut c = prepare(&cfg, &image_request(n)).unwrap();
-            let refusal = hold_image_rows(&cfg, &budget, &mut c).unwrap_err();
-            assert_eq!(refusal.status(), StatusCode::TOO_MANY_REQUESTS);
-            assert_eq!(refusal.headers()["retry-after"], "5");
-            assert!(c.rows_held.is_none());
-        }
-        assert_eq!(budget.in_flight(), 80_000);
-        // a text request is never counted or refused, however full the budget is
-        let mut text = prepare(&cfg, &json!({"messages": [{"role": "user", "content": "hi"}]})).unwrap();
-        assert!(hold_image_rows(&cfg, &budget, &mut text).is_ok() && text.rows_held.is_none());
-        assert_eq!(budget.in_flight(), 80_000);
-        // once the encoder has answered, a request holds what its images take, and others fit again
-        a.rows_held.as_ref().unwrap().shrink_to(38_300);
-        assert_eq!(budget.in_flight(), 78_300);
-        let mut d = prepare(&cfg, &image_request(1)).unwrap();
-        hold_image_rows(&cfg, &budget, &mut d).map_err(|_| ()).unwrap();
-        assert_eq!(budget.in_flight(), 79_400);
-        // a request that ends (answered, failed, or its client gone: the request is dropped) gives its rows back
-        drop(a);
-        drop(b);
-        drop(d);
-        assert_eq!(budget.in_flight(), 0);
-    }
-
-    #[tokio::test]
-    async fn the_refusal_for_rows_in_flight_reads_as_an_api_error() {
-        let mut cfg = cfg();
-        cfg.vision_addr = Some("127.0.0.1:18950".into());
-        let budget = crate::vision::RowsInFlight::new(40_000);
-        let mut a = prepare(&cfg, &image_request(40)).unwrap();
-        hold_image_rows(&cfg, &budget, &mut a).map_err(|_| ()).unwrap();
-        let mut b = prepare(&cfg, &image_request(3)).unwrap();
-        let refusal = hold_image_rows(&cfg, &budget, &mut b).unwrap_err();
-        let body = axum::body::to_bytes(refusal.into_body(), 1 << 20).await.unwrap();
-        let v: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(v["error"]["code"], 429);
-        assert_eq!(v["error"]["type"], "rate_limit_error");
-        let msg = v["error"]["message"].as_str().unwrap();
-        assert!(msg.contains("hold 40000 of 40000 image tokens (--max-image-rows-in-flight)") && msg.contains("3 images and video frames may take up to 3300"), "{msg}");
     }
 
     /// POST a body of `len` bytes to a route that takes its body the way the chat route does, behind

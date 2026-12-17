@@ -17,6 +17,7 @@ enum MsgType : uint16_t {
   kCancel = 0x03,   // Cancel
   kRelease = 0x04,  // Release
   kVisionPrepare = 0x05,  // VisionPrepareHeader, bf16 patches [n_vit_h*n_vit_w][588]
+  kVisionRelease = 0x06,  // uint64 lease: return an unconsumed lease (unknown/repeated ids are a no-op)
   // rank 0 -> front-end
   kHelloEngine = 0x81,  // HelloEngine, char name[name_len]
   kTokens = 0x82,       // TokensHeader, uint32 ids[n], [float logprob[n]], [TopLogprob top[n * n_top]]

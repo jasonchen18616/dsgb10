@@ -18,6 +18,8 @@ pub const T_CANCEL: u16 = 0x03;
 pub const T_RELEASE: u16 = 0x04;
 /// engine-native vision (vision_preproc + engine/vision): request id, nh, nw, n patches, reserved, bf16 patches
 pub const T_VISION_PREPARE: u16 = 0x05;
+/// Return an unconsumed native-vision lease (u64 lease id); unknown/repeated ids are a no-op.
+pub const T_VISION_RELEASE: u16 = 0x06;
 pub const T_HELLO_ENGINE: u16 = 0x81;
 pub const T_TOKENS: u16 = 0x82;
 pub const T_DONE: u16 = 0x83;
@@ -163,6 +165,7 @@ pub enum Frame {
     Cancel { req_id: u64 },
     Release { session_id: u64 },
     VisionPrepare { id: u64, n_vit_h: u32, n_vit_w: u32, patches: Vec<u16> },
+    VisionRelease { lease: u64 },
     HelloEngine(HelloEngine),
     Tokens(Tokens),
     Done(Done),
@@ -250,6 +253,11 @@ impl Frame {
                 for x in patches {
                     w.0.extend_from_slice(&x.to_le_bytes());
                 }
+                w.finish()
+            }
+            Frame::VisionRelease { lease } => {
+                let mut w = W::new(T_VISION_RELEASE);
+                w.u64(*lease);
                 w.finish()
             }
             Frame::HelloEngine(h) => {
@@ -375,6 +383,7 @@ impl Frame {
             }
             T_CANCEL => Frame::Cancel { req_id: r.u64()? },
             T_RELEASE => Frame::Release { session_id: r.u64()? },
+            T_VISION_RELEASE => Frame::VisionRelease { lease: r.u64()? },
             T_VISION_PREPARE => {
                 let id = r.u64()?;
                 let n_vit_h = r.u32()?;
@@ -694,6 +703,17 @@ mod tests {
         assert!(with(part[..part.len() - 8].to_vec()).is_err());
         assert!(with([part.clone(), vec![0]].concat()).is_err());
         assert!(with([part[..4 + 32].to_vec(), vec![0u8; 3 * 5120 * 2]].concat()).is_err());
+    }
+
+    #[test]
+    fn vision_release_is_a_u64_lease_frame() {
+        let f = Frame::VisionRelease { lease: 0x1112_1314_1516_1718 };
+        let b = f.encode();
+        assert_eq!(b.len(), 8 + 8);
+        assert_eq!(u16::from_le_bytes(b[4..6].try_into().unwrap()), T_VISION_RELEASE);
+        assert_eq!(u64::from_le_bytes(b[8..16].try_into().unwrap()), 0x1112_1314_1516_1718);
+        assert_eq!(Frame::decode(T_VISION_RELEASE, &b[8..], |_| 0).unwrap(), f);
+        assert!(Frame::decode(T_VISION_RELEASE, &b[8..12], |_| 0).is_err());
     }
 
     #[test]

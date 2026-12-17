@@ -88,9 +88,13 @@ epilogues that apply bias / BF16 rounding / residual / SwiGLU / GELU at the torc
 * `kFlagImagesLease = 64`: SUBMIT payload is `u32 n`, `ImageSpan spans[n]` (`start, rows,
   u64 hash`), then `u64 lease_ids[n]`; no bf16 rows on the wire. Legacy `kFlagImages=8` inline rows
   remain supported by the decoder.
-* A lease is one-use: SUBMIT consumes it into the request's `r.img`, then erases it. Leases are
-  per connection (cleared when the front-end connection is replaced or closed). Limits: 55,000
-  resident leased rows / 4,096 leases. Engine failure returns an error string; caller can retry.
+* A lease is one-use and is a reference, not a copy: SUBMIT takes a `shared_ptr` to the immutable
+  rows into the request's `r.img` (one block per image), then erases the lease. Leases are per
+  connection (cleared when the front-end connection is replaced or closed). Only 4,096 outstanding
+  leases (metadata) are allowed; their rows share the ledger below and are not charged per lease.
+* `kVisionRelease` (`0x06`, `u64 lease`): return an unconsumed lease; an unknown or repeated id is
+  a no-op. The frontend's `LeaseReturn` guard sends it for every lease it has received when an
+  encode fails, times out or is dropped before SUBMIT, so a partial encode cannot pin rows.
 * Image-session safety keeps the previous invariants: ImageHistory records span start/rows and
   the SHA-256 of the actual rows; changed/reordered/removed images cap the reusable prefix with
   `kFlagReuseCap`; only idle image sessions are continued in place; busy/partial sessions start
@@ -103,11 +107,26 @@ epilogues that apply bias / BF16 rounding / residual / SwiGLU / GELU at the torc
 
 ## Caches and memory
 
-* **Engine rows cache**: `serve.cpp` keeps a process-lifetime LRU keyed by
-  `sha256(patches) || n_vit_h || n_vit_w`, value = shared rows + digest. Limit 55,000 rows
-  (~537 MiB) and 4,096 entries. A hit allocates no GPU work, only a fresh lease with the same
-  digest. Eviction drops the cache's reference but never a lease's (shared_ptr). A front-end
-  reconnect or SUBMIT does not clear it; an engine restart does.
+* **Shared immutable rows**: a cache entry, every lease and every request's `r.img` hold
+  `shared_ptr<const VisionRowBlock>` references to the same immutable rows allocation (one block
+  per image). SUBMIT no longer copies rows: its request keeps the references it received from the
+  lease store, so the same screenshot across turns or users occupies one block. A cache hit adds
+  no ViT work and no new row allocation; it only mints another lease to the same block.
+* **Vision row ledger**: the block constructor adds `rows` to an atomic ledger and its destructor
+  (when the last `shared_ptr` is gone) subtracts them. The budget is
+  `DSGB10_VISION_ROW_BUDGET` unique resident rows (default **110,000**, ~1.05 GiB), covering cache +
+  leases + requests. A cache miss at the row budget first evicts cache-only LRU entries; if every
+  remaining row is still pinned, `kVisionPrepare` returns `native vision row store is busy: ...`
+  and dsfront answers non-streaming requests with HTTP 429 `rate_limit_error` + `Retry-After: 5`
+  (a stream that has already sent its 200 headers gets the same `rate_limit_error` as an SSE error
+  event). A cache eviction drops only the cache reference: blocks held by leases/requests stay
+  alive and remain charged until the last reference is dropped. There is no per-request worst-case
+  row reservation and no front-end `RowsInFlight` gate; `--max-image-rows-in-flight` is accepted
+  and ignored for old launch files.
+* **Engine rows cache LRU**: `serve.cpp` keys entries by `sha256(patches) || n_vit_h || n_vit_w`,
+  value = shared rows + digest, and keeps at most 55,000 cached rows (~537 MiB) and 4,096 entries.
+  A hit allocates no GPU work. A front-end reconnect or SUBMIT does not clear the cache; an engine
+  restart does.
 * **dsfront preprocessing cache**: 512 MiB / 4,096 entries LRU keyed by SHA-256 of raw image bytes,
   holding prepared bf16 patches + grid/rows. A hit skips Pillow work; it still requests a fresh
   lease from the engine. On a miss the image is fetched/decoded/preprocessed and then encoded.
@@ -132,18 +151,19 @@ epilogues that apply bias / BF16 rounding / residual / SwiGLU / GELU at the torc
 |---|---:|
 | images per request | 100 (101 -> 400) |
 | rows per request (`--max-image-rows`) | 55,000 |
-| rows in flight (`--max-image-rows-in-flight`) | 110,000 (two full requests; raised from 55,000 on 2026-12-17) |
+| unique resident rows (`DSGB10_VISION_ROW_BUDGET`, engine ledger) | 110,000 (shared blocks count once) |
 | max rows per image | 1,100 |
 | HTTP request body | 64 MiB by default (413 above) |
 | engine rows cache | 55,000 rows |
+| outstanding leases | 4,096 (metadata; their shared rows are in the ledger) |
 | dsfront patches cache | 512 MiB / 4,096 entries |
 
-`rows_estimate(n, max_rows) = min(n*1100, max_rows)`. A request reserves its estimate before
-encoding and shrinks it to the actual rows afterwards. With 110,000 in flight, two full-size
-100-image requests can coexist; a third request arriving while those estimates are held gets 429
-with `Retry-After: 5` (the gate is not a queue). Large tool-image histories (e.g. 1280x720
-screenshots ~614 rows each) may exceed 55,000 rows at 100 images and get a clear 400. No silent
-truncation.
+The old front-end estimate (`min(images*1100, max_rows)`) and its in-flight reservation are gone:
+before, a request with 44 images reserved 48,400 rows before encoding although it actually needed
+22,163, and held that budget until its reply finished. Now a new block is charged its actual
+`lay.rows` only at allocation; a cache hit (or any other reference to the same block) costs zero
+extra ledger rows. Large tool-image histories (e.g. 1280x720 screenshots ~614 rows each) may exceed
+the single-request cap at 100 images and get a clear 400. No silent truncation.
 A request body of 100 big screenshots, base64-encoded, is close to the 64 MiB default body limit.
 
 ## Verification (GB10, .189, 1214 checkpoint)
@@ -174,10 +194,15 @@ Functional checks performed on the .189 service:
 - a real 43-image DSH tool session: cold prefill 39.1 s; the next turn reused all 43 spans with
   TTFT 0.132 s; 14/14 turns completed (no 4xx/5xx);
 - the service is healthy with the Docker vision container absent; `docker ps` shows no container.
+- after the shared-row change (2026-12-17): three simultaneous 44-image requests with the same PNG
+  all returned HTTP 200 (old 110k estimate gate would reject the third); the service was then
+  restarted with `DSGB10_VISION_ROW_BUDGET=100` (below one 189-row image) and both API spellings
+  returned HTTP 429 `rate_limit_error` / `native vision row store is busy: 0 of 100 unique rows`,
+  then with the default 110,000 both smoke requests were 200 again.
 
-Rust tests: 94 library + 2 main tests passed after the tool-image fixes (`cargo test --locked
---offline`), including new tests for ordered `function_call_output` images and `tool_result`
-images. C++ builds `dsv`, `test_vision`, and `dsgb10_rank` from CMake.
+Rust tests: 92 library + 2 main tests passed after the shared-row change (`cargo test --offline`),
+including ordered `function_call_output` / `tool_result` images, the `VISION_RELEASE` codec, and a
+dropped-caller lease-return test. C++ builds `dsv`, `test_vision`, and `dsgb10_rank` from CMake.
 
 ## Build and run
 
@@ -195,7 +220,8 @@ cd ../frontend && cargo build --release
 # 3. Start: pass the manifest to the engine on rank 0 (service settings use --setenv)
 #    Engine args include: --setenv DSGB10_VISION_WEIGHTS=/home/jason/dsgb10/vision/vision_weights.manifest
 #    The dsfront image path no longer requires --vision-addr.
-#    Keep the deployed limits (e.g. --max-image-rows 55000 --max-image-rows-in-flight 110000).
+#    Per-request cap e.g. --max-image-rows 55000. The engine admits by actual unique rows:
+#    DSGB10_VISION_ROW_BUDGET (default 110000) is read from the rank-0 environment.
 ```
 
 Checks:
@@ -219,8 +245,8 @@ checkout is read-only there).
   Decoded RGB can differ by a few LSBs on arbitrary JPEGs; PNG/RGBA/gray/palette/BMP controls are
   byte-identical in the test set, and the resize/BICUBIC/pad/bf16 stages are byte-exact. If exact
   JPEG parity matters, feed RGB from libjpeg-turbo via the `prepare_rgb` seam.
-- **Cache / gate**: caches are in-process and lost on restart; the row gate uses the worst-case
-  `rows_estimate`; the LRU can evict old images and cause re-encoding on old sessions.
+- **Cache / ledger**: caches are in-process and lost on restart; the row budget counts unique
+  resident shared blocks, and the LRU can evict old images and cause re-encoding on old sessions.
 - **Snapshot thinning**: after a DSH compaction, a fork whose shared prefix is below the first
   surviving snapshot point restarts cold (observed: common prefix 129,721 < first restart point
   131,072, hence TTFT 28.4 s). This is a deliberate sparse-snapshot policy, not a correctness
