@@ -1,11 +1,9 @@
 //! Zero-fork unified-memory pressure monitor with hysteresis for DGX Spark GB10.
 //!
-//! Reads `/proc/meminfo` directly (no subprocesses) and tracks a 5-state pressure machine:
-//!   Normal   : full admission
-//!   Warn     : metrics warning, full admission
-//!   Protect  : reject new heavy media/video requests before video::expand
-//!   Drain    : reject all new requests with 503 Retry-After while in-flight requests finish
-//!   Critical : reject all new requests; supervisor coordinates recovery
+//! Reads `/proc/meminfo` directly. With distinct thresholds, Warn admits all requests
+//! and Protect rejects media only. The default ties both to Drain: below 1536 MiB,
+//! reject new generation requests (text and media) while in-flight work finishes.
+//! Critical below 1024 MiB also rejects generation. Large uploads have a separate gate.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -43,12 +41,12 @@ pub struct PressureThresholds {
 
 impl Default for PressureThresholds {
     fn default() -> Self {
-        // Calibrated for 4x GB10 (steady MemAvailable ~5-8 GiB on 121.7 GiB unified RAM).
+        // Test the most severe level first so Drain wins the three-way tie.
         Self {
-            warn_mib: 4096,
-            protect_mib: 3072,
-            drain_mib: 2048,
-            critical_mib: 1536,
+            warn_mib: 1536,
+            protect_mib: 1536,
+            drain_mib: 1536,
+            critical_mib: 1024,
             hysteresis_mib: 512,
             recover_hold: Duration::from_secs(10),
         }
@@ -187,6 +185,43 @@ fn read_meminfo_mib() -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_admission_has_no_media_only_band() {
+        let m = PressureMonitor::new(true);
+        assert_eq!((m.cfg.warn_mib, m.cfg.protect_mib, m.cfg.drain_mib, m.cfg.critical_mib),
+                   (1536, 1536, 1536, 1024));
+        let t = Instant::now();
+        let mut s = m.st.lock().unwrap();
+        for (mib, expected) in [
+            (3071, PressureLevel::Normal),
+            (2047, PressureLevel::Normal),
+            (1536, PressureLevel::Normal),
+            (1535, PressureLevel::Drain),
+            (1024, PressureLevel::Drain),
+            (1023, PressureLevel::Critical),
+        ] {
+            m.update_locked(&mut s, mib, t);
+            assert_eq!(s.level, expected, "{mib} MiB");
+        }
+    }
+
+    #[test]
+    fn default_recovery_keeps_headroom_and_hold_time() {
+        for (low, level, floor) in [(1535, PressureLevel::Drain, 2048), (1023, PressureLevel::Critical, 1536)] {
+            let m = PressureMonitor::new(true);
+            let mut s = m.st.lock().unwrap();
+            let t = Instant::now();
+            m.update_locked(&mut s, low, t);
+            m.update_locked(&mut s, floor - 1, t + Duration::from_secs(1));
+            m.update_locked(&mut s, floor, t + Duration::from_secs(12));
+            assert_eq!(s.level, level);
+            m.update_locked(&mut s, floor, t + Duration::from_secs(21));
+            assert_eq!(s.level, level);
+            m.update_locked(&mut s, floor, t + Duration::from_secs(22));
+            assert_eq!(s.level, PressureLevel::Normal);
+        }
+    }
 
     #[test]
     fn pressure_escalates_immediately_and_recovers_with_hysteresis() {

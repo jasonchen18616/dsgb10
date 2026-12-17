@@ -223,8 +223,13 @@ is started with `DSGB10_VISION_PAGED=0`. Both client and engine must support pag
   observed free memory before the 12 GiB session pool is offered. Native serving reserves ViT and
   aligner workspaces, one nonblocking stream and reusable I/O buffers up to the per-image limits.
   This avoids device-wide allocation fences per picture. Cache rows persist under the row
-  cap. Keep the process memory guard enabled (default thresholds) — as before, MemAvailable can
-  dip after a start while pages settle.
+  cap. Keep the frontend memory guard enabled. The Engram cache can grow after startup.
+* **Generation admission** (after `v1.6.0-rc.1`): `dsfront` samples local `MemAvailable`, not
+  `MemFree` or a fleet average. Warn, Protect and Drain now share a 1,536 MiB threshold. Below
+  it Drain wins, so new text and media generation requests receive HTTP 503 together; there is
+  no earlier warning or media-only band. Below 1,024 MiB the guard reports Critical. Recovery
+  still uses a 512 MiB margin and a 10-second hold (2,048 MiB from Drain, 1,536 MiB from
+  Critical). This reduces the safety margin, not the memory consumed by the server.
 * **Docker removal**: the PyTorch vision container was stopped and is not started by the service
   script. After removal MemAvailable went roughly 8.35 -> 9.18 GiB on the test box (weights now
   live inside rank0 instead of the sidecar), and the service was verified healthy without it.
@@ -255,7 +260,9 @@ is started with `DSGB10_VISION_PAGED=0`. Both client and engine must support pag
 `--max-inline-mb 512` does **not** raise the ordinary body limit. For larger generation requests,
 send an accurate `Content-Length` with canonical data URLs (Anthropic: base64 image blocks).
 The excess must be removed by compacting actual image parts. Only one large body is admitted at
-a time, with a 180-second upload deadline, memory check and a 500,000 structural-character guard.
+a time, with a 180-second upload deadline and a 500,000 structural-character guard. Independently
+of the generation thresholds, uploads above the ordinary limit require at least `3072 + 4 × floor(body MiB)`
+MiB available, based on the declared body length (for example, 5 GiB for a 512 MiB body).
 Debug dumps and unknown-length bodies use the ordinary limit. Requests over a byte limit return
 413; retry a busy large upload after 429. Transient large inline inputs and ordinary paged source
 bytes have separate 512 MiB pools. These are not caps on total process memory. An 8,192-position
