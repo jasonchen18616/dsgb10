@@ -68,6 +68,13 @@ only 19.30 resident tok/s. We chose three steps. The four-image sample issued fo
 ViT took 1.40 s on the worker, but direct page install took 31 ms total. Large archives with hundreds
 of fresh pictures can still be encoder-bound.
 
+The resident figures above are progress during a competing cold prefill, not standalone decode
+speed. An earlier dedicated C1 code-decode test (before this tuning) measured 150.71 tok/s for the
+integrated native fork versus 148.55 for Mia and 147.27 for the older fork. Thus our single-stream
+decoder was already comparable or slightly ahead in that small two-repetition comparison. The RC's
+single code smoke during final validation measured 159.93 tok/s. Different sharing weights explain
+why Mia can lead during overlap while our steady single-stream decode remains at least on par.
+
 ```sh
 # Run from ds41f-4xgx10-switchless. Test only on an isolated lab instance with a fresh cache per profile.
 python3 tools/long_weave.py --seed 27 --output 4096 --out text.json --rank-log /path/to/rank.0.log

@@ -103,6 +103,19 @@ only 19.30 resident tok/s during the prefill; the release candidate uses three s
 four-image case always encodes four genuinely new images, while two larger text+image runs in
 final validation had cached feature rows. See the [complete protocol, results and limitations](ds41f-4xgx10-switchless/docs/long-weave.md).
 
+**This is a scheduling result, not a slower decoder.** In the earlier dedicated C1 code-decode
+benchmark, before this RC's mixed-workload tuning, the integrated native fork measured
+150.71 tok/s against Mia's 148.55 tok/s (the older fork was 147.27 tok/s). That is steady
+single-stream generation, where our decoder was already at least on par and nominally slightly
+quicker within the noise of that small comparison. The RC does not change the decode arithmetic.
+Its single-run code smoke during final validation measured 159.93 tok/s. The 25.99 tok/s above
+is the **service rate of the resident stream while another request is rebuilding 211K KV
+tokens**, not its standalone decode speed: this profile intentionally gives that new reader a
+larger share of the fleet. Mia reports 37.80 tok/s under the same overlap because its stock
+512-row active window gives the writer more turns. Choose the column by the quantity you need:
+standalone decode, time to first token for a newly opened history, or progress of an already
+streaming answer during that cold read.
+
 After rollout, five **production** requests with zero KV reuse and 256K–747K prompt tokens
 logged 11,489–12,379 tok/s uncached prefill, about 11,870 tok/s weighted. The largest,
 747,076 tokens, reached its first token in 65.026 s. Those five had no recorded decoder
