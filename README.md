@@ -23,6 +23,13 @@
 > See the [integration and validation notes](ds41f-4xgx10-switchless/docs/agent-serving.md) for
 > the differences from upstream and reproducible tests. The performance tables below are historical.
 
+> **Release candidate — dsgb10 `v1.6.0-rc.1` (2026-12-17).** This fork is ready for four-GB10
+> evaluation across its native-vision and agent-serving paths. It includes the v1.5 integration
+> and the new [mixed-workload serving profile](ds41f-4xgx10-switchless/docs/long-weave.md).
+> “RC” means the build, exactness checks and live rollout below passed on our test fleet; it is
+> not a claim of exhaustive hardware or workload coverage. See [validation and known limits](#rc-validation-and-known-limits)
+> before upgrading.
+
 Serve [**DeepSeek-V4.1-Flash-1214**](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) at native FP8/FP4 precision on four NVIDIA DGX Sparks (GB10, 128 GB each) at tensor-parallel 4, over either a **200G ConnectX-7 RoCE switch** (`./start.sh`) or a **switchless 4-box ConnectX-7 ring** (`./start-switchless.sh`). Upstream v1.2 ships **16M total live KV** (16 × 1M context slots); the **dsgb10 deployment runs 12 × 1M slots (12M live KV)** with native vision to keep memory headroom.
 
 ```
@@ -44,7 +51,96 @@ What you get with `./start.sh`:
   - Anthropic: `POST /v1/messages`, `POST /v1/messages/count_tokens`
   - Monitoring: `GET /health`, `GET /metrics`
 
-## Performance
+## RC focus: long histories beside live generation
+
+Opening an old conversation is not necessarily a cache hit: text similarity does not fill an
+engine slot whose KV has been evicted or belongs to another model build. The RC targets that
+workload and the opposite failure mode, a resident decoder falling back to one-token runs
+whenever the reader is paged or resumed.
+
+- **Size the work to what must be computed.** With one or two active decoders, a long uncached
+  suffix can use 8,192-row encoder pieces instead of the 2,048-row short-turn window. Short
+  turns, larger batches and idle prefill retain their existing policies. Gap feedback can
+  shrink later pieces; the 260 ms objective is soft, not a latency guarantee.
+- **Make each generation turn useful.** Long-read turns may verify up to three speculative
+  steps. Layer boundaries preserve in-flight encoder work and a staged image page keeps its
+  bounds through its own slices and replay. A blocked page poll does not spend fairness credit.
+- **Keep validated Copy Draft state across pauses.** Eligible solo copy requests carry their
+  matcher and bounded verified prefix across planned pauses, invalidating on replacement,
+  mode changes, batch joins, cancellation or a bad prefix. Routine pause logs are summarized;
+  `DSGB10_COPY_RESUME=0` reverts this optimization.
+- **Move complete image rows without the CPU-socket bottleneck.** The RC mapped page transport
+  uses the existing ordered GPU ring, with an optional cross-rank SHA-256 check, while limiting
+  queued vision work to four layers at a time. Page bounds remain on the control channel.
+  See [paged image history](ds41f-4xgx10-switchless/docs/native-vision.md#paged-image-history).
+
+### Measured on the four-GB10 test fleet
+
+These are **controlled synthetic tests**, not a replay of private conversations. Each row is
+one run on the same TP4 fleet with a fresh engine cache and a separate profile launch. The
+resident request primes about 275K text tokens, reuses them, and generates up to 4,096 tokens.
+After output is flowing, a different ~211K-token request is inserted and must rebuild its KV.
+“Resident tok/s” is generation during the cold request's prefill window, not whole-request
+decode speed. The two native builds produce matching output hashes on these probes.
+
+| Cold insertion beside a resident decoder | Previous dsgb10 | Mia stock v1.5 | **dsgb10 v1.6.0-rc.1** |
+|---|---:|---:|---:|
+| Text: time to first content in new conversation | 27.99 s | 67.13 s | **25.08 s** |
+| Text: resident generation while that prefill runs | 15.23 tok/s | 37.80 tok/s | **25.99 tok/s** |
+| Text: worst resident content gap | 106.67 ms | **74.13 ms** | 208.16 ms |
+| Text: content time to finish 4,096 resident tokens | 67.05 s | 83.55 s | **62.43 s** |
+| Four fresh 720p images: time to first content | 30.75 s | — | **26.04 s** |
+| Four fresh 720p images: resident generation during prefill | 15.03 tok/s | — | **27.49 tok/s** |
+| Varied-symbol synthetic text + four fresh 720p images: first content | 32.28 s | — | **27.06 s** |
+| Same varied/images case: resident generation during prefill | 13.69 tok/s | — | **24.66 tok/s** |
+
+The previous/new comparison uses the same frontend and native defaults; Mia is a **stock
+upstream profile** with its 512-row active window and 5/4 draft settings, not a kernel-only
+comparison. The tradeoff is explicit: Mia gives the resident writer substantially higher
+throughput and lower gaps, but the newly opened conversation waits much longer. This RC favors
+making both usable. A two-step trial reached first content sooner on text (22.29 s) but served
+only 19.30 resident tok/s during the prefill; the release candidate uses three steps. The
+four-image case always encodes four genuinely new images, while two larger text+image runs in
+final validation had cached feature rows. See the [complete protocol, results and limitations](ds41f-4xgx10-switchless/docs/long-weave.md).
+
+After rollout, five **production** requests with zero KV reuse and 256K–747K prompt tokens
+logged 11,489–12,379 tok/s uncached prefill, about 11,870 tok/s weighted. The largest,
+747,076 tokens, reached its first token in 65.026 s. Those five had no recorded decoder
+interleaving during prefill. Under the controlled resident-writer test above, the effective
+cold throughput for the larger workloads is about 8.1–8.5K tok/s when the whole wait is counted,
+including the time spent serving the resident writer. Single-request 10K+ measurements should
+not be presented as a concurrent-load guarantee.
+
+### RC validation and known limits
+
+- **Checks exercised:** CUDA fused-kernel reference checks (1,359 passed), speculative batch
+  checks (4,796,434 passed), scheduler and ring-loss models (841,788 and 75,958 states),
+  2,200 sliced Copy Resume cases, and Copy Draft output matching its uninterrupted reference
+  (758 accepted drafts across 17 copy steps). The live suite passed Chat, Responses and
+  Anthropic tool flows, 8/8 concurrent-vs-solo replies, 8/8 saved replies, EXIF and replacement,
+  cancellation, and a 1,000-image paged history with warm resend, append, replacement and
+  post-cancel recovery. The restored deployment reported no watchdog, numerical-corruption or
+  error-log entries. The legacy video check was skipped in this round because PyAV was absent.
+- **Deployment scope:** test and rollout used one four-GB10 fleet and the recipe's direct-opposite
+  transport. This RC round did not claim a separate physical-switchless validation, a new
+  sampling-accuracy matrix, or parity with every optional profile. The historical tables
+  below are retained for reference and are not the evidence for these numbers.
+- **Latency:** Prefill and decode share the fleet. Expect larger gaps while a big history or
+  fresh image encoder is running; worst resident gaps above are **208 ms** on the text case
+  and **264 ms** on the four-image case. “Cold” above refers to conversation KV reuse, not
+  necessarily fresh image encoding. A history full of new large images remains encoder-bound.
+- **Upgrade together:** stop all four ranks, back up binaries and configuration, and install
+  the matching rank/frontend build. A new rank protocol or algorithm profile invalidates kept
+  KV, so the first old conversation after an upgrade may need a cold read. Keep rank binaries
+  and decision knobs identical across the fleet. To revert just the new scheduling policy set
+  `DSGB10_PF_LONG_ROWS=0`, `DSGB10_COPY_RESUME=0`, `DSGB10_VISION_RING=0` and
+  `DSGB10_VISION_QUEUE_LAYERS=0`; to revert any incompatible code change, restore the previous
+  paired binaries. See [configuration](#configuration) for defaults.
+
+## Historical performance (upstream v1.2 reference)
+
+These upstream figures are retained for context. They use a different workload/profile from
+the mixed cold-read-plus-resident-generator tests above.
 
 Measured with [**sparkDash**](https://github.com/MiaAI-Lab/sparkDash) on four DGX Sparks (`spark1`–`spark4`) over a 200G ConnectX-7 RoCE switch (`DSGB10_RING_DIRECT=2`, `DSGB10_RING_RSBAL=1`, `DSGB10_WIDE=64`, `DSGB10_COPY=1`, `DSGB10_GSAMPLE=2`, `DSGB10_GCOUPLE=0`, `DSGB10_BATCH_EXACT=1`, `OEA=off`).
 

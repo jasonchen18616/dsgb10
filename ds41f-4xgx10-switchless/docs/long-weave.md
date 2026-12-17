@@ -81,3 +81,13 @@ The three-protocol checks, 8/8 concurrent vs solo, 8/8 saved replies, EXIF and 1
 images passed. The last case encoded 998 images and read two from disk; a full resend hit 185,080 of
 185,081 positions and transmitted zero image rows. Addition, replacement and post-cancel follow-up passed.
 The video check was skipped (no PyAV). Only the direct fleet was tested live, not a physical switchless ring.
+
+## First production observations
+
+The default launcher for `v1.6.0-rc.1` carries this profile. In its first live test, five requests
+with zero KV reuse and 256K–747K prompt tokens logged 11,489–12,379 tok/s uncached prefill
+(about 11,870 tok/s weighted over 187.13 seconds). The 747,076-token request reached its first
+token in 65.026 seconds; the other four were 352,201, 256,263, 553,990 and 311,715 tokens.
+The 352K and 256K requests carried 43 and 50 page-cached images, with no new ViT encodes.
+These large cold reads had no recorded decoder interleaving during their lifetime. This is
+complementary production evidence, not a substitute for the controlled overlapping runs above.
