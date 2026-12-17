@@ -1006,9 +1006,6 @@ impl Gen {
                         return None;
                     }
                 }
-                // Vision results belong to `EngineClient::encode_vision`'s pending request, not to
-                // a generation stream; no client of this receiver expects one.
-                EngineEvent::Vision(_) => {}
                 EngineEvent::Done(d) => {
                     self.done = true;
                     // the engine is done with it: its tokens leave the in-flight context now
@@ -1082,7 +1079,7 @@ impl Gen {
                         }
                     }
                     eprintln!(
-                        "req {} session {}: prompt {} (cached {}), completion {}, {}; ttft {:.3} s, {:.1} tok/s",
+                        "req {} session {}: prompt {} (cached {}), completion {}, {}; ttft {:.3} s, {:.1} tok/s; handler_ttft_ms={}",
                         self.req_id,
                         self.session_id,
                         usage.prompt,
@@ -1090,7 +1087,8 @@ impl Gen {
                         usage.completion,
                         finish.as_str(),
                         ttft,
-                        if total > ttft { usage.completion as f64 / (total - ttft) } else { 0.0 }
+                        if total > ttft { usage.completion as f64 / (total - ttft) } else { 0.0 },
+                        self.first_token.map(|t| (t - self.received_at).as_millis().to_string()).unwrap_or_else(|| "-".into())
                     );
                     let stop_sequence = if finish == Finish::Stop { self.stopper.matched().map(str::to_string) } else { None };
                     return Some(Ok(End { finish, usage, stop_sequence }));
@@ -1359,7 +1357,14 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     let bad = |msg: String| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
     // Each URL fetch can take 20 s; allow a full 100-image request to finish encoding.
     let image_timeout = Duration::from_secs(90 + 20 * p.images.len().saturating_sub(1) as u64);
-    let enc = crate::vision::encode_native(&app.engine, &p.images, image_timeout, app.cfg.max_image_rows).await.map_err(|e| {
+    // Tokenizing placeholders does not depend on vision. Expand them only after both jobs finish.
+    let mut batch = app.engine.vision_batch().map_err(|e| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", e))?;
+    let started = Instant::now();
+    let ep = EncodedPrompt { text: p.prompt.clone(), special_spans: p.special_spans.clone() };
+    let tok = app.tok.clone();
+    let threads = app.cfg.tokenize_threads;
+    let tokenization = tokio::task::spawn_blocking(move || (tok.encode_prompt(&ep, threads), started.elapsed()));
+    let (enc, stats) = crate::vision::encode_native(&mut batch, &p.images, image_timeout, app.cfg.max_image_rows).await.map_err(|e| {
         if crate::vision::is_request_error(&e) {
             bad(e)
         } else if crate::vision::is_row_store_busy(&e) {
@@ -1368,19 +1373,9 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
             ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", e)
         }
     })?;
-    // These leases are not committed to the engine until `submit` succeeds. If tokenization,
-    // validation or anything else fails in between, return them instead of pinning their shared rows.
-    let mut pending_leases = crate::vision::LeaseReturn::new(&app.engine);
-    for &lease in &enc.leases {
-        pending_leases.push(lease);
-    }
+    // `batch` owns all grants, including partial hits, until submit succeeds on the same connection.
     let use_lease = !enc.leases.is_empty();
-    let ids = {
-        let (app2, ep) = (app.clone(), EncodedPrompt { text: p.prompt.clone(), special_spans: p.special_spans.clone() });
-        tokio::task::spawn_blocking(move || app2.tok.encode_prompt(&ep, app2.cfg.tokenize_threads))
-            .await
-            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string()))?
-    };
+    let (ids, tokenize) = tokenization.await.map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string()))?;
     let (ids, starts) = crate::vision::expand(&ids, &enc.rows).map_err(bad)?;
     // Strong identity of the exact bf16 rows: the engine's digests for leased rows, or hashes of the
     // legacy inline buffer, computed before `payload` consumes it.
@@ -1441,10 +1436,9 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         images: Some(crate::vision::payload(&starts, enc)), // spans + lease ids (or legacy inline rows)
         prediction: Vec::new(),
     };
-    let (req_id, rx) = match app.engine.submit(submit) {
+    let (req_id, rx) = match batch.submit(submit) {
         Ok(x) => {
             guard.disarm();
-            pending_leases.disarm();
             x
         }
         Err(e) => {
@@ -1453,9 +1447,8 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         }
     };
     eprintln!(
-        "req {req_id} images: {n_images} ({n_rows} rows), encoder {encoder_ms:.0} ms; prompt {} ids, prefix {} ids; {plan_desc}",
-        ids.len(),
-        reused
+        "req {req_id} images: {n_images} ({n_rows} rows), encoder {encoder_ms:.0} ms; prompt {} ids, prefix {} ids; {plan_desc}; lookup_hits={} batches={} patch_bytes={} tokenize_ms={} handler_to_submit_ms={}",
+        ids.len(), reused, stats.hits, stats.lookups, stats.patch_bytes, tokenize.as_millis(), received_at.elapsed().as_millis()
     );
     Ok(Gen {
         app: app.clone(),
@@ -1737,7 +1730,12 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
                 }
             }
         };
-        let mut gen = match start(&app, &p, pass, received_at).await {
+        let started = tokio::select! {
+            // Only the image path defers all session mutations until after its last await.
+            _ = tx.closed(), if !p.images.is_empty() => return,
+            result = start(&app, &p, pass, received_at) => result,
+        };
+        let mut gen = match started {
             Ok(g) => g,
             Err(e) => {
                 send_all(&tx, wire.error(&e)).await;
@@ -2303,11 +2301,6 @@ pub(crate) mod tests {
         assert!(p.prompt.ends_with("<｜User｜>hi<｜Assistant｜><think>"));
         assert_eq!((p.max_tokens, p.tools, p.mode), (32768, true, ThinkingMode::Thinking));
         assert_eq!(p.stops, vec!["x".to_string()]);
-    }
-
-    fn image_request(n: usize) -> Value {
-        let image = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}});
-        json!({"messages": [{"role": "user", "content": vec![image; n]}]})
     }
 
     /// POST a body of `len` bytes to a route that takes its body the way the chat route does, behind

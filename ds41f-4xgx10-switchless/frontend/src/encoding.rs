@@ -413,18 +413,20 @@ pub fn merge_tool_messages(messages: &[Value], enc: Encoding) -> Vec<Value> {
         let mut msg = msg.clone();
         match role(&msg) {
             Some("tool") => {
-                let mut content = get(&msg, "content").cloned().unwrap_or(json!(""));
-                if enc.is_1017_plus()
+                let field = if enc.is_1017_plus()
                     && truthy(get(&msg, "content_blocks"))
                     && !matches!(get(&msg, "content"), Some(Value::String(_)))
                 {
-                    content = get(&msg, "content_blocks").unwrap().clone();
-                }
-                let block = json!({
+                    "content_blocks"
+                } else {
+                    "content"
+                };
+                // Move the nested tool result: json! would serialize all its data URLs again.
+                let mut block = json!({
                     "type": "tool_result",
                     "tool_use_id": get(&msg, "tool_call_id").cloned().unwrap_or(json!("")),
-                    "content": content,
                 });
+                block["content"] = obj_mut(&mut msg).remove(field).unwrap_or(json!(""));
                 let last_is_merged_user = merged
                     .last()
                     .map_or(false, |m| role(m) == Some("user") && get(m, "content_blocks").is_some());
@@ -433,7 +435,9 @@ pub fn merge_tool_messages(messages: &[Value], enc: Encoding) -> Vec<Value> {
                         b.push(block);
                     }
                 } else {
-                    merged.push(json!({"role": "user", "content_blocks": [block]}));
+                    let mut user = json!({"role": "user"});
+                    user["content_blocks"] = Value::Array(vec![block]);
+                    merged.push(user);
                 }
             }
             Some("user") => {
@@ -491,23 +495,20 @@ pub fn sort_tool_results_by_call_order(messages: &mut [Value]) {
                     }
                 }
             }
-        } else if r.as_deref() == Some("user") && truthy(get(msg, "content_blocks")) {
-            let blocks = match get(msg, "content_blocks").and_then(Value::as_array) {
-                Some(b) => b.clone(),
-                None => continue,
-            };
-            let is_tr = |b: &Value| get_str(b, "type") == Some("tool_result");
-            let mut tool_blocks: Vec<Value> = blocks.iter().filter(|b| is_tr(b)).cloned().collect();
-            if tool_blocks.len() > 1 && !order.is_empty() {
+        } else if r.as_deref() == Some("user") && !order.is_empty() {
+            let Some(blocks) = msg.get_mut("content_blocks").and_then(Value::as_array_mut) else { continue };
+            let positions: Vec<_> = blocks.iter().enumerate()
+                .filter_map(|(i, b)| (get_str(b, "type") == Some("tool_result")).then_some(i)).collect();
+            if positions.len() > 1 {
+                let mut tool_blocks: Vec<_> = positions.iter().map(|&i| blocks[i].take()).collect();
                 let key_of = |b: &Value| {
                     let id = to_json(get(b, "tool_use_id").unwrap_or(&json!("")));
                     order.iter().find(|(k, _)| *k == id).map_or(0, |(_, i)| *i)
                 };
                 tool_blocks.sort_by_key(|b| key_of(b)); // stable, like Python's sorted
-                let mut it = tool_blocks.into_iter();
-                let new_blocks: Vec<Value> =
-                    blocks.into_iter().map(|b| if is_tr(&b) { it.next().unwrap() } else { b }).collect();
-                obj_mut(msg).insert("content_blocks".into(), Value::Array(new_blocks));
+                for (i, block) in positions.into_iter().zip(tool_blocks) {
+                    blocks[i] = block;
+                }
             }
         }
     }
@@ -517,20 +518,20 @@ fn is_image_block(b: &Value) -> bool {
     matches!(get_str(b, "type"), Some("image") | Some("image_url"))
 }
 
-fn extract_image(b: &Value) -> Result<Value, EncodeError> {
+fn extract_image(b: &mut Value) -> Result<Value, EncodeError> {
     let mut rec = Map::new();
     rec.insert("type".into(), json!("image"));
     if get_str(b, "type") == Some("image_url") {
-        let url = match get(b, "image_url") {
-            Some(Value::String(s)) => json!(s),
-            Some(v) if truthy(Some(v)) => get(v, "url").cloned().unwrap_or(json!("")),
+        let url = match b.get_mut("image_url").map(Value::take) {
+            Some(s @ Value::String(_)) => s,
+            Some(mut v) if truthy(Some(&v)) => v.get_mut("url").map(Value::take).unwrap_or(json!("")),
             _ => json!(""),
         };
         rec.insert("url".into(), url);
     } else {
         for k in ["source", "url", "data"] {
-            if let Some(v) = get(b, k) {
-                rec.insert(k.into(), v.clone());
+            if let Some(v) = b.get_mut(k) {
+                rec.insert(k.into(), v.take());
             }
         }
     }
@@ -540,39 +541,24 @@ fn extract_image(b: &Value) -> Result<Value, EncodeError> {
     Ok(Value::Object(rec))
 }
 
-fn process_image_blocks(blocks: &[Value]) -> Result<(Vec<Value>, Vec<Value>), EncodeError> {
-    let mut new_blocks = Vec::new();
-    let mut images = Vec::new();
+fn process_image_blocks(blocks: &mut [Value], images: &mut Vec<Value>) -> Result<(), EncodeError> {
     for block in blocks {
-        if !block.is_object() {
-            new_blocks.push(block.clone());
-            continue;
-        }
         if is_image_block(block) {
-            new_blocks.push(json!({"type": "text", "text": IMAGE_PLACEHOLDER, "_special_image": true}));
             images.push(extract_image(block)?);
-        } else if get_str(block, "type") == Some("tool_result") && get(block, "content").map_or(false, Value::is_array) {
-            let mut b = block.clone();
-            let inner = get(block, "content").unwrap().as_array().unwrap().clone();
-            let (nb, nested) = process_image_blocks(&inner)?;
-            obj_mut(&mut b).insert("content".into(), Value::Array(nb));
-            new_blocks.push(b);
-            images.extend(nested);
+            *block = json!({"type": "text", "text": IMAGE_PLACEHOLDER, "_special_image": true});
+        } else if get_str(block, "type") == Some("tool_result") {
+            if let Some(inner) = block.get_mut("content").and_then(Value::as_array_mut) {
+                process_image_blocks(inner, images)?;
+            }
         } else if get_str(block, "type") == Some("text") {
             let text = or_empty(get(block, "text"));
             if text.contains(IMAGE_PLACEHOLDER) {
                 return Err(err("Text block contains the image placeholder. Images should be separate content blocks."));
             }
-            let mut b = block.clone();
-            if let Some(o) = b.as_object_mut() {
-                o.shift_remove("_special_image");
-            }
-            new_blocks.push(b);
-        } else {
-            new_blocks.push(block.clone());
+            obj_mut(block).shift_remove("_special_image");
         }
     }
-    Ok((new_blocks, images))
+    Ok(())
 }
 
 /// The image placeholder typed as ordinary text (a doc, a log, an error message quoted back) is not an
@@ -608,26 +594,27 @@ fn validate_no_image_sp_tokens(msg: &Value) -> Result<(), EncodeError> {
 
 /// encoding.py process_image_messages: list content becomes content_blocks, images become placeholders.
 pub fn process_image_messages(messages: &[Value]) -> Result<(Vec<Value>, Vec<Value>), EncodeError> {
-    let mut processed = Vec::new();
+    process_owned_images(messages.to_vec())
+}
+
+fn process_owned_images(mut messages: Vec<Value>) -> Result<(Vec<Value>, Vec<Value>), EncodeError> {
     let mut images = Vec::new();
-    for msg in messages {
-        let mut msg = msg.clone();
+    for msg in &mut messages {
         if !msg.is_object() {
             return Err(err("message must be an object"));
         }
-        validate_no_image_sp_tokens(&msg)?;
-        if get(&msg, "content").map_or(false, Value::is_array) && get(&msg, "content_blocks").is_none() {
-            let c = obj_mut(&mut msg).shift_remove("content").unwrap();
-            obj_mut(&mut msg).insert("content_blocks".into(), c);
+        validate_no_image_sp_tokens(msg)?;
+        if get(msg, "content").map_or(false, Value::is_array) && get(msg, "content_blocks").is_none() {
+            let c = obj_mut(msg).shift_remove("content").unwrap();
+            obj_mut(msg).insert("content_blocks".into(), c);
         }
-        if truthy(get(&msg, "content_blocks")) {
-            let blocks = get(&msg, "content_blocks").unwrap().as_array().cloned().ok_or_else(|| err("content_blocks must be a list"))?;
-            let (nb, imgs) = process_image_blocks(&blocks)?;
-            images.extend(imgs);
-            let needs_content = !matches!(get(&msg, "content"), Some(Value::String(_)));
+        if truthy(get(msg, "content_blocks")) {
+            let needs_content = !matches!(get(msg, "content"), Some(Value::String(_)));
+            let blocks = msg["content_blocks"].as_array_mut().ok_or_else(|| err("content_blocks must be a list"))?;
+            process_image_blocks(blocks, &mut images)?;
             if needs_content {
                 let mut texts = Vec::new();
-                for b in &nb {
+                for b in blocks {
                     if b.is_object() && get_str(b, "type") == Some("text") {
                         match get(b, "text") {
                             None => texts.push(String::new()),
@@ -636,13 +623,11 @@ pub fn process_image_messages(messages: &[Value]) -> Result<(Vec<Value>, Vec<Val
                         }
                     }
                 }
-                obj_mut(&mut msg).insert("content".into(), json!(texts.join("\n\n")));
+                obj_mut(msg).insert("content".into(), Value::String(texts.join("\n\n")));
             }
-            obj_mut(&mut msg).insert("content_blocks".into(), Value::Array(nb));
         }
-        processed.push(msg);
     }
-    Ok((processed, images))
+    Ok((messages, images))
 }
 
 // ------------------------------------------------------------------ rendering
@@ -1089,12 +1074,13 @@ pub fn encode_messages_prompt(messages: &[Value], o: &EncodeOptions) -> Result<(
         for m in ctx.iter().chain(messages) {
             validate_no_image_sp_tokens(m)?;
         }
-        let context = merge_tool_messages(ctx, o.encoding);
-        let mut all: Vec<Value> = context.iter().cloned().chain(merge_tool_messages(messages, o.encoding)).collect();
+        let mut all = merge_tool_messages(ctx, o.encoding);
+        let context_len = all.len();
+        all.extend(merge_tool_messages(messages, o.encoding));
         sort_tool_results_by_call_order(&mut all); // in place, so the context comes out sorted too
-        let merged = all.split_off(context.len());
-        let context = if all.is_empty() { Vec::new() } else { process_image_messages(&all)?.0 };
-        let (processed, images) = process_image_messages(&merged)?;
+        let merged = all.split_off(context_len);
+        let context = process_owned_images(all)?.0;
+        let (processed, images) = process_owned_images(merged)?;
         let prompt = encode_messages_text(&processed, o, &context)?;
         return Ok((prompt, images));
     }
@@ -1764,6 +1750,27 @@ impl StreamParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_images_follow_call_order_without_moving_intervening_text() {
+        let mut msgs = vec![
+            json!({"role":"assistant","tool_calls":[{"id":"first"},{"id":"second"}]}),
+            json!({"role":"user","content_blocks":[
+                {"type":"tool_result","tool_use_id":"second","content":[{"type":"image_url","image_url":{"url":"B"}}]},
+                {"type":"text","text":"middle","_special_image":true},
+                {"type":"tool_result","tool_use_id":"first","content":[{"type":"image","source":{"data":"A"}}]},
+                {"type":"tool_result","tool_use_id":"second","content":[{"type":"image_url","image_url":"C"}]}
+            ]}),
+        ];
+        sort_tool_results_by_call_order(&mut msgs);
+        let (msgs, images) = process_owned_images(msgs).unwrap();
+        assert_eq!(images.len(), 3);
+        assert_eq!(images[0]["source"]["data"], "A");
+        assert_eq!(images[1]["url"], "B");
+        assert_eq!(images[2]["url"], "C");
+        assert_eq!(msgs[1]["content_blocks"][1], json!({"type":"text","text":"middle"}));
+        assert_eq!(msgs[1]["content_blocks"][0]["content"][0]["text"], IMAGE_PLACEHOLDER);
+    }
 
     /// A tool loop with no tools declared: 1017 keeps the turn's reasoning across the tool result,
     /// V4.1 drops it (the byte-exact check is enccheck against each encoding.py).

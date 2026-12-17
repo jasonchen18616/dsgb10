@@ -20,6 +20,10 @@ pub const T_RELEASE: u16 = 0x04;
 pub const T_VISION_PREPARE: u16 = 0x05;
 /// Return an unconsumed native-vision lease (u64 lease id); unknown/repeated ids are a no-op.
 pub const T_VISION_RELEASE: u16 = 0x06;
+// Only send LOOKUP if the current HELLO_ENGINE frame advertised this bit in its header.
+pub const CAP_VISION_LOOKUP: u16 = 1;
+pub const T_VISION_LOOKUP: u16 = 0x07;
+pub const T_VISION_LOOKUP_RESULT: u16 = 0x85;
 pub const T_HELLO_ENGINE: u16 = 0x81;
 pub const T_TOKENS: u16 = 0x82;
 pub const T_DONE: u16 = 0x83;
@@ -55,6 +59,13 @@ pub struct VisionResult {
     pub error: String,
     pub data: Vec<u8>,
     pub lease: u64,
+    pub digest: [u8; 32],
+}
+
+/// Only learned from a successful engine reply, never supplied by an HTTP client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VisionKey {
+    pub rows: u32,
     pub digest: [u8; 32],
 }
 
@@ -166,6 +177,8 @@ pub enum Frame {
     Release { session_id: u64 },
     VisionPrepare { id: u64, n_vit_h: u32, n_vit_w: u32, patches: Vec<u16> },
     VisionRelease { lease: u64 },
+    VisionLookup { id: u64, keys: Vec<VisionKey> },
+    VisionLookupResult { id: u64, busy: bool, leases: Vec<u64> },
     HelloEngine(HelloEngine),
     Tokens(Tokens),
     Done(Done),
@@ -210,6 +223,18 @@ impl W {
     }
 }
 
+/// Serialize directly from the preprocessing cache. No intermediate clone of a multi-MiB image.
+pub(crate) fn vision_prepare(id: u64, h: u32, w: u32, patches: &[u16]) -> Vec<u8> {
+    assert_eq!(patches.len(), h as usize * w as usize * 588);
+    let mut buf = W::new(T_VISION_PREPARE);
+    buf.0.reserve_exact(24 + patches.len() * 2);
+    buf.u64(id).u32(h).u32(w).u32(h * w).u32(0);
+    for x in patches {
+        buf.0.extend_from_slice(&x.to_le_bytes());
+    }
+    buf.finish()
+}
+
 impl Frame {
     pub fn encode(&self) -> Vec<u8> {
         match self {
@@ -246,12 +271,21 @@ impl Frame {
                 w.u64(*session_id);
                 w.finish()
             }
-            Frame::VisionPrepare { id, n_vit_h, n_vit_w, patches } => {
-                let mut w = W::new(T_VISION_PREPARE);
-                assert_eq!(patches.len(), (*n_vit_h as usize) * (*n_vit_w as usize) * 588);
-                w.u64(*id).u32(*n_vit_h).u32(*n_vit_w).u32(*n_vit_h * *n_vit_w).u32(0);
-                for x in patches {
-                    w.0.extend_from_slice(&x.to_le_bytes());
+            Frame::VisionPrepare { id, n_vit_h, n_vit_w, patches } => vision_prepare(*id, *n_vit_h, *n_vit_w, patches),
+            Frame::VisionLookup { id, keys } => {
+                let mut w = W::new(T_VISION_LOOKUP);
+                w.u64(*id).u32(keys.len() as u32).u32(0);
+                for key in keys {
+                    w.u32(key.rows);
+                    w.0.extend_from_slice(&key.digest);
+                }
+                w.finish()
+            }
+            Frame::VisionLookupResult { id, busy, leases } => {
+                let mut w = W::new(T_VISION_LOOKUP_RESULT);
+                w.u64(*id).u32(leases.len() as u32).u32(u32::from(*busy));
+                for &lease in leases {
+                    w.u64(lease);
                 }
                 w.finish()
             }
@@ -384,6 +418,36 @@ impl Frame {
             T_CANCEL => Frame::Cancel { req_id: r.u64()? },
             T_RELEASE => Frame::Release { session_id: r.u64()? },
             T_VISION_RELEASE => Frame::VisionRelease { lease: r.u64()? },
+            T_VISION_LOOKUP | T_VISION_LOOKUP_RESULT => {
+                let id = r.u64()?;
+                let n = r.u32()? as usize;
+                let status = r.u32()?;
+                if !(1..=crate::vision::MAX_IMAGES).contains(&n) || status > u32::from(ty == T_VISION_LOOKUP_RESULT) {
+                    return Err("invalid vision lookup header".into());
+                }
+                if ty == T_VISION_LOOKUP {
+                    let mut keys = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        let rows = r.u32()?;
+                        let digest = r.bytes(32)?.try_into().unwrap();
+                        if !(3..=crate::vision::MAX_IMAGE_ROWS).contains(&(rows as usize)) || digest == [0; 32] {
+                            return Err("invalid vision lookup key".into());
+                        }
+                        keys.push(VisionKey { rows, digest });
+                    }
+                    Frame::VisionLookup { id, keys }
+                } else {
+                    let mut leases = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        let lease = r.u64()?;
+                        if lease != 0 && (status != 0 || leases.contains(&lease)) {
+                            return Err("invalid vision lookup grants".into());
+                        }
+                        leases.push(lease);
+                    }
+                    Frame::VisionLookupResult { id, busy: status != 0, leases }
+                }
+            }
             T_VISION_PREPARE => {
                 let id = r.u64()?;
                 let n_vit_h = r.u32()?;
@@ -496,6 +560,10 @@ impl<'a> R<'a> {
 
 /// Read one frame: (type, payload). Ok(None) on a clean end of stream between frames.
 pub async fn read_frame<Rd: AsyncRead + Unpin>(rd: &mut Rd) -> std::io::Result<Option<(u16, Vec<u8>)>> {
+    Ok(read_with_flags(rd).await?.map(|(ty, _, p)| (ty, p)))
+}
+
+pub(crate) async fn read_with_flags<Rd: AsyncRead + Unpin>(rd: &mut Rd) -> std::io::Result<Option<(u16, u16, Vec<u8>)>> {
     let mut h = [0u8; 8];
     match rd.read_exact(&mut h).await {
         Ok(_) => {}
@@ -504,17 +572,42 @@ pub async fn read_frame<Rd: AsyncRead + Unpin>(rd: &mut Rd) -> std::io::Result<O
     }
     let size = u32::from_le_bytes(h[..4].try_into().unwrap()) as usize;
     let ty = u16::from_le_bytes(h[4..6].try_into().unwrap());
-    if size > MAX_FRAME {
+    let flags = u16::from_le_bytes(h[6..8].try_into().unwrap());
+    if size > MAX_FRAME || (ty == T_VISION_LOOKUP_RESULT && size > 16 + 8 * crate::vision::MAX_IMAGES) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("frame of {size} bytes")));
     }
     let mut p = vec![0u8; size];
     rd.read_exact(&mut p).await?;
-    Ok(Some((ty, p)))
+    Ok(Some((ty, flags, p)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vision_lookup_wire_and_bounds() {
+        let key = VisionKey { rows: 189, digest: [13; 32] };
+        let q = Frame::VisionLookup { id: 17, keys: vec![key; 3] };
+        let a = Frame::VisionLookupResult { id: 17, busy: false, leases: vec![111, 0, 112] };
+        for (frame, ty, width) in [(q, T_VISION_LOOKUP, 36), (a, T_VISION_LOOKUP_RESULT, 8)] {
+            let b = frame.encode();
+            assert_eq!(b.len(), 8 + 16 + 3 * width);
+            assert_eq!(u16::from_le_bytes(b[4..6].try_into().unwrap()), ty);
+            let decode = |p: &[u8]| Frame::decode(ty, p, |_| 0);
+            assert_eq!(decode(&b[8..]).unwrap(), frame);
+            assert!(decode(&b[8..b.len() - 1]).is_err());
+            for (at, value) in [(8, 0u32), (8, 101), (12, 2)] {
+                let mut p = b[8..].to_vec();
+                p[at..at + 4].copy_from_slice(&value.to_le_bytes());
+                assert!(decode(&p).is_err());
+            }
+        }
+        for (busy, leases) in [(true, vec![0, 0]), (true, vec![1, 0]), (false, vec![1, 1])] {
+            let b = Frame::VisionLookupResult { id: 1, busy, leases: leases.clone() }.encode();
+            assert_eq!(Frame::decode(T_VISION_LOOKUP_RESULT, &b[8..], |_| 0).is_ok(), leases == [0, 0]);
+        }
+    }
 
     #[test]
     fn a_submit_with_images_is_one_allocation() {

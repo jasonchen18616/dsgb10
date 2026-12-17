@@ -15,9 +15,10 @@ video-frame path is the exception: it still uses `--vision-addr`.)
 POST /v1/chat/completions | /v1/messages | /v1/responses
         │  (message images, Anthropic tool_result images, Responses function_call_output images)
         ▼
-dsfront  Rust: content normalisation, URL fetch with SSRF checks, Pillow-compatible decode/resize,
-        bf16 patchify, SHA-256 of raw image bytes, patch LRU, ImageHistory / session matching
-        │  T_VISION_PREPARE: bf16 patches [n_vit_h*n_vit_w][588] + grid
+dsfront  Rust: content normalisation, URL fetch with SSRF checks, SHA-256 of raw image bytes
+        │  known: T_VISION_LOOKUP -> fresh leases for hits (no patches)
+        │  new/missed: patch LRU or Pillow-compatible decode/resize + bf16 patchify
+        │              T_VISION_PREPARE: bf16 patches [n_vit_h*n_vit_w][588] + grid
         ▼
 dsgb10_rank rank 0  C++/CUDA: engine/vision encodes 32-layer ViT -> RMSNorm -> 3x3 aligner
         -> complete image span rows (bf16 [rows][5120], delimiters included)
@@ -40,9 +41,9 @@ request that reuses the whole image prefix sends `0 of N spans` to the worker ra
 | mmap weight container loader | `engine/vision/vision_weights.{h,cpp}` |
 | weight packer / golden tooling | `tools/vision/pack_native.py`, `tools/vision/gen_native_golden.py` |
 | Rust Pillow-compatible image pre-processing | `frontend/src/vision_preproc.rs` |
-| native encode client, cache, session fingerprint | `frontend/src/vision.rs` |
+| native encode client, cache, session fingerprint | `frontend/src/vision.rs`, `frontend/src/engine.rs` |
 | request normalisation (incl. tool images) | `frontend/src/{server.rs,anthropic.rs,responses.rs}` |
-| engine protocol / lease store / rows cache | `engine/server/serve.cpp`, `engine/common/frontend_protocol.h`, `engine/common/sha256.h` |
+| engine protocol / lease store / rows cache | `engine/server/serve.cpp`, `engine/server/vision_cache.h`, `engine/common/frontend_protocol.h`, `engine/common/sha256.h` |
 | kernel self-test and golden checker | `engine/vision/test_vision.cu` |
 
 The tool-side `tools/vision/vision_encoder.py` (PyTorch) is kept only for the old video path and
@@ -85,6 +86,17 @@ epilogues that apply bias / BF16 rounding / residual / SwiGLU / GELU at the torc
 * `VisionResultHeader` is 64 bytes: `{u64 id, u32 rows, u32 status, u32 error_len, u32 reserved,
   u64 lease, u8 digest[32]}`; an error appends text, a success appends **no rows**. `digest` is
   SHA-256 of the exact BF16 rows (the engine computes it).
+* **Warm resends**: the frontend keeps up to 4,096 hints per connection, keyed by SHA-256 of the
+  image file bytes. Each hint is a row count and full output digest learned from a successful
+  PREPARE, not a lease or an HTTP parameter. Remote URLs are fetched again, not trusted by name.
+  If rank 0 advertises [batch lookup](protocol.md#messages), `kVisionLookup` (`0x07`) asks for
+  those rows. `kVisionLookupResult` (`0x85`) returns a distinct fresh lease for each match in
+  order, including duplicate images. A miss uses the original bytes for PREPARE. No capability
+  means PREPARE only. Hints and leases never cross an engine connection change.
+* Consecutive known images are batched; a new image or 16 MiB of staged source data ends a run
+  (at most one size-checked image beyond that threshold). Rank 0 checks its bounded LRU under
+  the lease lock, preflights lease capacity, then refreshes hits. Lookup does not hold a second
+  cache of rows. Every occurrence still counts toward the per-request limits.
 * `kFlagImagesLease = 64`: SUBMIT payload is `u32 n`, `ImageSpan spans[n]` (`start, rows,
   u64 hash`), then `u64 lease_ids[n]`; no bf16 rows on the wire. Legacy `kFlagImages=8` inline rows
   remain supported by the decoder.
@@ -93,12 +105,13 @@ epilogues that apply bias / BF16 rounding / residual / SwiGLU / GELU at the torc
   connection (cleared when the front-end connection is replaced or closed). Only 4,096 outstanding
   leases (metadata) are allowed; their rows share the ledger below and are not charged per lease.
 * `kVisionRelease` (`0x06`, `u64 lease`): return an unconsumed lease; an unknown or repeated id is
-  a no-op. The frontend's `LeaseReturn` guard sends it for every lease it has received when an
-  encode fails, times out or is dropped before SUBMIT, so a partial encode cannot pin rows.
+  a no-op. The reader attaches a release guard to each reply before delivery. Even a late or
+  buffered reply for a cancelled caller returns all grants. `VisionBatch` disarms the guards only
+  after SUBMIT is queued on the same writer.
 * Image-session safety keeps the previous invariants: ImageHistory records span start/rows and
   the SHA-256 of the actual rows; changed/reordered/removed images cap the reusable prefix with
-  `kFlagReuseCap`; only idle image sessions are continued in place; busy/partial sessions start
-  cold. The digest replaces the old encoder's 64-bit hash for cache/session identity.
+  `kFlagReuseCap`; only idle image sessions are continued in place. A compatible partial match
+  can fork at a safe prefix. A row hit alone does not imply KV reuse.
 * `frontend/src/vision.rs` keeps the existing `Encoded`/`row_fingerprints`/`payload` code with a
   lease path additionally. All three API spellings reach the same path after normalisation:
   `/v1/chat/completions`, `/v1/messages` (including `tool_result` images), `/v1/responses`
@@ -118,7 +131,7 @@ epilogues that apply bias / BF16 rounding / residual / SwiGLU / GELU at the torc
   leases + requests. A cache miss at the row budget first evicts cache-only LRU entries; if every
   remaining row is still pinned, `kVisionPrepare` returns `native vision row store is busy: ...`
   and dsfront answers non-streaming requests with HTTP 429 `rate_limit_error` + `Retry-After: 5`
-  (a stream that has already sent its 200 headers gets the same `rate_limit_error` as an SSE error
+  (streams that have already sent 200 headers use their API's SSE error or `response.failed`
   event). A cache eviction drops only the cache reference: blocks held by leases/requests stay
   alive and remain charged until the last reference is dropped. There is no per-request worst-case
   row reservation and no front-end `RowsInFlight` gate; `--max-image-rows-in-flight` is accepted
@@ -140,7 +153,7 @@ epilogues that apply bias / BF16 rounding / residual / SwiGLU / GELU at the torc
 * **Docker removal**: the PyTorch vision container was stopped and is not started by the service
   script. After removal MemAvailable went roughly 8.35 -> 9.18 GiB on the test box (weights now
   live inside rank0 instead of the sidecar), and the service was verified healthy without it.
-* 100-image smoke: a cold/resend test measured encoder `15769 ms -> 2059 ms` for the same 100
+* Before batch lookup, a cold/resend test measured encoder `15769 ms -> 2059 ms` for the same 100
   images and TTFT `25.19 s -> 2.56 s` on the warm repeat (`cached_tokens 37888`, same answer).
   A 43-image tool-resend measured encoder `12683 ms -> 1602 ms` and TTFT `39.183 s -> 0.132 s`
   (`351197` cached ids; rank0 sent `0 of 43 spans`). Same image twice: `72 ms -> 11 ms`.
@@ -162,9 +175,42 @@ The old front-end estimate (`min(images*1100, max_rows)`) and its in-flight rese
 before, a request with 44 images reserved 48,400 rows before encoding although it actually needed
 22,163, and held that budget until its reply finished. Now a new block is charged its actual
 `lay.rows` only at allocation; a cache hit (or any other reference to the same block) costs zero
-extra ledger rows. Large tool-image histories (e.g. 1280x720 screenshots ~614 rows each) may exceed
+extra ledger rows. Large tool-image histories (e.g. 1280x720 screenshots at 578 rows each) may exceed
 the single-request cap at 100 images and get a clear 400. No silent truncation.
 A request body of 100 big screenshots, base64-encoded, is close to the 64 MiB default body limit.
+
+## Warm resend benchmark
+
+This fork, four GB10s, 2026-12-17. Client wall time from sending the HTTP request until the
+first nonempty `response.output_text.delta` (not HTTP headers). Same LAN client, 43 distinct
+synthetic 1280×720 PNGs in a tool result, greedy `OK`, `store=false`. Medians exclude the
+initial request; each repeat reused all but one prompt token.
+
+| Prompt tokens | Body bytes | Repeats | Before (`69d981c`) | Batch lookup |
+|---:|---:|---:|---:|---:|
+| 24,944 | 12,346,245 | 5 | 2.229 s | 0.668 s |
+| 351,344 | 14,957,445 | 3 | 2.252 s | 0.878 s |
+
+On the long repeats, `encoder` fell from a median 1,442 ms to 19 ms (`lookup_hits=43 batches=1
+patch_bytes=0`). Tokenization overlaps the image path. `handler_to_submit_ms` and
+`handler_ttft_ms` start **after** the body is read. The old `ttft` starts after SUBMIT. An SSE
+`access` line times the return of the HTTP response object, not the first text. Do not add
+these overlapping timers. The same long body over loopback took a median 0.108 s to first text.
+With no KV prefix, even 43 row hits took 35.314 s on the first long prompt. These are samples,
+not latency guarantees.
+
+From the model subdirectory, with Python 3 and Pillow:
+
+```bash
+python3 tools/vision/bench_resend.py --base http://HOST:9527/v1
+python3 tools/vision/bench_resend.py --base http://HOST:9527/v1 --padding 326400 --repeat 3
+```
+
+Optional `--follow-up` stores the initial synthetic response and repeats a short new turn with
+`previous_response_id` instead of uploading the full body. This is a different workload: the
+long example sent 259 bytes per follow-up, median 0.209 s over three requests. Keep a fallback
+for missing IDs: stored history consumes memory and may expire, be evicted, or disappear on
+frontend restart. Treat IDs as private. The server never opts a stateless client into storage.
 
 ## Verification (GB10, .189, 1214 checkpoint)
 
@@ -200,9 +246,12 @@ Functional checks performed on the .189 service:
   returned HTTP 429 `rate_limit_error` / `native vision row store is busy: 0 of 100 unique rows`,
   then with the default 110,000 both smoke requests were 200 again.
 
-Rust tests: 92 library + 2 main tests passed after the shared-row change (`cargo test --offline`),
-including ordered `function_call_output` / `tool_result` images, the `VISION_RELEASE` codec, and a
-dropped-caller lease-return test. C++ builds `dsv`, `test_vision`, and `dsgb10_rank` from CMake.
+After batch lookup, 98 Rust library and 2 binary tests passed (`cargo test --locked --offline`).
+These include ordered tool images, mixed hits/misses, lease cleanup, connection changes and replay.
+The host-only C++ test below covers bounded parsing, duplicate grants, atomic capacity failure,
+LRU refresh and pinned rows. On the live service, three concurrent 44-image requests all returned
+200; same-size color swaps and reordering produced the expected last color. Corrupt data, 101 images
+and 100 images over the row cap returned 400, followed by successful image requests.
 
 ## Build and run
 
@@ -227,6 +276,8 @@ cd ../frontend && cargo build --release
 Checks:
 
 ```bash
+g++ -std=c++20 -O2 -Iengine engine/server/tests/vision_lookup_test.cpp -o /tmp/vision_lookup_test
+/tmp/vision_lookup_test
 ./engine/build/vision/test_vision selftest --layers 1 --grid 5 7
 ./engine/build/vision/test_vision golden "$MANIFEST" patches.bin 10 13 golden_rows.bin 0.05 0.02
 ./engine/build/vision/test_vision encode "$MANIFEST" patches.bin 55 55 out_rows.bin --iters 3

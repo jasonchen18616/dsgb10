@@ -48,6 +48,7 @@
 #include "dspark/dspark.h"
 #include "server/serve.h"
 #include "server/copy.h"
+#include "server/vision_cache.h"
 #include "vision/vision.h"
 #include "vision/vision_weights.h"
 
@@ -73,7 +74,6 @@
 #include <random>
 #include <set>
 #include <thread>
-#include <unordered_map>
 #include <vector>
 
 #include <cuda_profiler_api.h>
@@ -92,46 +92,11 @@ constexpr uint32_t kMaxFrame = fe::kMaxImages * fe::kMaxImageRows * fe::kImageDi
 constexpr int kIoCpu = 12;
 // A row is 10 KiB (bf16 x 5120).  Native-vision rows are immutable shared blocks: the cache, every
 // unconsumed lease and every request that uses the rows hold shared_ptr references to the same
-// allocation.  The ledger below caps the *unique* resident rows across all of them (a block shared
+// allocation.  The ledger caps the *unique* resident rows across all of them (a block shared
 // by ten requests is charged once); 110,000 rows is about 1.05 GiB.  The LRU cache keeps at most
 // 55,000 rows.  Neither is an admission estimate: a new block is charged its actual row count only
 // after the encoder layout is known.
 constexpr size_t kMaxVisionResidentRows = 110000;
-constexpr size_t kVisionCacheRows = 55000;
-constexpr size_t kMaxLeases = 4096;
-
-// Counted once per allocation, returned by the shared_ptr's deleter when its last reference is
-// dropped (the deleter may run on a request thread while the Io thread allocates, hence atomic).
-struct VisionRowLedger {
-  std::atomic<size_t> rows{0};
-};
-
-// Immutable once constructed.  Its constructor charges the ledger and its destructor (the last
-// shared_ptr's) returns the rows; make_shared<VisionRowBlock> does one allocation, so a failure
-// cannot leave a half-charged block.  The vector-like accessors keep the row loops unchanged.
-struct VisionRowBlock {
-  std::vector<uint16_t> v;
-  size_t nrows = 0;
-  std::shared_ptr<VisionRowLedger> ledger;
-  VisionRowBlock(std::vector<uint16_t>&& data, size_t rows, std::shared_ptr<VisionRowLedger> l)
-      : v(std::move(data)), nrows(rows), ledger(std::move(l)) {
-    ledger->rows.fetch_add(nrows, std::memory_order_relaxed);
-  }
-  VisionRowBlock(const VisionRowBlock&) = delete;
-  VisionRowBlock& operator=(const VisionRowBlock&) = delete;
-  ~VisionRowBlock() { ledger->rows.fetch_sub(nrows, std::memory_order_relaxed); }
-  size_t size() const { return v.size(); }
-  const uint16_t* data() const { return v.data(); }
-  std::vector<uint16_t>::const_iterator begin() const { return v.begin(); }
-  std::vector<uint16_t>::const_iterator end() const { return v.end(); }
-};
-using VisionRowPtr = std::shared_ptr<const VisionRowBlock>;
-
-// Make an immutable shared rows block and charge its rows to its ledger.  The charge is returned
-// only when the last shared_ptr (cache entry, lease or request) is gone; copying a shared_ptr is free.
-VisionRowPtr share_vision_rows(std::vector<uint16_t>&& data, size_t rows, const std::shared_ptr<VisionRowLedger>& ledger) {
-  return std::make_shared<VisionRowBlock>(std::move(data), rows, ledger);
-}
 
 // Overridable for deployments: DSGB10_VISION_ROW_BUDGET is positive rows, unset/0 = default.
 size_t vision_row_budget() {
@@ -209,8 +174,8 @@ struct Event {
 // A frame: header, fixed struct, then arrays.
 struct Frame {
   std::vector<char> buf;
-  explicit Frame(uint16_t type) : buf(sizeof(fe::FrameHeader)) {
-    const fe::FrameHeader h{0, type, 0};
+  explicit Frame(uint16_t type, uint16_t reserved = 0) : buf(sizeof(fe::FrameHeader)) {
+    const fe::FrameHeader h{0, type, reserved};
     std::memcpy(buf.data(), &h, sizeof h);
   }
   template <class T>
@@ -302,21 +267,6 @@ class Io {
     leases_.clear();
   }
 
-  // Caller holds lease_mu_. Drop the LRU cache reference to one block.  With `cache_only`, skip
-  // entries another lease/request also holds: evicting those would not free ledger rows and could
-  // make a later identical request encode a second copy while the first is still pinned.
-  bool evict_old_vision_cache(bool cache_only) {
-    auto victim = vision_cache_.end();
-    for (auto it = vision_cache_.begin(); it != vision_cache_.end(); ++it) {
-      if (cache_only && it->second.rows.use_count() != 1) continue;
-      if (victim == vision_cache_.end() || it->second.used < victim->second.used) victim = it;
-    }
-    if (victim == vision_cache_.end()) return false;
-    vision_cache_rows_ -= victim->second.nrows;
-    vision_cache_.erase(victim);
-    return true;
-  }
-
   // Caller holds lease_mu_. A cache miss is about to create `rows` new unique rows: make room by
   // dropping cache-only references (LRU first), then check the ledger. A cache hit is never charged
   // again and does not come through here. True may only be followed by one allocation (the frame
@@ -325,7 +275,7 @@ class Io {
     while (true) {
       const size_t live = row_ledger_->rows.load(std::memory_order_relaxed);
       if (rows <= vision_row_budget_ && live <= vision_row_budget_ - rows) return true;
-      if (!evict_old_vision_cache(true)) return false;
+      if (!vision_cache_.evict()) return false;
     }
   }
 
@@ -341,6 +291,8 @@ class Io {
   bool frame(const ConnP& c) {
     fe::FrameHeader h;
     if (!read_all(c->fd, &h, sizeof h) || h.size > kMaxFrame) return false;
+    // LOOKUP never carries image data. Reject oversized requests before allocating their payload.
+    if (h.type == fe::kVisionLookup && (!vision_ || h.reserved || h.size > fe::kMaxVisionLookupBytes)) return false;
     std::vector<char> p(h.size);
     if (!p.empty() && !read_all(c->fd, p.data(), p.size())) return false;
     if (h.type == fe::kHello) {
@@ -445,6 +397,13 @@ class Io {
       std::memcpy(&lease, p.data(), sizeof lease);
       std::lock_guard<std::mutex> l(lease_mu_);
       leases_.erase(lease);  // idempotent: an unknown/already consumed id is a no-op
+    } else if (h.type == fe::kVisionLookup) {
+      VisionLookupResult reply;
+      {
+        std::lock_guard<std::mutex> l(lease_mu_);
+        if (!vision_cache_.lookup(p, leases_, next_lease_, reply)) return false;
+      }
+      send(c, Frame(fe::kVisionLookupResult).add(&reply.header).add(reply.leases, reply.header.count).take());
     } else if (h.type == fe::kVisionPrepare) {
       // Engine-native vision: patches -> span rows, kept in the engine under a lease.  The reply is
       // only VisionResultHeader (lease + SHA-256 of the bf16 rows), or an error text.  A later
@@ -474,12 +433,7 @@ class Io {
         std::array<uint8_t, 32> rdigest{};
         {
           std::lock_guard<std::mutex> l(lease_mu_);
-          auto ci = vision_cache_.find(key);
-          if (ci != vision_cache_.end() && ci->second.nrows == (size_t)lay.rows) {
-            ci->second.used = ++vision_clock_;
-            rows = ci->second.rows;
-            rdigest = ci->second.digest;
-          }
+          rows = vision_cache_.find(key, (size_t)lay.rows, rdigest);
         }
         if (!rows) {
           std::lock_guard<std::mutex> l(lease_mu_);
@@ -517,25 +471,7 @@ class Io {
             rows = share_vision_rows(std::move(outv), (size_t)lay.rows, row_ledger_);
             rdigest = fe::sha256(rows->data(), rows->size() * sizeof(uint16_t));
             std::lock_guard<std::mutex> l(lease_mu_);
-            const size_t nr = (size_t)lay.rows;
-            if (vision_cache_cap_ > 0 && nr <= vision_cache_cap_) {
-              bool room = true;
-              while (vision_cache_rows_ + nr > vision_cache_cap_ || vision_cache_.size() >= kMaxLeases) {
-                if (!evict_old_vision_cache(true)) {
-                  room = false;  // all cached blocks are pinned by leases/requests; don't exceed the LRU
-                  break;
-                }
-              }
-              if (room) {
-                VisionCacheEntry ent;
-                ent.rows = rows;
-                ent.digest = rdigest;
-                ent.nrows = nr;
-                ent.used = ++vision_clock_;
-                vision_cache_.emplace(std::move(key), std::move(ent));
-                vision_cache_rows_ += nr;
-              }
-            }
+            vision_cache_.insert(std::move(key), rows, rdigest);
           }
         }
         if (err.empty()) {
@@ -607,25 +543,10 @@ class Io {
   dsv::VisionEncoder* vision_ = nullptr;
   std::shared_ptr<VisionRowLedger> row_ledger_ = std::make_shared<VisionRowLedger>();
   size_t vision_row_budget_ = vision_row_budget();
-  struct VisionCacheEntry {
-    VisionRowPtr rows;
-    std::array<uint8_t, 32> digest{};
-    size_t nrows = 0;
-    uint64_t used = 0;
-  };
   std::mutex lease_mu_;
-  std::unordered_map<uint64_t, VisionRowPtr> leases_;  // lease id -> shared, immutable bf16 rows
-  uint64_t next_lease_ = 0;                                    // lease ids are unique and increasing
-  // Persistent image-encoding cache (served rows / leases are one use, the cache survives SUBMIT
-  // and a front-end reconnect): key is sha256(patches) + grid, the value the same shared rows a
-  // fresh lease refers to.  A warm context therefore only runs the ViT for genuinely new images.
-  // Bounded by rows (not lease references): eviction drops the cache's reference, never a live lease's.
-  // `vision_cache_rows_` is only the cached subset of the ledger (the ledger also counts rows pinned
-  // by leases/requests after cache eviction).
-  std::unordered_map<std::string, VisionCacheEntry> vision_cache_;
-  size_t vision_cache_rows_ = 0;
-  size_t vision_cache_cap_ = kVisionCacheRows;
-  uint64_t vision_clock_ = 0;
+  VisionLeases leases_;  // lease id -> shared, immutable bf16 rows
+  uint64_t next_lease_ = 0;  // lease ids are unique and increasing across PREPARE and LOOKUP
+  VisionCache vision_cache_;
   int lfd_ = -1;
   std::atomic<bool> stop_{false};
   std::mutex mu_;
@@ -2020,7 +1941,8 @@ int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o
   const size_t budget = cap > room ? cap - room : 0;
   hi.max_sessions = (uint32_t)std::max<size_t>(1, budget / (64ull << 20));
   hi.name_len = (uint32_t)o.name.size();
-  Io io(o.socket, Frame(fe::kHelloEngine).add(&hi).add(o.name.data(), o.name.size()).take(), g_vision.get());
+  const uint16_t caps = g_vision ? fe::kCapVisionLookup : 0;
+  Io io(o.socket, Frame(fe::kHelloEngine, caps).add(&hi).add(o.name.data(), o.name.size()).take(), g_vision.get());
   std::printf("serve: listening on %s (context %d, session store %.2f GiB, kept between requests %.2f GiB)\n",
               o.socket.c_str(), o.max_ctx, m.state_capacity() / 1073741824.0, budget / 1073741824.0);
   std::printf("serve: native vision rows are shared; budget %zu unique resident rows (DSGB10_VISION_ROW_BUDGET), cache %zu rows\n",

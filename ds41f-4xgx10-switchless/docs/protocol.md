@@ -21,6 +21,8 @@ stream socket that rank 0 listens on. The message layouts are in
 - Payloads are a fixed struct (a multiple of 8 bytes) followed by arrays in the order given below.
   All integers are little-endian, floats are IEEE `float`. There is no padding between arrays.
 - Both sides send `HELLO` first and close the connection if the other side's `version` differs.
+- Version 1: on `HELLO` from rank 0 only, bit `0x0001` of the frame header's `reserved` field
+  advertises `VISION_LOOKUP`. Without it, send `VISION_PREPARE` for every image as before.
 - Either side may close the socket at any time. The front-end reconnects with backoff and fails the
   requests that were in flight; rank 0 cancels everything the old connection submitted.
 - Rank 0 must never block on the socket: the front-end reads continuously. Frames from rank 0 for
@@ -36,6 +38,9 @@ Front-end → rank 0
 | 0x02 | `SUBMIT` | `SubmitHeader`, `u32 stop_ids[n_stop_ids]`, `u32 prompt[n_prompt]` |
 | 0x03 | `CANCEL` | `{u64 req_id}` |
 | 0x04 | `RELEASE` | `{u64 session_id}`: the front-end will not continue this session; free its state |
+| 0x05 | `VISION_PREPARE` | `{u64 id; u32 h, w, npatches, reserved}`, bf16 patches `[h*w][588]` |
+| 0x06 | `VISION_RELEASE` | `{u64 lease}`: drop one unused grant on this connection (idempotent) |
+| 0x07 | `VISION_LOOKUP` | `{u64 id; u32 count, reserved=0}` then `count` × `{u32 rows; u8 digest[32]}` |
 
 Rank 0 → front-end
 
@@ -44,6 +49,16 @@ Rank 0 → front-end
 | 0x81 | `HELLO` | `{u32 version; u32 max_context; u32 vocab_size; u32 eos_id; u32 max_sessions; u32 name_len}`, `char name[name_len]` |
 | 0x82 | `TOKENS` | `{u64 req_id; u32 n; u32 flags}`, `u32 ids[n]`, then `f32 logprob[n]` if `flags & 1`, then `n * n_top` pairs `{u32 id; f32 logprob}` if `flags & 2` |
 | 0x83 | `DONE` | `DoneHeader`, `char error[error_len]` |
+| 0x84 | `VISION_RESULT` | `{u64 id; u32 rows, status, error_len, reserved; u64 lease; u8 digest[32]}`, then `error_len` bytes |
+| 0x85 | `VISION_LOOKUP_RESULT` | `{u64 id; u32 count, status}` then `u64 leases[count]` |
+
+`VISION_LOOKUP` asks for 1–100 previously observed SHA-256 digests of **output rows**, each
+paired with the original row count. Status 0 returns a fresh one-use lease per hit (including
+repeated keys) or zero for each miss, in order. Status 1 grants nothing (all zeros): insufficient
+lease slots or IDs. Only misses need `VISION_PREPARE`. With `IMAGES | IMAGES_LEASE` (`8 | 64`),
+`SUBMIT` appends the span table and the ordered leases instead of inline rows. Bit 32 caps prefix
+reuse at `prefix_hint`. Never submit or release grants on a replacement connection. See
+[native vision](native-vision.md#protocol-and-leases) for the full lifecycle.
 
 ```
 struct SubmitHeader {            // 72 bytes

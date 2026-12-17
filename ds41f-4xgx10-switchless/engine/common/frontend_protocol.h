@@ -18,6 +18,7 @@ enum MsgType : uint16_t {
   kRelease = 0x04,  // Release
   kVisionPrepare = 0x05,  // VisionPrepareHeader, bf16 patches [n_vit_h*n_vit_w][588]
   kVisionRelease = 0x06,  // uint64 lease: return an unconsumed lease (unknown/repeated ids are a no-op)
+  kVisionLookup = 0x07,   // VisionLookupHeader, VisionLookupItem[count]; requires kCapVisionLookup
   // rank 0 -> front-end
   kHelloEngine = 0x81,  // HelloEngine, char name[name_len]
   kTokens = 0x82,       // TokensHeader, uint32 ids[n], [float logprob[n]], [TopLogprob top[n * n_top]]
@@ -25,12 +26,14 @@ enum MsgType : uint16_t {
   // VisionResultHeader, then (status != 0) char error[error_len].  status == 0 carries a lease
   // of the bf16 rows in the engine and the rows' SHA-256; no rows travel back to the front-end.
   kVisionResult = 0x84,
+  kVisionLookupResult = 0x85,  // VisionLookupResultHeader, uint64 leases[count] in request order
 };
 
+constexpr uint16_t kCapVisionLookup = 0x0001;
 struct FrameHeader {
   uint32_t size;  // payload bytes after this header
   uint16_t type;  // MsgType
-  uint16_t reserved;
+  uint16_t reserved;  // kHelloEngine: capability bits; otherwise zero
 };
 
 struct HelloFe {
@@ -56,7 +59,7 @@ enum SubmitFlags : uint32_t {
   kFlagReuseCap = 32,
   // vision lease: an image request whose part after prompt[] is uint32 n_images,
   // ImageSpan spans[n_images], then uint64 lease_ids[n_images] (no rows).  Each lease comes from a
-  // successful kVisionResult; the engine checks every lease's row count against its span and consumes
+  // successful kVisionResult or kVisionLookupResult; the engine checks its row count and consumes
   // it once.  The front-end sets this together with kFlagImages; without this bit kFlagImages keeps
   // its legacy inline layout above.
   kFlagImagesLease = 64,
@@ -85,9 +88,22 @@ struct VisionResultHeader {
   uint64_t lease;                               // status 0: nonzero lease id; error: 0
   uint8_t digest[32];                           // status 0: SHA-256 of bf16 rows[rows][5120]; error: zero
 };
+struct VisionLookupHeader {
+  uint64_t id;
+  uint32_t count, reserved;  // 1..kMaxImages, zero
+};
+struct VisionLookupItem {
+  uint32_t rows;       // 3..kMaxImageRows
+  uint8_t digest[32];  // SHA-256 of the bf16 rows, as in VisionResultHeader
+};
+struct VisionLookupResultHeader {
+  uint64_t id;
+  uint32_t count, status;  // 0: fresh lease per hit (zero on miss); 1: lease capacity exhausted, all zero
+};
 constexpr uint32_t kMaxImages = 100;
 constexpr uint32_t kMaxImageRows = 1100;
 constexpr uint32_t kImageTokenId = 129264;
+constexpr size_t kMaxVisionLookupBytes = sizeof(VisionLookupHeader) + kMaxImages * sizeof(VisionLookupItem);
 
 struct SubmitHeader {
   uint64_t req_id;           // unique per connection
@@ -173,6 +189,10 @@ static_assert(sizeof(VisionPrepareHeader) == 24);
 static_assert(sizeof(VisionResultHeader) == 64);
 static_assert(offsetof(VisionResultHeader, lease) == 24);
 static_assert(offsetof(VisionResultHeader, digest) == 32);
+static_assert(sizeof(VisionLookupHeader) == 16);
+static_assert(sizeof(VisionLookupItem) == 36);
+static_assert(offsetof(VisionLookupItem, digest) == 4);
+static_assert(sizeof(VisionLookupResultHeader) == 16);
 static_assert(sizeof(DoneHeader) == 56);
 static_assert(offsetof(DoneHeader, queue_us) == 24);
 

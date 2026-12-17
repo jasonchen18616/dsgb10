@@ -10,6 +10,8 @@
 //! encoder that knows it stops early; the reply's JSON is checked against the cap here before any of
 //! the rows are read.
 
+use crate::engine::VisionBatch;
+use crate::protocol::VisionKey;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -81,41 +83,6 @@ pub fn row_fingerprints(e: &Encoded) -> Vec<[u8; 32]> {
     out
 }
 
-/// Native-vision leases obtained from the engine but not yet committed to a SUBMIT. Dropping the
-/// guard returns them (VISION_RELEASE); call `disarm` once the SUBMIT has been handed to the engine.
-/// Shared immutable rows stay alive in the engine while any lease or request references them, so a
-/// failed encode or a cancelled request must not leave these leases behind.
-pub struct LeaseReturn<'a> {
-    engine: &'a crate::engine::EngineClient,
-    leases: Vec<u64>,
-}
-
-impl<'a> LeaseReturn<'a> {
-    pub fn new(engine: &'a crate::engine::EngineClient) -> Self {
-        LeaseReturn { engine, leases: Vec::new() }
-    }
-
-    pub fn push(&mut self, lease: u64) {
-        self.leases.push(lease);
-    }
-
-    pub fn take(&mut self) -> Vec<u64> {
-        std::mem::take(&mut self.leases)
-    }
-
-    pub fn disarm(&mut self) {
-        self.leases.clear();
-    }
-}
-
-impl Drop for LeaseReturn<'_> {
-    fn drop(&mut self) {
-        for lease in self.leases.drain(..) {
-            self.engine.release_vision(lease);
-        }
-    }
-}
-
 /// A loopback encoder RPC whose answer is its JSON header: video expansion (video.rs), which returns
 /// frame records and no binary data. Image rows go through `encode`, which checks the header against
 /// the row cap before it reads them.
@@ -158,7 +125,7 @@ pub fn is_request_error(e: &str) -> bool {
 /// Whether an error of `encode_native` is the engine's unique-row store being full: an actual
 /// capacity wait (429 + Retry-After), not a malformed request and not a failed encoder.
 pub fn is_row_store_busy(e: &str) -> bool {
-    e.starts_with("native vision row store is busy: ")
+    e.starts_with("native vision row store is busy: ") || e == "native vision lease store is full"
 }
 
 fn too_many_rows(max_rows: usize, total: usize) -> String {
@@ -267,6 +234,10 @@ fn check_image_size(raw: Vec<u8>) -> Result<Vec<u8>, String> {
 /// base64 alphabet, then require standard padding.
 fn decode_base64(s: &str) -> Result<Vec<u8>, String> {
     use base64::Engine as _;
+    // Canonical inline images don't need a second, filtered copy of their entire payload.
+    if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(s) {
+        return Ok(raw);
+    }
     if !s.is_ascii() {
         return Err("the image data is not ASCII base64".into());
     }
@@ -813,81 +784,118 @@ fn prepared_cache_put(digest: [u8; 32], vit_h: u32, vit_w: u32, rows: u32, patch
     c.map.insert(digest, PreparedCacheEntry { vit_h, vit_w, rows, patches, bytes, used: clock });
 }
 
-/// Engine-native image encoding: fetch/preprocess each record here, ask the engine's vision tower
-/// for its span rows, and assemble the same SUBMIT image buffer as the Python encoder path. The
-/// records, row cap and request/encoder error split (`is_request_error`) stay those of `encode`.
-pub async fn encode_native(
-    engine: &crate::engine::EngineClient,
+#[derive(Default, Debug)]
+pub(crate) struct VisionStats {
+    pub lookups: usize,
+    pub hits: usize,
+    pub patch_bytes: usize,
+}
+
+fn count_rows(total: &mut usize, rows: u32, max_rows: usize) -> Result<(), String> {
+    if !(3..=MAX_IMAGE_ROWS).contains(&(rows as usize)) {
+        return Err("cannot read the image: bad image span".into());
+    }
+    *total += rows as usize;
+    if *total > max_rows {
+        return Err(too_many_rows(max_rows, *total));
+    }
+    Ok(())
+}
+
+/// The normal PREPARE path, also used on LRU eviction and with pre-LOOKUP engines.
+async fn prepare_one(
+    batch: &mut VisionBatch<'_>, raw: Vec<u8>, image: [u8; 32], total: &mut usize, max_rows: usize, stats: &mut VisionStats,
+) -> Result<(VisionKey, u64), String> {
+    let (h, w, rows, patches) = if let Some(c) = prepared_cache_get(&image) {
+        c
+    } else {
+        let p = tokio::task::spawn_blocking(move || crate::vision_preproc::prepare_image(&raw))
+            .await.map_err(|e| format!("image preprocessing failed: {e}"))??;
+        let patches = Arc::new(p.patches);
+        prepared_cache_put(image, p.vit_h, p.vit_w, p.rows, patches.clone());
+        (p.vit_h, p.vit_w, p.rows, patches)
+    };
+    count_rows(total, rows, max_rows)?;
+    stats.patch_bytes += patches.len() * 2;
+    let (key, lease) = batch.prepare(h, w, &patches).await?;
+    if key.rows != rows {
+        return Err(format!("engine vision result: expected {rows} rows, got {} rows", key.rows));
+    }
+    batch.remember(image, key);
+    Ok((key, lease))
+}
+
+/// Only a previous engine reply for the same *bytes* can supply a hint. Fetch URLs anew,
+/// even on hits. Keep the original bytes for fallback, never a request's worth of bf16 patches.
+pub(crate) async fn encode_native(
+    batch: &mut VisionBatch<'_>,
     records: &[Value],
     timeout: Duration,
     max_rows: usize,
-) -> Result<Encoded, String> {
+) -> Result<(Encoded, VisionStats), String> {
     if records.len() > MAX_IMAGES {
         return Err(format!("at most {MAX_IMAGES} images per request"));
     }
     let max_rows = max_rows.min(MAX_TOTAL_IMAGE_ROWS);
     let t0 = Instant::now();
-    let mut pending = LeaseReturn::new(engine);
     let fut = async {
-        let mut rows: Vec<u32> = Vec::with_capacity(records.len());
-        let mut hashes: Vec<u64> = Vec::with_capacity(records.len());
-        let mut fingerprints: Vec<[u8; 32]> = Vec::with_capacity(records.len());
+        let mut stats = VisionStats::default();
+        let mut rows = Vec::with_capacity(records.len());
+        let mut hashes = Vec::with_capacity(records.len());
+        let mut fingerprints = Vec::with_capacity(records.len());
+        let mut leases = Vec::with_capacity(records.len());
         let mut total = 0usize;
-        for record in records {
-            let raw = tokio::time::timeout(IMAGE_FETCH_TIMEOUT, fetch_image_record(record))
-                .await
-                .map_err(|_| "cannot read the image: the image fetch timed out".to_string())?
-                .map_err(|e| format!("cannot read the image: {e}"))?;
-            let digest = Sha256::digest(&raw);
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&digest);
-            let hash = u64::from_le_bytes(digest[..8].try_into().unwrap());
-            let (vit_h, vit_w, nrows, patches) = if let Some(c) = prepared_cache_get(&key) {
-                (c.0, c.1, c.2 as usize, c.3)
-            } else {
-                let prepared = tokio::task::spawn_blocking(move || crate::vision_preproc::prepare_image(&raw))
+        let mut input = records.iter().peekable();
+        while input.peek().is_some() {
+            // Batch a run of known history plus, at most, its first unknown image. That image
+            // teaches the next iteration its key (including repeats within a cold request).
+            // Bound staging to 16 MiB plus one size-checked image, even for 100 remote URLs.
+            let mut staged = Vec::new();
+            let mut keys = Vec::new();
+            let mut bytes = 0;
+            let mut projected = total;
+            for record in input.by_ref() {
+                let raw = tokio::time::timeout(IMAGE_FETCH_TIMEOUT, fetch_image_record(record))
                     .await
-                    .map_err(|e| format!("image preprocessing failed: {e}"))??;
-                let nrows = prepared.rows;
-                let (vit_h, vit_w) = (prepared.vit_h, prepared.vit_w);
-                let patches = Arc::new(prepared.patches);
-                prepared_cache_put(key, vit_h, vit_w, nrows, patches.clone());
-                (vit_h, vit_w, nrows as usize, patches)
+                    .map_err(|_| "cannot read the image: the image fetch timed out".to_string())?
+                    .map_err(|e| format!("cannot read the image: {e}"))?;
+                let image: [u8; 32] = Sha256::digest(&raw).into();
+                bytes += raw.len();
+                staged.push((image, raw));
+                let Some(key) = batch.hint(&image) else { break };
+                // Reject a known over-limit prefix before fetching later URLs or minting leases.
+                count_rows(&mut projected, key.rows, max_rows)?;
+                keys.push(key);
+                if bytes >= 16 << 20 {
+                    break;
+                }
+            }
+            let grants = if keys.is_empty() {
+                Vec::new()
+            } else {
+                stats.lookups += 1;
+                batch.lookup(keys.clone()).await?.to_vec()
             };
-            if !(3..=MAX_IMAGE_ROWS).contains(&nrows) {
-                return Err("cannot read the image: bad image span".into());
+            for (i, (image, raw)) in staged.into_iter().enumerate() {
+                let (key, lease) = match grants.get(i).copied().unwrap_or(0) {
+                    0 => prepare_one(batch, raw, image, &mut total, max_rows, &mut stats).await?,
+                    lease => {
+                        let key = keys[i];
+                        count_rows(&mut total, key.rows, max_rows)?; // count every occurrence, not just unique blocks
+                        stats.hits += 1;
+                        (key, lease)
+                    }
+                };
+                rows.push(key.rows);
+                hashes.push(u64::from_le_bytes(image[..8].try_into().unwrap()));
+                leases.push(lease);
+                fingerprints.push(key.digest);
             }
-            total += nrows;
-            if total > max_rows {
-                return Err(too_many_rows(max_rows, total));
-            }
-            let result = engine.encode_vision(vit_h, vit_w, patches.as_ref().clone()).await?;
-            if result.lease != 0 {
-                pending.push(result.lease);
-            }
-            if result.rows as usize != nrows {
-                return Err(format!("engine vision result: expected {nrows} rows, got {} rows", result.rows));
-            }
-            if result.lease == 0 || result.digest == [0u8; 32] {
-                return Err("engine vision result: missing lease or digest".into());
-            }
-            rows.push(nrows as u32);
-            hashes.push(hash);
-            fingerprints.push(result.digest);
         }
-        Ok::<_, String>((rows, hashes, fingerprints))
+        let enc = Encoded { rows, hashes, data: Vec::new(), leases, fingerprints: Some(fingerprints), ms: t0.elapsed().as_secs_f64() * 1e3 };
+        Ok((enc, stats))
     };
-    let (rows, hashes, fingerprints) =
-        tokio::time::timeout(timeout, fut).await.map_err(|_| "the image encoder timed out".to_string())??;
-    let leases = pending.take();
-    Ok(Encoded {
-        rows,
-        hashes,
-        data: Vec::new(),
-        leases,
-        fingerprints: Some(fingerprints),
-        ms: t0.elapsed().as_secs_f64() * 1e3,
-    })
+    tokio::time::timeout(timeout, fut).await.map_err(|_| "the image encoder timed out".to_string())?
 }
 
 /// The prompt's ids with each placeholder expanded into its image's span, and the spans' starts.

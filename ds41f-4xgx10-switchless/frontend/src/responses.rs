@@ -150,15 +150,26 @@ impl ResponseStore {
     /// Replace a pending response with its terminal object. A cancelled response is never
     /// overwritten by a late completion.
     pub fn complete(&self, id: &str, response: Value, history: Vec<Value>) -> bool {
+        self.complete_inner(id, response, history, false)
+    }
+
+    fn complete_inner(&self, id: &str, response: Value, history: Vec<Value>, append_to_pending: bool) -> bool {
         let mut g = self.inner.lock().unwrap();
         if let Some(e) = g.entries.get_mut(id) {
             if !matches!(e.response.get("status").and_then(Value::as_str), Some("queued" | "in_progress")) {
                 return false;
             }
             e.response = response;
-            e.history = history;
+            if append_to_pending {
+                e.history.extend(history);
+            } else {
+                e.history = history;
+            }
             e.last_used = unix_now();
             return true;
+        }
+        if append_to_pending {
+            return false; // a cancelled, evicted background job must not reappear with output-only history
         }
         let last_used = unix_now();
         g.entries.insert(id.to_string(), Stored { response, history, abort: None, last_used });
@@ -323,32 +334,64 @@ fn a_opt_string(v: &Value, field: &str) -> Result<Option<String>, ApiError> {
     }
 }
 
-fn label_developer_content(content: &Value) -> Value {
+// json! serializes its arguments by reference. Insert owned content directly instead of
+// copying every image data URL again when wrapping a message or content part.
+fn with_content(mut message: Value, content: Value) -> Value {
+    message["content"] = content;
+    message
+}
+
+fn label_developer_content(content: Value) -> Value {
     const LABEL: &str = "Developer instructions:\n";
     match content {
         Value::String(s) => Value::String(format!("{LABEL}{s}")),
-        Value::Array(parts) => {
-            for (i, p) in parts.iter().enumerate() {
+        Value::Array(mut parts) => {
+            for p in &mut parts {
                 if let Some(t) = p.get("text").and_then(Value::as_str) {
-                    let mut copied = parts.clone();
-                    copied[i]["text"] = json!(format!("{LABEL}{t}"));
-                    return Value::Array(copied);
+                    p["text"] = Value::String(format!("{LABEL}{t}"));
+                    return Value::Array(parts);
                 }
             }
-            let mut copied = parts.clone();
-            copied.insert(0, json!({"type": "text", "text": LABEL}));
-            Value::Array(copied)
+            parts.insert(0, json!({"type": "text", "text": LABEL}));
+            Value::Array(parts)
         }
-        other => other.clone(),
+        other => other,
     }
+}
+
+fn normalize_image(mut part: Value) -> Result<Value, String> {
+    if part.get("type").and_then(Value::as_str) == Some("image_url") {
+        return Ok(part);
+    }
+    let (url, detail) = match part.get_mut("image_url").map(Value::take) {
+        Some(url @ Value::String(_)) => (url, part.get("detail").and_then(Value::as_str).unwrap_or("auto").to_string()),
+        Some(Value::Object(mut o)) => {
+            let u = o.remove("url").filter(Value::is_string).ok_or("input_image.image_url needs a url")?;
+            let d = o.get("detail").or_else(|| part.get("detail")).and_then(Value::as_str).unwrap_or("auto").to_string();
+            (u, d)
+        }
+        _ if part.get("file_id").is_some() => return Err("input_image.file_id is not supported; send image_url as a data URL".into()),
+        _ => return Err("input_image needs image_url".into()),
+    };
+    let mut img = Map::new();
+    img.insert("url".into(), url);
+    img.insert("detail".into(), Value::String(detail));
+    for k in ["min_dynamic_patch", "max_dynamic_patch"] {
+        if let Some(v) = part.get_mut(k).filter(|v| !v.is_null()) {
+            img.insert(k.into(), v.take());
+        }
+    }
+    let mut out = json!({"type": "image_url"});
+    out["image_url"] = Value::Object(img);
+    Ok(out)
 }
 
 /// Convert one Responses content array to the chat content shape used by the encoder. OpenAI's
 /// Responses spelling is `input_text`/`output_text` and `input_image`; chat is `text`/`image_url`.
-fn normalize_content(content: &Value) -> Result<Value, String> {
+fn normalize_content(content: Value) -> Result<Value, String> {
     match content {
         Value::Null => Ok(json!("")),
-        Value::String(s) => Ok(Value::String(s.clone())),
+        Value::String(_) => Ok(content),
         Value::Array(parts) => {
             let mut out = Vec::with_capacity(parts.len());
             for p in parts {
@@ -358,33 +401,7 @@ fn normalize_content(content: &Value) -> Result<Value, String> {
                         let text = p.get("text").and_then(Value::as_str).unwrap_or("");
                         out.push(json!({"type": "text", "text": text}));
                     }
-                    "input_image" => {
-                        let (url, detail) = match p.get("image_url") {
-                            Some(Value::String(s)) => (s.clone(), p.get("detail").and_then(Value::as_str).unwrap_or("auto").to_string()),
-                            Some(Value::Object(o)) => {
-                                let u = o.get("url").and_then(Value::as_str).ok_or("input_image.image_url needs a url")?.to_string();
-                                let d = o.get("detail").or_else(|| p.get("detail")).and_then(Value::as_str).unwrap_or("auto").to_string();
-                                (u, d)
-                            }
-                            _ => {
-                                return Err(if p.get("file_id").is_some() {
-                                    "input_image.file_id is not supported; send image_url as a data URL".to_string()
-                                } else {
-                                    "input_image needs image_url".to_string()
-                                });
-                            }
-                        };
-                        let mut img = Map::new();
-                        img.insert("url".into(), json!(url));
-                        img.insert("detail".into(), json!(detail));
-                        for k in ["min_dynamic_patch", "max_dynamic_patch"] {
-                            if let Some(v) = p.get(k).filter(|v| !v.is_null()) {
-                                img.insert(k.into(), v.clone());
-                            }
-                        }
-                        out.push(json!({"type": "image_url", "image_url": Value::Object(img)}));
-                    }
-                    "image_url" => out.push(p.clone()),
+                    "input_image" | "image_url" => out.push(normalize_image(p)?),
                     "input_file" | "input_audio" | "audio" | "video" | "video_url" | "input_video" => {
                         return Err(format!("content part type '{ty}' is not supported; only text and input_image are"));
                     }
@@ -431,9 +448,9 @@ fn normalize_call_arguments(v: Option<&Value>) -> String {
 /// (DSH's screenshot / image-reading tools) they must survive: the content becomes an ordered chat
 /// content array of `text` + `image_url` parts.  Dropping them would leave the model only the text
 /// file path and silently disable vision for every tool-delivered image.
-fn tool_output_content(output: &Value) -> Result<Value, String> {
+fn tool_output_content(output: Value) -> Result<Value, String> {
     match output {
-        Value::String(s) => Ok(Value::String(s.clone())),
+        Value::String(_) => Ok(output),
         Value::Null => Ok(Value::String(String::new())),
         Value::Array(parts) => {
             let mut blocks = Vec::new();
@@ -446,16 +463,13 @@ fn tool_output_content(output: &Value) -> Result<Value, String> {
             };
             for p in parts {
                 match p {
-                    Value::String(s) => text.push_str(s),
-                    Value::Object(o) => {
+                    Value::String(s) => text.push_str(&s),
+                    Value::Object(ref o) => {
                         let ty = o.get("type").and_then(Value::as_str);
                         if matches!(ty, Some("input_image" | "image_url")) {
                             any_image = true;
                             flush(&mut blocks, &mut text);
-                            let mut norm = normalize_content(&Value::Array(vec![p.clone()]))?;
-                            if let Some(v) = norm.as_array_mut().and_then(|a| a.pop()) {
-                                blocks.push(v);
-                            }
+                            blocks.push(normalize_image(p)?);
                         } else if let Some(t) = o.get("text").and_then(Value::as_str) {
                             text.push_str(t);
                         }
@@ -463,11 +477,11 @@ fn tool_output_content(output: &Value) -> Result<Value, String> {
                     _ => {}
                 }
             }
-            flush(&mut blocks, &mut text);
             if any_image {
+                flush(&mut blocks, &mut text);
                 Ok(Value::Array(blocks))
             } else {
-                Ok(Value::String(blocks.into_iter().filter_map(|b| b.get("text").and_then(Value::as_str).map(str::to_string)).collect()))
+                Ok(Value::String(text))
             }
         }
         other => Ok(Value::String(other.to_string())),
@@ -501,8 +515,8 @@ fn reasoning_text_from_item(item: &Value) -> Option<String> {
 }
 
 /// One Responses input item → zero or more chat messages.
-fn normalize_input_item(item: &Value) -> Result<Vec<Value>, String> {
-    let o = item.as_object().ok_or("an input item must be an object")?;
+fn normalize_input_item(mut item: Value) -> Result<Vec<Value>, String> {
+    let o = item.as_object_mut().ok_or("an input item must be an object")?;
     let ty = o.get("type").and_then(Value::as_str);
     match ty {
         Some("function_call") => {
@@ -525,17 +539,19 @@ fn normalize_input_item(item: &Value) -> Result<Vec<Value>, String> {
         }
         Some("function_call_output") | Some("custom_tool_call_output") => {
             let call_id = o.get("call_id").and_then(Value::as_str).ok_or("function_call_output needs call_id")?;
-            let content = tool_output_content(o.get("output").unwrap_or(&Value::Null))?;
-            Ok(vec![json!({"role": "tool", "tool_call_id": call_id, "content": content})])
+            let msg = json!({"role": "tool", "tool_call_id": call_id});
+            let content = tool_output_content(o.remove("output").unwrap_or(Value::Null))?;
+            Ok(vec![with_content(msg, content)])
         }
-        Some("reasoning") => Ok(reasoning_text_from_item(item)
+        Some("reasoning") => Ok(reasoning_text_from_item(&item)
             .map(|text| vec![json!({"role": "assistant", "reasoning_content": text})])
             .unwrap_or_default()),
         Some("message") | None => {
+            let content = o.remove("content").unwrap_or(Value::Null);
             let role = o.get("role").and_then(Value::as_str).ok_or("a message input item needs role")?;
-            let content = normalize_content(o.get("content").unwrap_or(&Value::Null))?;
+            let content = normalize_content(content)?;
             match role {
-                "system" | "user" => Ok(vec![json!({"role": role, "content": content})]),
+                "system" | "user" => Ok(vec![with_content(json!({"role": role}), content)]),
                 "assistant" => {
                     // encoding.rs's assistant branch renders content through `or_empty`, which
                     // would stringify a content-part array as Python-style JSON. Chat messages
@@ -550,9 +566,9 @@ fn normalize_input_item(item: &Value) -> Result<Vec<Value>, String> {
                         ),
                         other => other,
                     };
-                    Ok(vec![json!({"role": "assistant", "content": flat})])
+                    Ok(vec![with_content(json!({"role": "assistant"}), flat)])
                 }
-                "developer" => Ok(vec![json!({"role": "system", "content": label_developer_content(&content)})]),
+                "developer" => Ok(vec![with_content(json!({"role": "system"}), label_developer_content(content))]),
                 "tool" => {
                     let id = o.get("tool_call_id").and_then(Value::as_str).ok_or("role tool needs tool_call_id")?;
                     let has_image = content.as_array().is_some_and(|p| p.iter().any(|b| b.get("type").and_then(Value::as_str) == Some("image_url")));
@@ -569,7 +585,7 @@ fn normalize_input_item(item: &Value) -> Result<Vec<Value>, String> {
                             other => other.to_string(),
                         })
                     };
-                    Ok(vec![json!({"role": "tool", "tool_call_id": id, "content": content})])
+                    Ok(vec![with_content(json!({"role": "tool", "tool_call_id": id}), content)])
                 }
                 other => Err(format!("unsupported role {other:?}")),
             }
@@ -666,9 +682,9 @@ fn coalesce_system(messages: Vec<Value>) -> Vec<Value> {
     out
 }
 
-fn normalize_history(history: &[Value]) -> Result<Vec<Value>, ApiError> {
+fn normalize_history(history: impl IntoIterator<Item = Value>) -> Result<Vec<Value>, ApiError> {
     let mut msgs = Vec::new();
-    for (i, item) in history.iter().enumerate() {
+    for (i, item) in history.into_iter().enumerate() {
         let got = normalize_input_item(item).map_err(|e| bad(format!("input[{i}]: {e}")))?;
         msgs.extend(got);
     }
@@ -775,8 +791,9 @@ struct Parsed {
 }
 
 impl Parsed {
-    fn from_request(app: &App, request: &Value) -> Result<Self, ApiError> {
-        let r = request.as_object().ok_or_else(|| bad("the request body must be a JSON object"))?;
+    fn from_request(responses: &ResponseStore, request: &mut Value) -> Result<Self, ApiError> {
+        // The response envelope never echoes input, which may contain many large data URLs.
+        let input = request.as_object_mut().ok_or_else(|| bad("the request body must be a JSON object"))?.remove("input");
         let stream = a_bool(request, "stream", false)?;
         let background = a_bool(request, "background", false)?;
         let store = a_bool(request, "store", true)?;
@@ -790,20 +807,20 @@ impl Parsed {
             if !id.starts_with("resp_") {
                 return Err(bad(format!("Invalid 'previous_response_id': '{id}'. Expected an ID that begins with 'resp_'.")));
             }
-            app.responses.history(id).ok_or_else(|| {
+            responses.history(id).ok_or_else(|| {
                 ApiError::new(StatusCode::NOT_FOUND, "invalid_request_error", format!("Response with id '{id}' not found."))
             })?
         } else {
             Vec::new()
         };
-        match r.get("input") {
-            Some(Value::String(s)) => history.push(json!({"role": "user", "content": s})),
+        match input {
+            Some(s @ Value::String(_)) => history.push(with_content(json!({"role": "user"}), s)),
             Some(Value::Array(a)) => {
-                for (i, item) in a.iter().enumerate() {
+                for (i, item) in a.into_iter().enumerate() {
                     if item.is_string() {
-                        history.push(json!({"role": "user", "content": item}));
+                        history.push(with_content(json!({"role": "user"}), item));
                     } else if item.is_object() {
-                        history.push(item.clone());
+                        history.push(item);
                     } else {
                         return Err(bad(format!("input[{i}] must be an object or string")));
                     }
@@ -813,7 +830,12 @@ impl Parsed {
             Some(_) => return Err(bad("input must be a string or a list of items")),
         }
 
-        let mut messages = normalize_history(&history)?;
+        // Only a stored response needs the original wire items alongside the chat messages.
+        let mut messages = if store {
+            normalize_history(history.iter().cloned())?
+        } else {
+            normalize_history(std::mem::take(&mut history))?
+        };
         if let Some(ins) = instructions.as_deref().filter(|s| !s.is_empty()) {
             let mut all = Vec::with_capacity(messages.len() + 1);
             all.push(json!({"role": "system", "content": ins}));
@@ -942,7 +964,6 @@ impl Parsed {
 
 // ------------------------------------------------------------------ response context / SSE state
 
-#[derive(Clone)]
 struct ResponseContext {
     id: String,
     created_at: u64,
@@ -958,7 +979,7 @@ struct ResponseContext {
 }
 
 impl ResponseContext {
-    fn new(app: &App, request: &Value, parsed: &Parsed) -> Result<Self, ApiError> {
+    fn new(app: &App, request: Value, parsed: &Parsed) -> Result<Self, ApiError> {
         let id = os_random_hex(32).map(|x| format!("resp_{x}")).map_err(|e| {
             ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", format!("could not allocate response id: {e}"))
         })?;
@@ -969,7 +990,7 @@ impl ResponseContext {
             id,
             created_at: unix_now(),
             model: app.cfg.model_name.clone(),
-            request: request.clone(),
+            request,
             store: parsed.store,
             background: parsed.background,
             custom_names: parsed.custom_names.clone(),
@@ -1243,17 +1264,17 @@ fn axum_events(v: Vec<(String, Value)>) -> Vec<Event> {
     v.into_iter().map(|(ty, data)| Event::default().event(ty).data(data.to_string())).collect()
 }
 
-/// SSE wire for the shared `stream` driver. It owns the history seed so a completed (or failed)
-/// stream updates the response store exactly as a non-stream response does.
+/// SSE wire for the shared `stream` driver. It owns the history seed unless a queued background
+/// response already holds it in the store, in which case only the output needs appending.
 struct ResponsesWire {
     app: Arc<App>,
     state: ResponsesState,
-    history: Vec<Value>,
+    history: Option<Vec<Value>>, // None only if queued input is already in the store
     finished: bool,
 }
 
 impl ResponsesWire {
-    fn new(app: Arc<App>, ctx: ResponseContext, history: Vec<Value>) -> Self {
+    fn new(app: Arc<App>, ctx: ResponseContext, history: Option<Vec<Value>>) -> Self {
         Self { app, state: ResponsesState::new(ctx), history, finished: false }
     }
 
@@ -1263,8 +1284,10 @@ impl ResponsesWire {
             return;
         }
         if let Some(resp) = self.state.terminal.clone() {
-            let new_hist = history_with_output(self.history.clone(), resp.get("output").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]));
-            self.app.responses.complete(&self.state.ctx.id, resp, new_hist);
+            let history = self.history.take();
+            let queued = history.is_none();
+            let new_hist = history_with_output(history.unwrap_or_default(), resp.get("output").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]));
+            self.app.responses.complete_inner(&self.state.ctx.id, resp, new_hist, queued);
         }
         self.finished = true;
     }
@@ -1349,12 +1372,14 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes
     if let Err(e) = check_auth(&app, &headers) {
         return response_err(e);
     }
-    let request: Value = match serde_json::from_slice(&body) {
+    let mut request: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => return bad(format!("invalid JSON: {e}")).response(),
     };
     drop(body);
-    let parsed = match Parsed::from_request(&app, &request) {
+    // Parsing consumes input; only --dump-dir needs a second copy of the original request.
+    let record = app.cfg.dump_dir.as_ref().map(|_| request.clone());
+    let mut parsed = match Parsed::from_request(&app.responses, &mut request) {
         Ok(p) => p,
         Err(e) => return response_err(e),
     };
@@ -1362,33 +1387,30 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes
     // A background request should return a queued response object before waiting for the gate.
     // The stream flag is the only switch admit uses to avoid waiting at the gate, so borrow it
     // for submission and restore the non-stream pipeline flag below.
-    let mut admit_chat = parsed.chat.clone();
+    let mut admit_chat = parsed.chat.take();
     if parsed.background && !parsed.stream {
         admit_chat["stream"] = json!(true);
     }
-    let admitted = match admit(&app, admit_chat, Some(request.clone()), received_at).await {
+    let admitted = match admit(&app, admit_chat, record, received_at).await {
         Ok(a) => a,
         Err(e) => return response_err(e),
     };
     let mut p = admitted.p;
     let pass = admitted.pass;
     let record = admitted.req;
-    let ctx = match ResponseContext::new(&app, &request, &parsed) {
+    let ctx = match ResponseContext::new(&app, request, &parsed) {
         Ok(c) => c,
         Err(e) => return response_err(e),
     };
-    let history = parsed.history.clone();
+    let history = parsed.history;
 
     if parsed.background && !parsed.stream {
         p.stream = false;
         let queued = ctx.initial("queued");
-        if ctx.store {
-            app.responses.insert(&queued, history.clone(), None);
-        }
+        // background=true requires store=true. Keep the input visible for replay while queued.
+        app.responses.insert(&queued, history, None);
+        let id = ctx.id.clone();
         let app2 = app.clone();
-        let ctx2 = ctx.clone();
-        let history2 = history.clone();
-        let request2 = request.clone();
         let handle = tokio::spawn(async move {
             let pass = match pass {
                 Some(p) => p,
@@ -1396,16 +1418,16 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes
                     Ok(p) => p,
                     Err(r) => {
                         let e = refused(r);
-                        let mut wire = ResponsesWire::new(app2.clone(), ctx2.clone(), history2);
+                        let mut wire = ResponsesWire::new(app2.clone(), ctx, None);
                         let _ = wire.error(&e);
                         return;
                     }
                 },
             };
-            if ctx2.store && !app2.responses.begin(&ctx2.id) {
+            if !app2.responses.begin(&ctx.id) {
                 return; // cancelled before the worker got the gate
             }
-            let mut wire = ResponsesWire::new(app2.clone(), ctx2.clone(), history2.clone());
+            let mut wire = ResponsesWire::new(app2.clone(), ctx, None);
             let mut gen = match start(&app2, &p, pass, received_at).await {
                 Ok(g) => g,
                 Err(e) => {
@@ -1413,7 +1435,7 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes
                     return;
                 }
             };
-            dump(&app2, &request2, &p, &gen);
+            dump(&app2, &record, &p, &gen);
             let (deltas, end) = match collect(&mut gen).await {
                 Ok(x) => x,
                 Err(e) => {
@@ -1426,20 +1448,16 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes
             }
             let _ = wire.finish(&end);
         });
-        let abort = handle.abort_handle();
-        if ctx.store {
-            app.responses.set_abort(&ctx.id, abort);
-        }
+        app.responses.set_abort(&id, handle.abort_handle());
         return (StatusCode::OK, [("content-type", "application/json")], queued.to_string()).into_response();
     }
 
+    let mut wire = ResponsesWire::new(app.clone(), ctx, Some(history));
     if parsed.stream {
-        let wire = ResponsesWire::new(app.clone(), ctx, history);
         return stream(app, p, record, pass, received_at, wire);
     }
 
     // Non-streaming foreground request.
-    let mut wire = ResponsesWire::new(app.clone(), ctx.clone(), history.clone());
     let mut gen = match start(&app, &p, pass.expect("a non-stream request passed the gate"), received_at).await {
         Ok(g) => g,
         Err(e) => {
@@ -1498,9 +1516,7 @@ mod tests {
             json!({"type":"function_call", "call_id":"call_1", "name":"lookup", "arguments":"{\"q\":1}"}),
             json!({"type":"function_call_output", "call_id":"call_1", "output":"found"}),
         ];
-        let msgs = coalesce_system(merge_assistant(
-            hist.iter().flat_map(|h| normalize_input_item(h).unwrap()).collect()
-        ));
+        let msgs = normalize_history(hist).unwrap();
         assert_eq!(msgs[0], json!({"role":"system", "content":"Developer instructions:\nbe exact"}));
         assert_eq!(msgs[1]["content"][1]["type"], "image_url");
         assert_eq!(msgs[1]["content"][1]["image_url"]["detail"], "auto");
@@ -1551,7 +1567,7 @@ mod tests {
                 {"type":"input_text", "text":"plain "}, {"type":"input_text", "text":"text"}
             ]}),
         ];
-        let msgs = normalize_history(&hist).unwrap();
+        let msgs = normalize_history(hist).unwrap();
         assert_eq!(msgs[0]["tool_calls"][0]["id"], "call_img");
         let imgs = msgs[1]["content"].as_array().unwrap();
         assert_eq!(imgs[0], json!({"type":"text", "text":"<path>screenshot.png</path>"}));
@@ -1562,9 +1578,61 @@ mod tests {
         // A tool output without an image keeps the previous string content exactly.
         assert_eq!(msgs[2]["content"], "plain text");
         // role:"tool" message content arrays also keep their image blocks.
-        let m = normalize_input_item(&json!({"type":"message", "role":"tool", "tool_call_id":"c",
+        let m = normalize_input_item(json!({"type":"message", "role":"tool", "tool_call_id":"c",
             "content":[{"type":"input_text","text":"see"}, {"type":"input_image","image_url":"data:image/png;base64,QUJD"}]})).unwrap();
         assert_eq!(m[0]["content"][1]["image_url"]["url"], "data:image/png;base64,QUJD");
+    }
+
+    #[test]
+    fn stateless_images_move_into_chat_without_copying_urls() {
+        let mut request = json!({"store":false, "stream":true, "input":[
+            {"role":"user", "content":[{"type":"input_image", "image_url":"data:image/png;base64,QUJD"}]},
+            {"type":"function_call_output", "call_id":"c", "output":[
+                "before", {"type":"input_image", "image_url":{"url":"data:image/png;base64,REVG"},
+                    "detail":"high", "min_dynamic_patch":1, "max_dynamic_patch":4}, "after"
+            ]}
+        ]});
+        let user_url = request["input"][0]["content"][0]["image_url"].as_str().unwrap().as_ptr();
+        let tool_url = request["input"][1]["output"][1]["image_url"]["url"].as_str().unwrap().as_ptr();
+        let parsed = Parsed::from_request(&ResponseStore::new(), &mut request).unwrap();
+        assert!(parsed.history.is_empty());
+        assert!(request.get("input").is_none());
+        let msgs = &parsed.chat["messages"];
+        assert_eq!(msgs[0]["content"][0]["image_url"]["url"].as_str().unwrap().as_ptr(), user_url);
+        let blocks = &msgs[1]["content"];
+        assert_eq!(blocks[0]["text"], "before");
+        assert_eq!(blocks[1]["image_url"]["url"].as_str().unwrap().as_ptr(), tool_url);
+        assert_eq!(blocks[1]["image_url"]["detail"], "high");
+        assert_eq!(blocks[1]["image_url"]["min_dynamic_patch"], 1);
+        assert_eq!(blocks[1]["image_url"]["max_dynamic_patch"], 4);
+        assert_eq!(blocks[2]["text"], "after");
+    }
+
+    #[test]
+    fn queued_history_replays_original_input_and_appends_output_once() {
+        let store = ResponseStore::new();
+        let mut request = json!({"background":true, "input":[
+            {"type":"custom_tool_call_output", "call_id":"c", "output":[
+                {"type":"input_image", "image_url":"data:image/png;base64,QUJD"}
+            ]}
+        ]});
+        let input = request["input"][0].clone();
+        let parsed = Parsed::from_request(&store, &mut request).unwrap();
+        store.insert(&json!({"id":"resp_a", "status":"queued"}), parsed.history, None);
+        assert_eq!(store.history("resp_a").unwrap(), vec![input.clone()]);
+        assert!(store.begin("resp_a"));
+        let output = json!({"type":"message", "role":"assistant", "content":"answer"});
+        assert!(store.complete_inner("resp_a", json!({"status":"completed"}), vec![output.clone()], true));
+        let mut next = json!({"store":false, "previous_response_id":"resp_a", "input":"next"});
+        let parsed = Parsed::from_request(&store, &mut next).unwrap();
+        let msgs = &parsed.chat["messages"];
+        assert_eq!(msgs[0]["content"][0]["image_url"]["url"], "data:image/png;base64,QUJD");
+        assert_eq!(msgs[1]["content"], "answer");
+        assert_eq!(msgs[2]["content"], "next");
+        assert!(parsed.history.is_empty());
+        assert_eq!(store.history("resp_a").unwrap(), vec![input, output]);
+        assert!(!store.complete_inner("resp_evicted", json!({"status":"completed"}), vec![], true));
+        assert!(store.get("resp_evicted").is_none());
     }
 
     #[test]
