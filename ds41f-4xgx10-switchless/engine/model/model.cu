@@ -1713,7 +1713,7 @@ void Model::step(const Ctl& c, int32_t* sampled, Sink* sink) {
   for (int r = 0; r < c.rows; ++r) sampled[r] = o.row[r].token;
 }
 void Model::reset() { d_->hist.clear(); }
-void Model::set_images(int n, const int32_t* lo, const int32_t* hi, const uint16_t* rows) {
+uint16_t* Model::set_images(int n, const int32_t* lo, const int32_t* hi, const uint16_t* rows) {
   Impl& I = *d_;
   I.img_span.clear(), I.img_row0.clear();
   size_t total = 0;
@@ -1721,7 +1721,7 @@ void Model::set_images(int n, const int32_t* lo, const int32_t* hi, const uint16
     if (hi[i] <= lo[i] || lo[i] < 0 || (i && lo[i] < hi[i - 1])) die("model: image span %d [%d, %d)", i, lo[i], hi[i]);
     I.img_span.emplace_back(lo[i], hi[i]), I.img_row0.push_back(total), total += hi[i] - lo[i];
   }
-  if (!n) return;
+  if (!n) return nullptr;
   if (total > I.img_cap) {
     I.drain();  // a chunk in flight may still read the old buffer
     if (I.img_rows) CUDA_CHECK(cudaFreeHost(I.img_rows));
@@ -1729,7 +1729,8 @@ void Model::set_images(int n, const int32_t* lo, const int32_t* hi, const uint16
     I.img_rows = detail::halloc<uint16_t>(I.img_cap * kDim);
   }
   I.drain();
-  std::memcpy(I.img_rows, rows, total * kDim * 2);
+  if (rows) std::memcpy(I.img_rows, rows, total * kDim * 2);
+  return I.img_rows;
 }
 void Model::set_pos_stride(int stride, int group) {
   d_->pos_stride = std::max(1, stride);

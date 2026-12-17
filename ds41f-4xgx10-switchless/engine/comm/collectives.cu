@@ -198,6 +198,7 @@ __global__ void __launch_bounds__(kThreads) allgather_kernel(DevChannel ch, cons
 // All-gather of more than cap bytes per rank: chunks of up to cap bytes, pipelined one deep like
 // the bulk all-reduce (chunk j + 1 is posted as soon as chunk j has arrived, and chunk j is copied
 // out while j + 1 travels).
+template <bool Broadcast = false>
 __global__ void __launch_bounds__(kThreads) allgather_bulk_kernel(DevChannel ch, const uint4* in, uint4* out, size_t nbytes,
                                                                   uint32_t chunk) {
   const uint64_t s0 = next_seq(ch);
@@ -208,7 +209,10 @@ __global__ void __launch_bounds__(kThreads) allgather_bulk_kernel(DevChannel ch,
     const uint32_t chunks = len(j) / 16;
     const uint4* cin = in + j * (chunk / 16);
     uint4* sb = (uint4*)send_buf(ch, s);
-    for (uint32_t i = t0; i < chunks; i += stride) sb[i] = cin[i];
+    // The existing proxy expects a contribution of equal size from every rank. Never send
+    // uninitialized buffers from followers; only the root's bytes will be used.
+    for (uint32_t i = t0; i < chunks; i += stride)
+      sb[i] = Broadcast && ch.rank != 0 ? make_uint4(0, 0, 0, 0) : cin[i];
     post_grid(ch, s, len(j));
   };
   send(0, s0);
@@ -217,7 +221,8 @@ __global__ void __launch_bounds__(kThreads) allgather_bulk_kernel(DevChannel ch,
     wait_all(ch, s);
     if (j + 1 < nchunks) send(j + 1, s + 1);
     const uint32_t chunks = len(j) / 16;
-    for (int k = 0; k < kRanks; k++) {
+    for (int k = 0; k < (Broadcast ? 1 : kRanks); k++) {
+      if (Broadcast && ch.rank == 0) break;  // do not overwrite the source
       const uint8_t* p = src(ch, s, k);
       uint4* o = out + ((size_t)k * nbytes + j * chunk) / 16;
       for (uint32_t i = t0; i < chunks; i += stride) o[i] = ld_cv16(p + (size_t)i * 16);
@@ -564,11 +569,20 @@ void allreduce_f32(const DevChannel& ch, const float* in, float* out, size_t n, 
 void allgather(const DevChannel& ch, const void* in, void* out, size_t nbytes, cudaStream_t st) {
   if (nbytes > ch.cap) {
     if (nbytes % 16) die("comm: all-gather of %zu bytes (a multiple of 16)", nbytes);
-    allgather_bulk_kernel<<<16, kThreads, 0, st>>>(ch, (const uint4*)in, (uint4*)out, nbytes, ch.cap & ~63u);
+    allgather_bulk_kernel<false><<<16, kThreads, 0, st>>>(ch, (const uint4*)in, (uint4*)out, nbytes, ch.cap & ~63u);
   } else {
     check_size(ch, nbytes);
     allgather_kernel<<<grid_for(nbytes), block_for(nbytes), 0, st>>>(ch, (const uint4*)in, (uint4*)out, (uint32_t)nbytes);
   }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void broadcast_from_zero(const DevChannel& ch, void* data, size_t nbytes, cudaStream_t st) {
+  const uint32_t chunk = std::min<uint32_t>(ch.cap, 2u << 20) & ~63u;
+  if (!chunk || !data || uintptr_t(data) % 16 || !nbytes || nbytes % 16)
+    die("comm: invalid rank-0 broadcast of %zu bytes", nbytes);
+  auto* p = static_cast<uint4*>(data);
+  allgather_bulk_kernel<true><<<16, kThreads, 0, st>>>(ch, p, p, nbytes, chunk);
   CUDA_CHECK(cudaGetLastError());
 }
 

@@ -143,6 +143,9 @@ Cmd bcast(comm::Ring& ring, const Cmd& mine);
 void apply_ops(model::Model& m, const Cmd& c);
 // rank 0's payload of nbytes, to every rank (in pieces of 64 KiB, the bootstrap sockets' limit)
 void bcast_payload(comm::Ring& ring, void* data, size_t nbytes, int rank);
+// kCmdImages: bounds use the control socket; bulk BF16 pages can use the GPU channel.
+enum : uint32_t { kImgRing = 1, kImgCheck = 2 };
+void install_images(comm::Ring& ring, model::Model& m, const Cmd& c, int32_t* bounds, const uint16_t* root_rows);
 model::Ctl to_ctl(const Cmd& c);
 
 // A prefill chunk on this rank (every rank alike): positions [pos0, pos0 + rows) of the tokens set

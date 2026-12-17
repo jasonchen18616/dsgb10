@@ -92,6 +92,7 @@ struct VisionPage {
   std::vector<uint16_t> data;
   std::string error;
   size_t ram = 0, disk = 0, encoded = 0, patch_bytes = 0;
+  double supply_s = 0, encode_s = 0, disk_s = 0;
 };
 
 // A sampled CED pass reruns the last 128 positions, including gate_bias_vl. Keep their spans

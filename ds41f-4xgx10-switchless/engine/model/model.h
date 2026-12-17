@@ -281,7 +281,9 @@ class Model {
   // (bf16 [sum (hi - lo)][kDim], copied), used by the prefill chunks that follow until set_images(0, ...):
   // the rows replace the embeddings there, the span routes with ffn.gate.bias_vl and Engram leaves it
   // alone. The history (set_tokens) must hold -1 at those positions. Text requests never call it.
-  void set_images(int n, const int32_t* lo, const int32_t* hi, const uint16_t* rows);
+  // With a null source and n>0 the caller must fill the mapped page before the next prefill.
+  // The returned buffer is owned by the model until the next set_images().
+  uint16_t* set_images(int n, const int32_t* lo, const int32_t* hi, const uint16_t* rows);
   void prefill_lookup(int a, int M);
   // The next prefill chunk does not go on from the prefill chunk before it (another slot's chunk, or a
   // request that ended early, ran in between): pending Engram lookups started for a chunk that will not

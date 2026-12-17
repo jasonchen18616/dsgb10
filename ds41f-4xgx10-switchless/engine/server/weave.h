@@ -28,6 +28,66 @@ constexpr uint32_t slack_us(uint32_t target, uint32_t guard, double elapsed_s) {
   return remaining <= 0 ? 0u : std::max(1u, uint32_t(remaining));
 }
 
+// A long *uncached* suffix competes with one or two ongoing streams. Keep ordinary
+// turns and saturated batches on the low-latency policy. Only rank 0 makes timing
+// decisions; the other ranks receive literal rows, layer ranges and step counts.
+struct LongPolicy {
+  int rows = 0;
+  int steps = 3;
+  uint32_t gap_us = 260000;
+
+  bool eligible(int uncached, int active, int base) const {
+    return rows > base && base > 0 && uncached >= 32768 && active >= 1 && active <= 2;
+  }
+
+  int width(int uncached, int remaining, int active, int base, int ceiling) const {
+    if (!eligible(uncached, active, base)) return base;
+    // Keep the high-throughput AB-FFN path for the bulk of a long history. Avoid
+    // fragmentation at the tail; the last partial piece is clipped by piece().
+    int cap = uncached >= 65536 ? rows : std::min(rows, 4096);
+    if (active > 1) cap = std::min(cap, 6144);
+    if (remaining <= 16384) cap = std::min(cap, 4096);
+    return std::max(base, std::min(cap, ceiling));
+  }
+
+  // As in the regular interleave, ms is a soft target rounded to a whole number of
+  // steps. The step ceiling, rather than a wall clock on each rank, is authoritative.
+  int budget(int ms, double first_ms, double step_ms) const {
+    if (ms <= 0 || steps <= 1 || first_ms >= ms || !(step_ms > 0)) return 1;
+    return std::min(steps, 1 + int((ms - first_ms) / std::max(1., step_ms) + .5));
+  }
+};
+
+// Never yield between an Engram allgather and its consumer (after layers 0 and 13).
+// An already staged full-size page can encounter new decoders; subdivide its compute,
+// not its ownership. Large pieces deliberately use more, shorter layer ranges.
+constexpr int encoder_cut(int begin, int rows, bool adaptive, bool staging = false) {
+  // A concurrent ViT submission competes with the resident's next verify launch on
+  // rank 0. Leave extra room even when the preceding text-only slices were fast.
+  if (adaptive && (rows > 8192 || (staging && rows > 4096)))
+    return begin < 4 ? 4 : begin < 7 ? 7 : begin < 10 ? 10 : begin < 13 ? 13 : begin < 16 ? 16 : 20;
+  if (adaptive && rows > 6144) return begin < 5 ? 5 : begin < 10 ? 10 : begin < 15 ? 15 : 20;
+  return begin < 7 ? 7 : begin < 15 ? 15 : 20;
+}
+
+// Feedback controls *future* shapes, never a piece with staging or layers in progress.
+// Shrink rapidly on a late first decode. Grow only after several consecutive comfortable gaps.
+struct GapFeedback {
+  int ceiling = 12288, comfortable = 0;
+  void note(int rows, int base, int limit, double gap_ms, uint32_t target_us) {
+    if (rows < base || gap_ms <= 0 || base >= limit) return;
+    if (gap_ms * 1000 > target_us) {
+      ceiling = std::max(base, std::min(ceiling, rows - 2048));
+      comfortable = 0;
+    } else if (gap_ms * 1000 < .81 * target_us) {
+      if (++comfortable >= 3) {
+        ceiling = std::min(limit, ceiling + 2048);
+        comfortable = 0;
+      }
+    } else comfortable = 0;
+  }
+};
+
 constexpr uint64_t kWaitedEvery = 4;  // every fourth chunk is the longest-waiting read's
 
 // A prompt read in progress, as the decisions see it.

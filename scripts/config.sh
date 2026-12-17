@@ -72,8 +72,14 @@ fi
 : "${PREFILL_ROWS:=12288}"           # idle window, not the size of a typical warm turn
 : "${RING_CAP_BYTES:=16777216}"
 : "${SESSION_MARGIN_GIB:=3.25}"       # device and available-host headroom after Engram
-: "${WEAVE_ROWS:=2048}"              # prefill window with active decoders
+: "${WEAVE_ROWS:=2048}"              # short or busy interleaved prefill window
 : "${WEAVE_MS:=76}"                  # 0 disables interleaving
+: "${DSGB10_PF_LONG_ROWS:=8192}"     # long cold suffix, one or two decoders; 0 disables
+: "${DSGB10_PF_LONG_STEPS:=3}"       # upper bound on a long-read decode turn
+: "${DSGB10_PF_LONG_TARGET_US:=260000}" # soft first-emission gap target
+: "${DSGB10_VISION_RING:=1}"         # 0 host, 1 mapped ring, 2 also compare SHA-256 across ranks
+: "${DSGB10_VISION_QUEUE_LAYERS:=4}" # limit queued ViT blocks on rank 0; 0 for unbounded
+: "${DSGB10_COPY_RESUME:=1}"         # carry a validated solo matcher across planned pauses
 : "${DSGB10_SSE_PACE_MS:=0}"         # agent clients: immediate delivery by default
 : "${ENGINE_EXTRA_ARGS:=}"
 : "${FRONT_EXTRA_ARGS:=}"

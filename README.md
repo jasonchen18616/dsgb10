@@ -165,7 +165,10 @@ Every default is defined in [`scripts/config.sh`](scripts/config.sh). Exported e
 | `AUTO_DOWNLOAD` | `1` | `1`: auto-download, convert, and distribute weights if missing |
 | `MAX_CTX`, `SLOTS`, `BIG_SLOTS` | `1048576`, `12`, `SLOTS` | Context and live slot counts; check machine-specific overrides before upgrading. |
 | `PREFILL_ROWS`, `RING_CAP_BYTES` | `12288`, `16777216` | Idle prefill window and per-collective capacity. |
-| `WEAVE_ROWS`, `WEAVE_MS` | `2048`, `76` | Active window and decode-turn budget, not a hard deadline. |
+| `WEAVE_ROWS`, `WEAVE_MS` | `2048`, `76` | Base active window and soft decode-turn budget. See the [long-read profile](ds41f-4xgx10-switchless/docs/long-weave.md). |
+| `DSGB10_PF_LONG_ROWS`, `DSGB10_PF_LONG_STEPS`, `DSGB10_PF_LONG_TARGET_US` | `8192`, `3`, `260000` | Up to two active decoders and at least 32K newly read rows. Set long rows to 0 to disable. |
+| `DSGB10_COPY_RESUME` | `1` | Continue an eligible solo copy matcher after a planned pause. |
+| `DSGB10_VISION_RING`, `DSGB10_VISION_QUEUE_LAYERS` | `1`, `4` | Mapped BF16 page transport and limited GPU enqueue depth. Set both to 0 for the old paths. |
 | `SESSION_MARGIN_GIB` | `3.25` | Kept clear when sizing the session pool, in addition to the growing Engram cache. |
 | `DSGB10_SSE_PACE_MS` | `0` | Immediate delivery; set 1–35 to opt in to pacing. |
 | `ENCODING` | `1214` | `1214`: 1214 `tokenize_prompt` control-token boundaries (`1017` or `v4.1` legacy) |

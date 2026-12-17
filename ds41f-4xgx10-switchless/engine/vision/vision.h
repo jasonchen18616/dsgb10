@@ -109,10 +109,13 @@ class VisionEncoder {
   //          exactly what image_processor.load_image produces before .flatten(1).
   // rows:    device bf16 [layout.rows][5120], written with the complete span.
   // Work is enqueued asynchronously on `stream`; rows is ready once that stream is synced.
+  // A serving worker may bound queue depth by synchronizing this stream only after
+  // each group of queued_layers blocks. Leave at zero for asynchronous/graph use.
   // Returns false (and *err) only for invalid arguments / launch failures; workspace growth
   // synchronises the device once.  Keeps the workspace allocated for subsequent calls.
   bool encode_patches(const __nv_bfloat16* patches, int n_vit_h, int n_vit_w,
-                      __nv_bfloat16* rows, cudaStream_t stream = nullptr, std::string* err = nullptr);
+                      __nv_bfloat16* rows, cudaStream_t stream = nullptr, std::string* err = nullptr,
+                      int queued_layers = 0);
 
  private:
   struct Impl;

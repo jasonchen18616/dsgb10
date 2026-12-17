@@ -30,7 +30,9 @@ Check the dry run, fabric and private model configuration before launching. `VIS
 - Token ownership, packed QKV, DMR/TMA and overlap remain available. **`DSGB10_PF_ATTN64` and `DSGB10_PF_WOA_FP8` default off.** With WO-A requantization already disabled, enabling P64 changed 4/5 longer greedy code probes; max absolute first-token logprob difference 0.0871925. The P64 path has different softmax blocking. Turning it off restored all five code and three image output hashes and first-token scores. Treat both flags as experiments and invalidate old KV between profiles. Matching these probes is not a proof of equivalence on all prompts.
 - The supervisor checks available memory on all four hosts and gives delayed driver reclamation up to a minute before counting a failed start. It does not lower the threshold. A binary change invalidates saved engine KV. `previous_response_id` remains a frontend process-local capability. Image row reuse is separate from both. Roll back as a paired deployment with original flags, expect a cold start and do not mix new rank commands with old workers.
 
-## Same-machine comparison
+## Same-machine comparison (historical, before long-read tuning)
+
+The long-history changes after `345cad2` are measured [separately](long-weave.md). The 20K insertion below does not exercise that path.
 
 One four-GB10 fleet, same 1214 deployment, direct opposite-rank transport, no public traffic. Sequential runs on a loopback-only instance with a separate disk tag and empty engine KV per build. Stock Mia used the pinned source, 12 slots, 12,288-row idle window, 512-row active window and its 5/4 draft combination with display lending disabled; only the common Chat workloads were compared. Our prior and final builds used 4/5. This compares **profiles**, not a single isolated code change. Two repetitions per case; arithmetic means except for maximum gaps. Small differences can be noise.
 

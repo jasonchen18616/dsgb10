@@ -30,7 +30,8 @@
 //   DSGB10_COPY_DELTA=1    copy drafts: a request's prompt goes to the other ranks from the first token their history of
 //                          the slot does not hold already (at most 3 before the restart point, as without copy
 //                          drafts), with a hash of what is not sent; 0 (default): from position 0
-//   DSGB10_COPY_LOG=1      a line per request on rank 0's stderr
+//   DSGB10_COPY_RESUME=0   disable matcher and copy-mode DSpark continuation across planned solo pauses (default 1)
+//   DSGB10_COPY_LOG=1      log completed runs on rank 0's stderr (2: paused slices too)
 #pragma once
 #include <algorithm>
 #include <cstdint>
@@ -43,7 +44,7 @@ namespace srv {
 struct CopyKnobs {
   int on = 0, rows = 16, shared = 16, match = 8, n0 = 15, reset = 0, mode = 0, enter = 16, exit = 24, log = 0, backoff = 1;
   int mintok = 0;
-  int sw = 0, delta = 0;  // copy drafts
+  int sw = 0, delta = 0, resume = 1;  // copy drafts
   static int env(const char* k, int d) {
     const char* v = getenv(k);
     return v && *v ? atoi(v) : d;
@@ -68,6 +69,7 @@ struct CopyKnobs {
       c.mintok = std::max(0, env("DSGB10_COPY_MINTOK", 0));
       c.sw = env("DSGB10_COPY_SW", 0) > 0;
       c.delta = env("DSGB10_COPY_DELTA", 0) > 0;
+      c.resume = env("DSGB10_COPY_RESUME", 1) > 0;
       return c;
     }();
     return k;
@@ -95,7 +97,7 @@ class CopyIndex {
     prev_.resize(n, -1);
     const uint32_t mask = (uint32_t)head_.size() - 1;
     for (int e = std::max(n_, kGram - 1); e < n; ++e) {
-      const int32_t* g = c + e - kGram + 1;
+      const int32_t* g = c + (e - kGram + 1);
       if ((g[0] | g[1] | g[2] | g[3]) < 0) continue;  // image positions, separators
       const uint32_t h = hash(g) & mask;
       prev_[e] = head_[h];
@@ -116,7 +118,7 @@ class CopyIndex {
     int e = head_[hash(g) & ((uint32_t)head_.size() - 1)];
     for (int walk = 0; e >= 0 && walk < kChain; e = prev_[e], ++walk) {
       if (e + 1 >= n_ || e >= below) continue;
-      if (std::memcmp(c + e - kGram + 1, g, kGram * 4) != 0) continue;
+      if (std::memcmp(c + (e - kGram + 1), g, kGram * 4) != 0) continue;
       int l = kGram;
       while (l < tn && l < kBack && e - l >= 0 && c[e - l] == tail[tn - 1 - l] && c[e - l] >= 0) ++l;
       if (l > *len || (l == *len && near >= 0 && e + 1 >= near)) *len = l, best = e + 1;
@@ -197,6 +199,9 @@ struct CopySrc {
     else if (a >= 0) src = 0, sp = a, mlen = l0;
   }
   bool ready(int min_match) const { return sp >= 0 && mlen >= (min_match << (CopyKnobs::get().backoff ? std::min(fails, 3) : 0)); }
+  bool leave(const CopyKnobs& k, int idle_limit) const {
+    return !ready(k.match) && idle >= (k.sw && acc - visit0 < k.enter ? 1 : idle_limit);
+  }
   // the tokens predicted next, at most cap of them: how many
   int window(int32_t* out, int cap) const {
     if (sp < 0) return 0;
@@ -212,6 +217,51 @@ struct CopySrc {
     if (accepted >= drafts) ++whole, fails = 0, width = std::min(2 * width + 1, max_width);
     else ++fails, width = k.reset ? std::max(k.n0, width / 2) : k.n0;
     width = std::max(1, std::min(width, max_width));
+  }
+};
+
+// Only the last paused solo decode can continue. The prompt is the stable per-slot CopyCorpus, not a view of
+// Model::history (which swaps buffers and may contain rejected drafts). The command stream invalidates this
+// ticket on any possible prefix replacement, even an identical new prompt. The tail check is an additional
+// guard: the last sample at pos is already in cs but has not been fed; history at pos and beyond is irrelevant.
+struct CopyResume {
+  CopySrc cs;
+  int slot = -1, handle = -1, pos = -1;
+  bool copy = false;
+  int unprod = 0;
+
+  void invalidate(int s) {
+    if (slot == s) *this = CopyResume{};
+  }
+  bool matches(int s, int h, int p, int32_t first, const std::vector<int32_t>& hist) const {
+    if (s < 0 || h <= 0 || s != slot || h != handle || p != pos || p < 1 || (int)hist.size() < p ||
+        cs.tail.size() < 2 || cs.tail.back() != first) return false;
+    const int n = std::min((int)cs.tail.size() - 1, CopyIndex::kBack);
+    return n <= p && std::equal(cs.tail.end() - 1 - n, cs.tail.end() - 1, hist.begin() + (p - n));
+  }
+  // Requires a valid prefix hist[0..p). A miss takes the original validated cold/extension path.
+  bool begin(int s, int h, int p, int32_t first, const std::vector<int32_t>& hist, CopyCorpus& corpus,
+             const std::vector<int32_t>& pred) {
+    const bool hit = matches(s, h, p, first, hist) && cs.prompt == &corpus;
+    if (!hit) {
+      *this = CopyResume{};
+      corpus.set(hist.data(), p);
+      cs.init(&corpus, hist.data(), p, first, pred);
+    }
+    slot = s, handle = h, pos = -1;  // consumed; only a clean planned pause sets pos again
+    return hit;
+  }
+  int enter(const CopyKnobs& k) const { return k.sw ? k.enter << std::min(unprod, 3) : k.enter; }
+  // A planned pause wins over the loops' switch tests. Evaluate the same gates on reentry, not a fresh
+  // visit on each slice: mintok counts from the original run and visit0 spans the whole copy visit.
+  bool switch_due(const CopyKnobs& k, int sampled) const {
+    return copy ? cs.leave(k, k.exit) : sampled >= k.mintok && cs.ready(enter(k));
+  }
+  void switch_mode(const CopyKnobs& k) {
+    if (copy) unprod = cs.acc - cs.visit0 >= k.enter ? 0 : unprod + 1;
+    else cs.visit0 = cs.acc;
+    copy = !copy;
+    cs.idle = 0;
   }
 };
 

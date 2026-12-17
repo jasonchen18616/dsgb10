@@ -13,11 +13,14 @@
 #include <cstring>
 #include <deque>
 #include <string>
+#include <utility>
 
 #include <cuda_profiler_api.h>
 #include <cuda_runtime.h>
 
 #include "common/check.h"
+#include "common/sha256.h"
+#include "comm/collectives.h"
 #include "model/batch_cost.h"
 #include "model/nvtx.h"
 #include "model/spec_batch.h"
@@ -31,6 +34,7 @@ std::vector<double> g_t_wait, g_t_late, g_t_launch;
 namespace {
 CopyCorpus g_corpus[model::kMaxSlots];         // each slot's prompt, kept between requests
 std::vector<int32_t> g_pred[model::kMaxSlots];  // each slot's prediction
+CopyResume g_resume;  // one paused solo matcher per rank, including at most one prediction index
 // slot's copy state for a run from `token` at pos0: the sequence before it is the model's history of the slot
 // (every rank holds it whole with DSGB10_COPY: serve sends the prompt from position 0)
 bool copy_init(model::Model& m, int slot, int pos0, int32_t token, CopySrc& s) {
@@ -44,7 +48,9 @@ bool copy_init(model::Model& m, int slot, int pos0, int32_t token, CopySrc& s) {
 
 void set_prediction(int slot, const int32_t* t, int n) {
   if (slot < 0 || slot >= model::kMaxSlots) return;
-  g_pred[slot].assign(t, t + std::max(0, n));
+  g_resume.invalidate(slot);  // every prompt set, including empty or identical predictions
+  if (n > 0) g_pred[slot].assign(t, t + n);
+  else g_pred[slot].clear();
 }
 
 double now_s() {
@@ -97,6 +103,14 @@ void apply_state(model::Model& m, const StateOp& o) {
 
 void apply_ops(model::Model& m, const Cmd& c) {
   if (c.slot >= 0) m.use_slot(c.slot);
+  // Both serve.issue and follow pass here. Allow interleaved reads in *other* slots and image staging,
+  // never a batch, state transition (including fork/reload), or a write to the paused slot's history.
+  const int s = g_resume.slot;
+  if (s >= 0) {
+    const bool other_read = m.slot() != s && (c.op == kCmdTokens || c.op == kCmdPrefill || c.op == kCmdRows);
+    if (c.live[s] != g_resume.handle || c.n_ops || (c.op != kCmdDecode && c.op != kCmdImages && !other_read))
+      g_resume.invalidate(s);
+  }
   std::vector<int> pin;
   for (int i = 0; i < c.n_ops; ++i) {
     pin.push_back(c.ops[i].h);
@@ -123,6 +137,29 @@ void bcast_payload(comm::Ring& ring, void* data, size_t nbytes, int rank) {
     if (rank == 0) std::memcpy(mine.data(), static_cast<uint8_t*>(data) + off, n);
     ring.allgather_host(mine.data(), all.data(), n);
     if (rank != 0) std::memcpy(static_cast<uint8_t*>(data) + off, all.data(), n);
+  }
+}
+
+void install_images(comm::Ring& ring, model::Model& m, const Cmd& c, int32_t* bounds, const uint16_t* root_rows) {
+  bcast_payload(ring, bounds, 2 * c.n * sizeof(int32_t), ring.rank());
+  size_t rows = 0;
+  for (int i = 0; i < c.n; ++i) rows += bounds[c.n + i] - bounds[i];
+  const size_t bytes = rows * model::kDim * sizeof(uint16_t);
+  auto* data = m.set_images(c.n, bounds, bounds + c.n, root_rows);
+  if (c.flags & kImgRing) {
+    // Identical order and byte count on every rank. The CPU staging worker never issues a
+    // collective. Completing the model stream keeps the mapped page alive through the last read.
+    comm::broadcast_from_zero(ring.dev(), data, bytes, m.stream());
+    CUDA_CHECK(cudaStreamSynchronize(m.stream()));
+  } else {
+    bcast_payload(ring, data, bytes, ring.rank());
+  }
+  if (c.flags & kImgCheck) {
+    const auto sha = fe::sha256(data, bytes);
+    std::array<std::array<uint8_t, 32>, comm::kRanks> digests{};
+    ring.allgather_host(sha.data(), digests.data(), sha.size());
+    for (const auto& other : digests)
+      if (sha != other) die("vision: mismatched page after broadcast (%zu rows)", rows);
   }
 }
 
@@ -462,30 +499,47 @@ int g_bits_mode = 0;  // exact (DSGB10_BITS_LOG): 0 the speculative loop, 1 batc
 DecodeEnd copy_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample& on,
                     const OnStepFlush& on_flush = nullptr) {
   const CopyKnobs& kn = CopyKnobs::get();
-  CopySrc cs;
-  if (c.max_new < 1 || c.pos0 >= c.limit || !copy_init(m, m.slot(), c.pos0, c.tokens[0], cs))
+  CopyResume run = std::exchange(g_resume, CopyResume{});  // any other exit (including cancel/error) drops it
+  const int slot = m.slot();
+  if (c.max_new < 1 || c.pos0 >= c.limit || slot < 0 || slot >= model::kMaxSlots || c.pos0 < 1 ||
+      (int)m.history(slot).size() < c.pos0)
     return spec_loop(m, c, wd, on, nullptr, 0, 0, on_flush);
+  const int handle = kn.resume && c.op == kCmdDecode && c.slot == slot && c.live[slot] == c.handle ? c.handle : -1;
+  const bool resumed = run.begin(slot, handle, c.pos0, c.tokens[0], m.history(slot), g_corpus[slot], g_pred[slot]);
+  CopySrc& cs = run.cs;
+  const int prior = c.pos0 - (int)cs.prompt->c.size(), whole0 = cs.whole;
+  const bool resume_copy = resumed && run.copy;
+  if (run.switch_due(kn, prior)) run.switch_mode(kn);
+  bool& copy = run.copy;
   DecodeEnd tot;
   tot.written = c.pos0;
   tot.spec_tok = c.spec_tok, tot.spec_ms = c.spec_ms;
   Cmd cc = c;
+  if (copy != resume_copy) cc.rows = 1;  // never take a saved verify prefix across a mode change
   int32_t last = c.tokens[0];
-  bool copy = kn.mintok <= 0 && cs.ready(kn.enter);
+  bool interrupted = false;
   int switches = 0, bsteps = 0, at0 = copy ? 0 : -1, src0 = cs.src, mlen0 = cs.mlen;
-  int unprod = 0;  // copy drafts (DSGB10_COPY_SW): visits to copy steps in a row that ended with under kn.enter copied tokens
-  for (bool first = true;; first = false) {
+  for (;;) {
     const int base = tot.sampled;
     DecodeEnd e;
+    auto sample = [&](int i, const model::SampleOut& o, int row) {
+      last = o.row[row].token;
+      interrupted |= (o.ctl & (kCtlPause | kCtlCancel)) != 0;
+      if (on) on(base + i, o, row);
+    };
     if (!copy) {
-      e = spec_loop(m, cc, wd, [&](int i, const model::SampleOut& o, int row) {
-        last = o.row[row].token;
-        if (on) on(base + i, o, row);
-      }, &cs, kn.sw ? kn.enter << std::min(unprod, 3) : kn.enter, kn.mintok - base, on_flush);
+      e = spec_loop(m, cc, wd, sample, &cs, run.enter(kn), kn.mintok - prior - base, on_flush);
     } else {
       g_bits_mode = 1;
-      cs.visit0 = cs.acc;
       BatchEntry x;
       x.slot = m.slot(), x.handle = cc.handle, x.pos0 = cc.pos0, x.token = cc.tokens[0];
+      // Only the scheduler's retained DSpark rows on a matched copy -> copy resume. A window never
+      // becomes host input: the normal batch verify layout still picks it on subsequent steps only.
+      if (resume_copy && !base && cc.rows > 1 && cc.rows <= model::ops::kSessTok && cc.rows <= cc.max_new &&
+          cc.rows <= cc.limit - cc.pos0) {
+        x.resume_rows = cc.rows;
+        std::copy_n(cc.tokens, cc.rows, x.resume_tokens);
+      }
       x.max_new = cc.max_new, x.limit = cc.limit, x.snap_every = cc.snap_every;
       x.n_stop = cc.n_stop;
       std::copy(cc.stop, cc.stop + kMaxStop, x.stop);
@@ -496,15 +550,16 @@ DecodeEnd copy_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       int i = 0;
       SpecBatchStats st;
       e = spec_batch_loop(m, cb, std::vector<BatchEntry>{x}, wd, [&](int, const model::SampleOut& o, int row) {
-        last = o.row[row].token;
-        if (on) on(base + i, o, row);
-        ++i;
+        sample(i++, o, row);
       }, &st, &cs, kn.exit, on_flush ? OnBatchFlush([&](int) { on_flush(); }) : OnBatchFlush())[0];
+      e.pause_drained = st.pause_drained, e.pause_discarded = st.pause_discarded;
       for (int r = 0; r <= model::kMaxRows; ++r) e.gpu_ms[r] = st.gpu_ms[r], e.gpu_n[r] = st.gpu_n[r];
     }
     g_bits_mode = 0;
     if (copy) bsteps += e.vsteps;
-    if (copy) unprod = cs.acc - cs.visit0 >= kn.enter ? 0 : unprod + 1;
+    // The matcher counts the entire visit; DecodeEnd must report just this slice to serve.add().
+    tot.copy_steps += e.copy_steps, tot.copy_rows += e.copy_rows, tot.copy_acc += e.copy_acc;
+    tot.pause_drained += e.pause_drained, tot.pause_discarded += e.pause_discarded;
     tot.sampled += e.sampled;
     tot.fed = cc.pos0 - c.pos0 + e.fed, tot.last = e.last, tot.why = e.why;
     tot.written = std::max(tot.written, e.written);
@@ -517,9 +572,12 @@ DecodeEnd copy_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       tot.gate_sum += e.gate_sum, tot.gate_n += e.gate_n;
     }
     tot.spec_tok = e.spec_tok, tot.spec_ms = e.spec_ms;
-    (void)first;
     if (e.why != kEndSwitch) {
-      if (!copy && e.next_rows > 1) {
+      if (handle > 0 && c.max_steps > 0 && e.why == kEndPause && !interrupted && tot.sampled > 0 &&
+          tot.fed == tot.sampled && !tot.pause_discarded)
+        run.pos = c.pos0 + tot.sampled;
+      if ((!copy || (run.pos >= 0 && !cs.leave(kn, kn.exit))) && e.next_rows > 1 &&
+          e.next_rows <= model::ops::kSessTok && e.next_pos0 == c.pos0 + tot.sampled && e.next_tok[0] == last) {
         tot.next_rows = e.next_rows;
         tot.next_pos0 = e.next_pos0;
         std::copy(e.next_tok, e.next_tok + e.next_rows, tot.next_tok);
@@ -532,8 +590,9 @@ DecodeEnd copy_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     }
     // the other kind of step, from the last token sampled (it goes in again when a step fed it already)
     if (cc.max_steps > 0) {
-      const int used_steps = e.vsteps + (cc.rows > 1 ? 0 : 1);
-      cc.max_steps -= std::max(1, used_steps);
+      // Every launch charges the gate, including a queued step discarded on a switch.
+      // vsteps alone misses that step and may allow an extra launch after a switch.
+      cc.max_steps -= std::max(1, e.gate_n);
       if (cc.max_steps <= 0) {
         tot.why = kEndPause;
         break;
@@ -541,15 +600,15 @@ DecodeEnd copy_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     }
     cc.pos0 = c.pos0 + tot.sampled, cc.rows = 1, cc.tokens[0] = last, cc.max_new = c.max_new - tot.sampled;
     cc.spec_tok = e.spec_tok, cc.spec_ms = e.spec_ms;
-    copy = !copy, ++switches;
+    run.switch_mode(kn), ++switches;
     if (copy && at0 < 0) at0 = tot.sampled, src0 = cs.src, mlen0 = cs.mlen;
-    cs.idle = 0;
   }
-  tot.copy_steps = cs.steps, tot.copy_rows = cs.rows, tot.copy_acc = cs.acc;
-  if (kn.log && on)
-    std::fprintf(stderr, "copy: one request: %d tokens, %d copy steps (%d whole), %d drafts, %d accepted, %d switches, %d "
+  if (kn.log && on && (tot.why != kEndPause || kn.log >= 2))
+    std::fprintf(stderr, "copy: %s: %d tokens, %d copy steps (%d whole), %d drafts, %d accepted, %d switches, %d "
                          "batch steps; first copy mode at token %d (source %d, %d matched), prompt %d\n",
-                 tot.sampled, cs.steps, cs.whole, cs.rows, cs.acc, switches, bsteps, at0, src0, mlen0, c.pos0);
+                 resumed ? "resumed slice" : tot.why == kEndPause ? "paused slice" : "one request", tot.sampled,
+                 tot.copy_steps, cs.whole - whole0, tot.copy_rows, tot.copy_acc, switches, bsteps, at0, src0, mlen0, c.pos0 - prior);
+  if (run.pos >= 0) g_resume = std::move(run);
   return tot;
 }
 
@@ -579,6 +638,7 @@ DecodeEnd decode_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSampl
     ~BlogFlush() { if (blog) std::fflush(blog); }
   } blog_flush;
   if (c.spec && CopyKnobs::get().on && m.spec_copy()) return copy_loop(m, c, wd, on, on_flush);
+  g_resume = CopyResume{};
   if (c.spec) return spec_loop(m, c, wd, on, nullptr, 0, 0, on_flush);
   auto may_run = [&](int i) { return i <= c.max_new && c.pos0 + i < c.limit; };
   // a step at position pos; the window snapshot at pos first (the ring then holds pos - 128 .. pos - 1)
@@ -836,7 +896,8 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
                                        const OnBatch& on, SpecBatchStats* st, CopySrc* ext, int solo,
                                        const OnBatchFlush& on_flush) {
   constexpr int kD = model::ops::kDrafts;
-  g_t_wait.clear(), g_t_late.clear(), g_t_launch.clear();
+  // A copy-mode visit is nested inside decode_loop. Keep that turn's first sample.
+  if (!ext) g_t_wait.clear(), g_t_late.clear(), g_t_launch.clear();
   const int n = (int)e.size(), slot0 = m.slot();
   if (n < 1 || n > model::ops::kMaxSess || n > m.spec_batch_entries())
     die("spec batch: %d entries (the model takes %d)", n, m.spec_batch_entries());
@@ -1240,8 +1301,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     // in the speculative loop
     // copy drafts (DSGB10_COPY_SW): a visit that has not had kn.enter copied tokens accepted leaves at its first step without
     // a copy; and the change waits for the step queued (its tokens count), then ends with nothing queued
-    bool sw_now = solo > 0 && n == 1 && !pause_pending && live[0] && !ending[0] && src[0] && !src[0]->ready(kn.match) &&
-                  src[0]->idle >= (kn.sw && src[0]->acc - src[0]->visit0 < kn.enter ? 1 : solo);
+    bool sw_now = solo > 0 && n == 1 && !pause_pending && live[0] && !ending[0] && src[0] && src[0]->leave(kn, solo);
     sw_exit = false;
     if (sw_now && kn.sw && !q.empty() && q.front().on[0]) sw_exit = true, sw_now = false;
     if (sw_now) {
@@ -1294,7 +1354,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
   if (st) *st = stats;
   if (copy && kn.log && on && !solo)
     for (int k = 0; k < n; ++k)
-      if (src[k] && src[k]->steps)
+      if (src[k] && src[k]->steps && (end[k].why != kEndPause || kn.log >= 2))
         std::fprintf(stderr, "copy: entry %d of %d (slot %d): %d tokens, %d copy steps (%d whole), %d drafts, %d accepted\n",
                      k, n, e[k].slot, end[k].sampled, src[k]->steps, src[k]->whole, src[k]->rows, src[k]->acc);
   return end;
@@ -1346,13 +1406,9 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
       if (c.n <= 0) {
         m.set_images(0, nullptr, nullptr, nullptr);
       } else {
+        WatchdogGuard guard(wd);
         std::vector<int32_t> lh(2 * c.n);
-        bcast_payload(ring, lh.data(), lh.size() * 4, rank);
-        size_t rows = 0;
-        for (int i = 0; i < c.n; ++i) rows += lh[c.n + i] - lh[i];
-        std::vector<uint16_t> img(rows * 5120);
-        bcast_payload(ring, img.data(), img.size() * 2, rank);
-        m.set_images(c.n, lh.data(), lh.data() + c.n, img.data());
+        install_images(ring, m, c, lh.data(), nullptr);
       }
     } else if (c.op == kCmdPrefill) {
       wd.started = now_s();

@@ -16,6 +16,9 @@ void allreduce_f32(const DevChannel& ch, const float* in, float* out, size_t n, 
 // out = [in_0 | in_1 | in_2 | in_3], each nbytes (a multiple of 16). Above ch.cap it runs in
 // pipelined chunks (16 blocks), e.g. Engram's packed row segments (engine/engram/engram.h).
 void allgather(const DevChannel& ch, const void* in, void* out, size_t nbytes, cudaStream_t st);
+// In-place bitwise broadcast. Only rank 0 provides data; each rank needs exactly nbytes of
+// mapped storage (aligned and sized to 16 bytes). Uses the normal all-exchange sequence.
+void broadcast_from_zero(const DevChannel& ch, void* data, size_t nbytes, cudaStream_t st);
 
 // out = quarter `rank` of in_0 + in_1 + in_2 + in_3 (same order and rounding as the all-reduce): in
 // has n elements on every rank, out n / 4. n * sizeof(element) must be a multiple of 64, at most ch.cap.

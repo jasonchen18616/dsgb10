@@ -314,7 +314,50 @@ static bool image_turns() {
          !can_interleave(100, false, false) && can_interleave(100, true, false);
 }
 
+static bool long_reads() {
+  using namespace srv::weave;
+  LongPolicy p{8192, 3, 260000};
+  if (p.budget(76, 24, 25) != 3 || p.budget(76, 37, 37) != 2 || p.budget(20, 28, 20) != 1) return false;
+  if (p.width(210969, 210969, 1, 2048, 12288) != 8192 || p.width(210969, 210969, 2, 2048, 12288) != 6144 ||
+      p.width(210969, 210969, 3, 2048, 12288) != 2048 || p.width(210969, 210969, 0, 2048, 12288) != 2048 ||
+      p.width(127, 127, 1, 2048, 12288) != 2048 || LongPolicy{}.eligible(210969, 1, 2048)) return false;
+  GapFeedback f;
+  f.note(8192, 2048, 8192, 285, p.gap_us);
+  if (f.ceiling != 6144) return false;
+  for (int i = 0; i < 3; ++i) f.note(6144, 2048, 8192, 160, p.gap_us);
+  if (f.ceiling != 8192) return false;
+  // Drive real sizes, ragged CED tails, decoders appearing/disappearing between pieces,
+  // and a changing feedback cap. Never stop at an outstanding Engram allgather.
+  for (int len : {32768, 65536, 210969, 351000, 1048576}) {
+    for (int d = 0; d <= 129; ++d) {
+      Entry e{};
+      e.n = len - d;
+      e.ced = true;
+      e.serial = 1;
+      Last pf{};
+      int pieces = 0;
+      while (e.pos < e.n) {
+        int rem = e.n - e.pos, active = (pieces + d) % 5;
+        const int width = active ? p.width(e.n, rem, active, 2048, f.ceiling) : 12288;
+        const auto pc = piece(e, pf, ced_chunk_rows(rem, width, 128), 128);
+        if (pc.rows < 1 || pc.rows > 12288 || pc.more || (pc.last && pc.rows < 128)) return false;
+        for (int i = 0; i < 20;) {
+          const int end = encoder_cut(i, pc.rows, true, pieces % 2 == 0);
+          if (end <= i || end == 1 || end == 14 || end > 20) return false;
+          i = end;
+        }
+        e.pos += pc.rows;
+        f.note(pc.rows, 2048, 8192, (pieces % 7) == 1 ? 310 : 140, p.gap_us);
+        if (++pieces > 1024 || f.ceiling < 2048 || f.ceiling > 8192) return false;
+      }
+      if (e.pos != e.n) return false;
+    }
+  }
+  return true;
+}
+
 int main() {
+  if (!long_reads()) return std::printf("long mixed reads failed\n"), 1;
   static_assert(srv::weave::slack_us(30000, 50000, 0) == 0);
   static_assert(srv::weave::slack_us(30000, 10000, .0199995) == 1);
   static_assert(srv::weave::consumed_turn(false, 27, true, false));  // arrival during standalone replay

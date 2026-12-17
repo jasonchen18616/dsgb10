@@ -461,6 +461,9 @@ Args parse(int argc, char** argv) {
     die("--disk-tag: at most 32 of a-z, 0-9, _ and -");
   if (a.keep_gib < 0 || !(a.keep_days > 0)) die("--keep-gib must be >= 0 and --keep-days > 0");
   if (a.slice < 0) die("--slice must be >= 0");
+  if (a.mode == "serve" && (a.snap_every <= 0 || a.snap_every > (1 << 28) ||
+      a.prefill_rows > int64_t(a.snap_every) * srv::kMaxSnaps))
+    die("--snap-every must be positive and fit all prefill snapshots in %d slots", srv::kMaxSnaps);
   if (a.weave_ms < 0 || a.weave_ms > 10000) die("--weave-ms must be 0 (no interleave) to 10000");
   if (a.weave_rows < 0 || (a.weave_rows > 0 && (a.weave_rows < 128 || a.weave_rows > a.prefill_rows)))
     die("--weave-rows must be 0 or between 128 and --prefill-rows (%d)", a.prefill_rows);
@@ -562,6 +565,12 @@ uint64_t execution_id(const Args& a) {
                         "DSGB10_SOLO_NET", "DSGB10_PAUSE_DRAIN", "DSGB10_DRAFT1", "DSGB10_DRAFT_MAXB",
                         "DSGB10_DRAFT_MAX", "DSGB10_DRAFT_DYN", "DSGB10_DRAFT_AR_BULK", "DSGB10_TARGET_MT2",
                         "DSGB10_COPY", "DSGB10_COPY_ROWS", "DSGB10_COPY_SHARED", "DSGB10_COPY_SW", "DSGB10_COPY_DELTA",
+                        "DSGB10_COPY_RESUME", "DSGB10_COPY_BACKOFF", "DSGB10_COPY_ENTER", "DSGB10_COPY_EXIT",
+                        "DSGB10_COPY_MINTOK", "DSGB10_COPY_MATCH", "DSGB10_COPY_N0", "DSGB10_COPY_MODE", "DSGB10_COPY_RESET",
+                        "DSGB10_SOLO_LAMBDA_SCALE", "DSGB10_BATCH_MAX_STEP_US", "DSGB10_BATCH_LAM_SCALE",
+                        "DSGB10_BATCH_DC", "DSGB10_RELAX", "DSGB10_RELAX_P", "DSGB10_RELAX_THRESH",
+                        "DSGB10_PF_LONG_ROWS", "DSGB10_PF_LONG_STEPS",
+                        "DSGB10_PF_LONG_TARGET_US", "DSGB10_PF_TARGET_US", "DSGB10_PF_GUARD_US",
                         "DSGB10_WIDE", "DSGB10_WIDE_S", "DSGB10_WIDE_AR", "DSGB10_CF_ALPHA", "DSGB10_TOP2",
                         "DSGB10_CERT", "DSGB10_BATCH_EXACT", "DSGB10_OEA", "DSGB10_WIDE_OEA", "DSGB10_NORM_EXACT",
                         "DSGB10_EXACT_SOLO", "DSGB10_WIDE_EXACT", "DSGB10_WIDE_EXACT_MT", "DSGB10_GSAMPLE", "DSGB10_GCOUPLE"}) {

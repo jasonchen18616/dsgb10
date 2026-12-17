@@ -408,7 +408,7 @@ EncoderLayout VisionEncoder::layout(int n_vit_h, int n_vit_w) {
 }
 
 bool VisionEncoder::encode_patches(const __nv_bfloat16* patches, int n_vit_h, int n_vit_w,
-                                   __nv_bfloat16* rows, cudaStream_t stream, std::string* err) {
+                                   __nv_bfloat16* rows, cudaStream_t stream, std::string* err, int queued_layers) {
   if (!impl_ || !impl_->loaded) return set_error(err, "vision: encoder is not initialized");
   if (!patches || !rows) return set_error(err, "vision: null patches or rows pointer");
   if (n_vit_h <= 0 || n_vit_w <= 0) return set_error(err, "vision: invalid patch grid %dx%d", n_vit_h, n_vit_w);
@@ -446,6 +446,10 @@ bool VisionEncoder::encode_patches(const __nv_bfloat16* patches, int n_vit_h, in
 
   // 2. ViT blocks.
   for (int layer = 0; layer < impl_->n_layers; ++layer) {
+    // Do not queue the entire 32-layer image ahead of time on a shared Spark. This
+    // bounds the competing launch backlog without fencing the model or the ring.
+    if (queued_layers > 0 && layer && layer % queued_layers == 0 &&
+        !cuda_ok(cudaStreamSynchronize(stream), "vision queue yield", err)) return false;
     const auto& b = impl_->blocks[(size_t)layer];
 
     detail::k_rmsnorm_f32w<<<(unsigned)N, 256, 0, stream>>>(X, b.norm1, (int)N, kRmsEps, H);

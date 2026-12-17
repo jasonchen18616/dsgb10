@@ -19,6 +19,8 @@ load_config() {
     TABLE_SESSIONS TABLE_TOKENS VISION VISION_PORT VISION_MAX_IMAGES VISION_MAX_ROWS VISION_PYTHON
     DSGB10_VISION_WEIGHTS DSGB10_VISION_CACHE_DIR DSGB10_SSE_PACE_MS
     SESSION_MARGIN_GIB PREFILL_ROWS RING_CAP_BYTES WEAVE_ROWS WEAVE_MS
+    DSGB10_PF_LONG_ROWS DSGB10_PF_LONG_STEPS DSGB10_PF_LONG_TARGET_US
+    DSGB10_VISION_RING DSGB10_VISION_QUEUE_LAYERS DSGB10_COPY_RESUME
     OEA END_EARLY COPY_DRAFTS GSAMPLE GCOUPLE CF_MLP_FILE ENGINE_EXTRA_ARGS FRONT_EXTRA_ARGS
     DRY_RUN REBUILD AUTO_DOWNLOAD FORCE_PREPARE SKIP_SMOKE LOG_KEEP LOG_ARCHIVE_DIR
   )
@@ -380,6 +382,15 @@ build_service_env() {
   [[ $SESSION_MARGIN_GIB =~ ^[0-9]+([.][0-9]+)?$ ]] || fail E_CONFIG 'bad SESSION_MARGIN_GIB'
   eargs+=" --prefill-rows $PREFILL_ROWS --ring-cap $RING_CAP_BYTES --session-margin-gib $SESSION_MARGIN_GIB"
   eargs+=" --weave-rows $WEAVE_ROWS --weave-ms $WEAVE_MS"
+  for knob in DSGB10_PF_LONG_ROWS DSGB10_PF_LONG_STEPS DSGB10_PF_LONG_TARGET_US \
+              DSGB10_VISION_RING DSGB10_VISION_QUEUE_LAYERS DSGB10_COPY_RESUME; do
+    [[ ${!knob} =~ ^[0-9]{1,7}$ ]] || fail E_CONFIG "$knob must be a non-negative integer"
+    eargs+=" --setenv $knob=${!knob}"
+  done
+  (( 10#$DSGB10_PF_LONG_ROWS <= 12288 && 10#$DSGB10_PF_LONG_STEPS >= 1 && 10#$DSGB10_PF_LONG_STEPS <= 4 &&
+     10#$DSGB10_PF_LONG_TARGET_US >= 60000 && 10#$DSGB10_PF_LONG_TARGET_US <= 500000 &&
+     10#$DSGB10_VISION_RING <= 2 && 10#$DSGB10_VISION_QUEUE_LAYERS <= 32 && 10#$DSGB10_COPY_RESUME <= 1 )) ||
+    fail E_CONFIG 'Out-of-range long prefill, vision queue/ring or copy resume settings'
   for knob in DSGB10_VISION_WEIGHTS DSGB10_VISION_CACHE_DIR; do
     [[ -n ${!knob} ]] || continue
     [[ ${!knob} =~ ^/[a-zA-Z0-9_.+/-]+$ ]] || fail E_CONFIG "$knob requires an absolute path without spaces or shell metacharacters"

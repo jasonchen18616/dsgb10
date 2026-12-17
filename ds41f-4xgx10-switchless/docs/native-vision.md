@@ -111,6 +111,12 @@ This is neither compression of the model's input nor a claim of perfect recall.
    error rather than continue with missing rows. An engine error discards partial state. A resumed
    flight can request an image again, even after the cache has evicted it.
 
+The [long-read launcher](long-weave.md) sends page bounds over the control socket and bulk BF16
+rows from rank zero through the existing mapped GPU ring (`DSGB10_VISION_RING=1`). Mode 2 also
+compares SHA-256 of every installed page across ranks for diagnostics. Mode 0 uses the previous
+socket transport. Never mix old and new rank builds. Worker-side supply, ViT and disk times can
+overlap prefill or decode; do not sum them with scheduler wait and page installation wall time.
+
 ### Client usage
 
 No new client fields are required for full resends. For a long tool loop, POST to `/v1/responses`
