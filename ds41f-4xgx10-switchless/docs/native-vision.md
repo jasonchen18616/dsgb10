@@ -15,23 +15,19 @@ video-frame path is the exception: it still uses `--vision-addr`.)
 POST /v1/chat/completions | /v1/messages | /v1/responses
         │  (message images, Anthropic tool_result images, Responses function_call_output images)
         ▼
-dsfront  Rust: content normalisation, URL fetch with SSRF checks, SHA-256 of raw image bytes
-        │  known: T_VISION_LOOKUP -> fresh leases for hits (no patches)
-        │  new/missed: patch LRU or Pillow-compatible decode/resize + bf16 patchify
-        │              T_VISION_PREPARE: bf16 patches [n_vit_h*n_vit_w][588] + grid
+dsfront  verified source bytes + header geometry; order, expand, match safe KV prefix
+        │  SUBMIT (paged): prompt + span table + source SHA-256 and patch grid per occurrence
         ▼
-dsgb10_rank rank 0  C++/CUDA: engine/vision encodes 32-layer ViT -> RMSNorm -> 3x3 aligner
-        -> complete image span rows (bf16 [rows][5120], delimiters included)
-        -> rows SHA-256, lease id, rows LRU cache
-        │  T_VISION_RESULT: {rows, sha256, lease}  (no rows bytes)
+rank 0   choose actual KV restart q; stage intersections with each prefill window
+        │  KV covered: skip         RAM hit: reuse         NVMe hit: verify & load
+        │  miss: VISION_NEED -> dsfront patch LRU or preprocess -> VISION_SUPPLY
+        │        CUDA ViT -> RMSNorm -> aligner -> immutable BF16 rows, SHA-256
         ▼
-dsfront  SUBMIT with kFlagImagesLease: span table + u64 lease ids
-        ▼
-engine prefill: kCmdImages -> Model::set_images -> image rows / bias_vl / Engram mask -> decode
+all ranks  kCmdImages -> Model::set_images -> image rows / bias_vl / Engram mask -> decode
 ```
 
-Image rows are never sent from the engine back to dsfront, and never resent to the engine. A warm
-request that reuses the whole image prefix sends `0 of N spans` to the worker ranks.
+Images fully covered by the actual KV restart require no patch RPCs or image data broadcasts.
+Only compressed originals or references are needed for possible replay, never a history of leases.
 
 ## What is native
 
@@ -41,9 +37,9 @@ request that reuses the whole image prefix sends `0 of N spans` to the worker ra
 | mmap weight container loader | `engine/vision/vision_weights.{h,cpp}` |
 | weight packer / golden tooling | `tools/vision/pack_native.py`, `tools/vision/gen_native_golden.py` |
 | Rust Pillow-compatible image pre-processing | `frontend/src/vision_preproc.rs` |
-| native encode client, cache, session fingerprint | `frontend/src/vision.rs`, `frontend/src/engine.rs` |
+| source ownership, history and patch service | `frontend/src/{vision,vision_paged,history_images,engine}.rs` |
 | request normalisation (incl. tool images) | `frontend/src/{server.rs,anthropic.rs,responses.rs}` |
-| engine protocol / lease store / rows cache | `engine/server/serve.cpp`, `engine/server/vision_cache.h`, `engine/common/frontend_protocol.h`, `engine/common/sha256.h` |
+| engine protocol / staging / caches | `engine/server/serve.cpp`, `engine/server/vision_{pager,cache,disk}.h`, `engine/common/{frontend_protocol,sha256}.h` |
 | kernel self-test and golden checker | `engine/vision/test_vision.cu` |
 
 The tool-side `tools/vision/vision_encoder.py` (PyTorch) is kept only for the old video path and
@@ -79,7 +75,74 @@ Important kernel details: patch embedding `K=588` is zero-padded to 640 so the e
 tiled kernel with FP32 online softmax); all Linear layers reuse `dsk::gemm_bf16_rows_p` with
 epilogues that apply bias / BF16 rounding / residual / SwiGLU / GELU at the torch op boundaries.
 
+## Paged image history
+
+The native v1 [wire protocol](protocol.md#messages) advertises paging in the engine HELLO.
+Unlike the older lease protocol, the **request** carries a description of every occurrence, while
+only the **current prefill window** needs actual rows. Text and all image tokens still occupy KV.
+This is neither compression of the model's input nor a claim of perfect recall.
+
+1. The frontend computes grid/row counts from dimensions with the same resize planner as full
+   preprocessing. A source is identified by the full SHA-256 of its original bytes. The image KV
+   mark includes that digest, the grid and an engine connection epoch. Different byte encodings
+   may conservatively miss even if visually identical. HTTP(S) sources are checked and fetched
+   again on a new request (same SSRF defenses); a single request never refetches during replay.
+2. The session planner compares token IDs **and** ordered image marks. `prefix_hint` caps reuse at
+   the first difference. Actual restart `q` depends on live state, snapshots and what the disk tier
+   can restore. It may be zero. Paged image histories are not saved as text sessions across restarts.
+3. Starting at `q`, rank 0 resolves only images intersecting the current window: shared RAM LRU,
+   verified NVMe cache, then an indexed pull for patches from the submitted source. Pixel decode
+   and GPU encoding happen only on miss. A complete page is staged before starting a collective.
+   Absolute span bounds are clipped to the window, including images split across chunks. The
+   last CED window includes the 128-token decoder replay so VL routing still sees earlier positions.
+   The full span table remains available for Engram masking. Never alter GPU chunk shape to fit a page.
+4. At most one page is prefetched alongside the current chunk. Per-image references drop after the
+   needed slice is copied. At a safe chunk boundary, an independent small queue-head request with
+   an available slot and a resident decoder can get a bounded turn. This is not full preemption:
+   a large queue head, a single occupied slot or a slow page can still delay others.
+5. On cancellation the frontend releases pending sources, and late supply tickets are ignored.
+   Missing or corrupt disk blocks are cache misses; if necessary source decoding fails, return an
+   error rather than continue with missing rows. An engine error discards partial state. A resumed
+   flight can request an image again, even after the cache has evicted it.
+
+### Client usage
+
+No new client fields are required for full resends. For a long tool loop, POST to `/v1/responses`
+with `store: true` and keep the returned `id`. Then POST only the new input, for example:
+
+```json
+{"model":"YOUR_MODEL","store":true,"previous_response_id":"resp_...","input":"Read the latest screenshot."}
+```
+
+Chain each new stored ID. `store:false` may read an existing prefix but does not store the new
+turn. The store shares immutable input/output segments and deduplicates inline `input_image` and
+`image_url` bytes, including tool outputs. Only the selected history can resolve its internal
+references. Response IDs are bearer capabilities: do not share or log them. A missing ID returns
+404; resubmit the original history. The frontend store is in-process only (512 responses, idle
+TTL one hour, lazy GC). Retain originals outside the service if restart recovery is needed. Disk
+rows do not restore a `previous_response_id`. This feature does not change third-party clients.
+
+### NVMe and privacy
+
+Disk caching is off unless `DSGB10_VISION_CACHE_DIR` names a private absolute local directory
+outside Git. The parent must exist; the leaf is created with mode 0700. The rank-0 cache requires
+exclusive directory ownership/lock, refuses symlinks and publishes only private 0600 regular files.
+It stores **sensitive BF16 image features** (also for stateless clients), not source pixels or URLs.
+Use an isolated encrypted volume where appropriate. Do not share a cache directory across trust
+domains. `store:false` disables Responses retention, not the server's model cache. Use
+`DSGB10_VISION_CACHE_MIB=0` or omit the directory if features must not persist.
+
+Keys bind the source SHA and grid to the mapped vision weights, tensor layout and processing schema.
+Bump the epoch string in `init_vision_disk` when changing preprocessing or CUDA output semantics.
+Reads check the row count and full SHA-256 of the BF16 data. Logical bytes include headers; at most
+65,536 managed files across epochs. `DSGB10_VISION_CACHE_TTL_S` defaults to 86,400 seconds (0:
+no TTL); expiration is checked on startup and matching reads, not a guaranteed erasure deadline.
+The cache is expendable. A disabled/unavailable cache does not disable paging.
+
 ## Protocol and leases
+
+The following describes **legacy fallback**, negotiated if the engine lacks paging capability or
+is started with `DSGB10_VISION_PAGED=0`. Both client and engine must support paging to exceed 100.
 
 * `kVisionPrepare` (`0x05`): `VisionPrepareHeader {u64 id, u32 n_vit_h, u32 n_vit_w, u32 n_patches,
   u32 reserved}` then bf16 patches `[n_vit_h*n_vit_w][588]`. Engine replies `kVisionResult` (`0x84`).
@@ -120,11 +183,11 @@ epilogues that apply bias / BF16 rounding / residual / SwiGLU / GELU at the torc
 
 ## Caches and memory
 
-* **Shared immutable rows**: a cache entry, every lease and every request's `r.img` hold
+* **Shared immutable rows**: a cache entry, a page loader, legacy leases and legacy `r.img` hold
   `shared_ptr<const VisionRowBlock>` references to the same immutable rows allocation (one block
   per image). SUBMIT no longer copies rows: its request keeps the references it received from the
   lease store, so the same screenshot across turns or users occupies one block. A cache hit adds
-  no ViT work and no new row allocation; it only mints another lease to the same block.
+  no ViT work and no new shared row allocation. Paged turns mint no leases.
 * **Vision row ledger**: the block constructor adds `rows` to an atomic ledger and its destructor
   (when the last `shared_ptr` is gone) subtracts them. The budget is
   `DSGB10_VISION_ROW_BUDGET` unique resident rows (default **110,000**, ~1.05 GiB), covering cache +
@@ -136,13 +199,13 @@ epilogues that apply bias / BF16 rounding / residual / SwiGLU / GELU at the torc
   alive and remain charged until the last reference is dropped. There is no per-request worst-case
   row reservation and no front-end `RowsInFlight` gate; `--max-image-rows-in-flight` is accepted
   and ignored for old launch files.
-* **Engine rows cache LRU**: `serve.cpp` keys entries by `sha256(patches) || n_vit_h || n_vit_w`,
+* **Engine rows cache LRU**: `serve.cpp` keys paged entries by a separate source + grid namespace,
+  and legacy entries by `sha256(patches) || n_vit_h || n_vit_w`,
   value = shared rows + digest, and keeps at most 55,000 cached rows (~537 MiB) and 4,096 entries.
   A hit allocates no GPU work. A front-end reconnect or SUBMIT does not clear the cache; an engine
   restart does.
 * **dsfront preprocessing cache**: 512 MiB / 4,096 entries LRU keyed by SHA-256 of raw image bytes,
-  holding prepared bf16 patches + grid/rows. A hit skips Pillow work; it still requests a fresh
-  lease from the engine. On a miss the image is fetched/decoded/preprocessed and then encoded.
+  holding prepared BF16 patches + grid/rows. Only a paged pull or legacy prepare needs patches.
 * **Startup ordering**: `init_vision(getenv("DSGB10_VISION_WEIGHTS"))` runs in `main.cpp` before
   `state_reserve`/pool sizing, so the ~971 MB of weights and the encoder workspace reduce the
   observed free memory before the 12 GiB session pool is offered. The encoder workspace grows on
@@ -162,26 +225,83 @@ epilogues that apply bias / BF16 rounding / residual / SwiGLU / GELU at the torc
 
 | limit | deployed value |
 |---|---:|
-| images per request | 100 (101 -> 400) |
-| rows per request (`--max-image-rows`) | 55,000 |
+| prompt + output tokens per slot (12 slots) | 1,048,576 |
+| paged image descriptors | 16,384 wire safety bound; context usually runs out first |
+| paged total image rows | count every occurrence against context; no separate 55,000 cap |
+| legacy non-paged fallback | 100 images and `--max-image-rows` (55,000 here) |
 | unique resident rows (`DSGB10_VISION_ROW_BUDGET`, engine ledger) | 110,000 (shared blocks count once) |
 | max rows per image | 1,100 |
-| HTTP request body | 64 MiB by default (413 above) |
+| ordinary HTTP request body | 64 MiB by default |
+| inline-image extension for generation | 512 MiB total here, disabled by default |
+| compressed image per source | 32 MiB |
+| stored inline source bytes | 512 MiB by default (`DSGB10_HISTORY_IMAGE_MIB`) |
+| NVMe rows | 32 GiB here; opt-in |
 | engine rows cache | 55,000 rows |
 | outstanding leases | 4,096 (metadata; their shared rows are in the ledger) |
 | dsfront patches cache | 512 MiB / 4,096 entries |
 
-The old front-end estimate (`min(images*1100, max_rows)`) and its in-flight reservation are gone:
-before, a request with 44 images reserved 48,400 rows before encoding although it actually needed
-22,163, and held that budget until its reply finished. Now a new block is charged its actual
-`lay.rows` only at allocation; a cache hit (or any other reference to the same block) costs zero
-extra ledger rows. Large tool-image histories (e.g. 1280x720 screenshots at 578 rows each) may exceed
-the single-request cap at 100 images and get a clear 400. No silent truncation.
-A request body of 100 big screenshots, base64-encoded, is close to the 64 MiB default body limit.
+`--max-inline-mb 512` does **not** raise the ordinary body limit. For larger generation requests,
+send an accurate `Content-Length` with canonical data URLs (Anthropic: base64 image blocks).
+The excess must be removed by compacting actual image parts. Only one large body is admitted at
+a time, with a 180-second upload deadline, memory check and a 500,000 structural-character guard.
+Debug dumps and unknown-length bodies use the ordinary limit. Requests over a byte limit return
+413; retry a busy large upload after 429. Transient large inline inputs and ordinary paged source
+bytes have separate 512 MiB pools. These are not caps on total process memory. An 8,192-position
+window holds up to 80 MiB of row values per staging copy, in addition to cache, prefetch, model
+and transport buffers. Prefer incremental Responses calls to avoid repeated large uploads.
+
+## Paged verification on four GB10s
+
+Measured 2026-12-17, native 1214, 1,048,576-token slots, 8,192-position prefill chunks. The
+client ran **on the server via loopback**. Times include sending the request through the first
+nonempty SSE text delta, excluding generation of the synthetic PNGs. These are individual samples,
+not an SLA or LAN measurements. Each 1,000-image tool result contains 1,000 different source PNGs.
+
+| Test | Input tokens | KV reused | First text | Result |
+|---|---:|---:|---:|---|
+| 96×96, new process, cold KV, 1,000 disk hits | 185,081 | 0 | 53.935 s | Green, 23 windows, no ViT |
+| Full resend twice | 185,081 | 185,080 | 0.055 / 0.053 s | all 1,000 skipped |
+| 1280×720, noise strips, 286,041,734-byte request, cold images and KV | 579,081 | 0 | 394.492 s | Green, ViT × 1,000 |
+| Full large resend | 579,081 | 579,080 | 0.952 s | Green, no rows sent |
+| Append one 96×96 image by response ID (785 bytes) | 579,289 | 579,083 | 0.241 s | Red, only 184 new rows |
+| Replace last 1280×720 image, unchanged length | 579,081 | 577,536 | 1.709 s | Blue, 997 skipped, one ViT |
+
+The large cold run staged 578,000 image rows in 71 windows, peaking at 8,178 rows/window,
+and serviced independent requests between chunks. An idle cold run may time differently.
+The peak refers to row payload per window, not peak process RSS. A separate stored chain grew
+from 1,000 to 1,008 images with the expected new color at each turn. Three simultaneous 44-image
+requests returned 200. A 300-image job was cancelled after engine admission; subsequent jobs ran.
+The old boundary smoke test now accepts 101 images (use `--legacy` for the earlier limit).
+All three generation APIs accepted >64 MiB inline-image bodies. Non-image overage returned 413,
+a second simultaneous large upload 429, and corrupt pixels, private URLs and over-context
+image history returned 400. 109 Rust library + 2 binary tests and all three host tests passed.
+
+The test labels the last target without naming its color. **Retrieval limitation:** `--unmarked`
+leaves the target in a long alternating red/blue sequence. At 1,000 images the model said Blue
+instead of Green. The old non-paged binary also gave Blue at 44 and 100 in comparable unmarked
+cases. For identical Chat inputs of 3, 44, 90 and 100 images, old vs paged output, input token
+counts and returned top-five log probabilities matched exactly, including a 74-token last chunk.
+The old binary cannot take the 1,000-image case. Successful transport is not proof of perfect vision.
+
+Reproduce on an idle endpoint (Pillow required; `--panels` can take several minutes and consumes
+substantial client RAM). Run the small case again after a restart to observe NVMe hits. The
+`--unmarked` variant intentionally fails its color check on a wrong answer.
+
+```bash
+python3 tools/vision/bench_paged.py --images 1000 --unique 1000 --repeat 2 --swap --cancel
+python3 tools/vision/bench_paged.py --panels --images 1000 --unique 1000 --swap
+python3 tools/vision/smoke_100.py http://127.0.0.1:9527/v1/chat/completions
+```
+
+Inspect rank 0's `paged images=... q=... kv_skipped=... windows=... peak_rows=... sent_rows=...`
+line. `ram/disk/vit` count **loads**, so an image split across windows can generate multiple hits.
+`patch_bytes` counts source patches, not HTTP bytes. Frontend `metadata_ms` excludes actual ViT
+work: the engine now does that after SUBMIT. Compare client first-text times, not old `encoder`
+versus new `metadata_ms` or engine TTFT alone.
 
 ## Warm resend benchmark
 
-This fork, four GB10s, 2026-12-17. Client wall time from sending the HTTP request until the
+Historical lease builds, four GB10s, 2026-12-17. Client wall time from sending the HTTP request until the
 first nonempty `response.output_text.delta` (not HTTP headers). Same LAN client, 43 distinct
 synthetic 1280×720 PNGs in a tool result, greedy `OK`, `store=false`. Medians exclude the
 initial request; each repeat reused all but one prompt token.
@@ -229,7 +349,7 @@ CUDA golden checks against the publisher's PyTorch reference (bf16, same checkpo
 All `bad=0`. Typical 768x768 (55x55 patches, 382 rows) measured about 100.7 ms warm before
 caching. The differences are bf16/softmax accumulation across 32 layers, not shape/layout errors.
 
-Functional checks performed on the .189 service:
+Historical checks performed on the non-paged service:
 
 - one-layer and multi-layer `test_vision selftest` cases pass (tiny grids and non-square grids);
 - 100-image smoke: 100-image OCR, 2-image OCR, 101 image -> 400, corrupt image -> 400, text after;
@@ -269,15 +389,19 @@ cd ../frontend && cargo build --release
 # 3. Start: pass the manifest to the engine on rank 0 (service settings use --setenv)
 #    Engine args include: --setenv DSGB10_VISION_WEIGHTS=/home/jason/dsgb10/vision/vision_weights.manifest
 #    The dsfront image path no longer requires --vision-addr.
-#    Per-request cap e.g. --max-image-rows 55000. The engine admits by actual unique rows:
+#    Optional rank-0 args: --setenv DSGB10_VISION_CACHE_DIR=/private/vision-rows --setenv DSGB10_VISION_CACHE_MIB=32768
+#    Optional frontend args: --max-inline-mb 512 (known-length inline image generation only).
+#    --max-image-rows 55000 applies only to legacy non-paged fallback.
 #    DSGB10_VISION_ROW_BUDGET (default 110000) is read from the rank-0 environment.
 ```
 
 Checks:
 
 ```bash
-g++ -std=c++20 -O2 -Iengine engine/server/tests/vision_lookup_test.cpp -o /tmp/vision_lookup_test
-/tmp/vision_lookup_test
+for name in vision_lookup vision_disk vision_pager; do
+  g++ -std=c++20 -O2 -pthread -Iengine engine/server/tests/${name}_test.cpp -o /tmp/${name}_test && /tmp/${name}_test || exit 1
+done
+(cd frontend && cargo test --locked --offline)
 ./engine/build/vision/test_vision selftest --layers 1 --grid 5 7
 ./engine/build/vision/test_vision golden "$MANIFEST" patches.bin 10 13 golden_rows.bin 0.05 0.02
 ./engine/build/vision/test_vision encode "$MANIFEST" patches.bin 55 55 out_rows.bin --iters 3
@@ -296,8 +420,7 @@ checkout is read-only there).
   Decoded RGB can differ by a few LSBs on arbitrary JPEGs; PNG/RGBA/gray/palette/BMP controls are
   byte-identical in the test set, and the resize/BICUBIC/pad/bf16 stages are byte-exact. If exact
   JPEG parity matters, feed RGB from libjpeg-turbo via the `prepare_rgb` seam.
-- **Cache / ledger**: caches are in-process and lost on restart; the row budget counts unique
-  resident shared blocks, and the LRU can evict old images and cause re-encoding on old sessions.
+- **Cache / ledger**: RAM caches are lost on restart. NVMe hits skip ViT, not KV reconstruction.
 - **Snapshot thinning**: after a DSH compaction, a fork whose shared prefix is below the first
   surviving snapshot point restarts cold (observed: common prefix 129,721 < first restart point
   131,072, hence TTFT 28.4 s). This is a deliberate sparse-snapshot policy, not a correctness

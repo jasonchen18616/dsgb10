@@ -61,11 +61,12 @@ pub struct ServerConfig {
     /// vision: the legacy vision encoder's address (host:port), still used for video decoding;
     /// images themselves encode in the engine and do not require it
     pub vision_addr: Option<String>,
-    /// vision: the most rows (image tokens) the images of one request may take together
-    /// (--max-image-rows); memory on rank 0's box follows rows, not the number of images
+    /// --max-image-rows: legacy whole-request budget. Paged rank 0 uses its prefill window.
     pub max_image_rows: usize,
     /// The largest request body taken, in bytes (--max-body-mb); a larger one is answered 413.
     pub max_body_bytes: usize,
+    /// Opt-in total HTTP size for compactable inline image bodies only (0: no extension).
+    pub max_inline_bytes: usize,
     /// Maximum sessions tracked in the frontend prefix-reuse table (--table-sessions).
     pub table_max_sessions: usize,
     /// Maximum aggregate token IDs held across the frontend prefix-reuse table (--table-tokens).
@@ -249,7 +250,10 @@ async fn access_log(req: axum::extract::Request, next: axum::middleware::Next) -
     let peer = req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|c| c.0.ip().to_string()).unwrap_or_else(|| "-".into());
     let method = req.method().clone();
-    let path = req.uri().path().to_string();
+    let path = match req.uri().path() {
+        p if p.starts_with("/v1/responses/") => "/v1/responses/[private]".to_string(),
+        p => p.to_string(),
+    };
     let version = format!("{:?}", req.version());
     let t = Instant::now();
     let res = next.run(req).await;
@@ -264,6 +268,41 @@ async fn access_log(req: axum::extract::Request, next: axum::middleware::Next) -
 /// Bodies over `max` bytes are answered 413 before a handler runs.
 fn body_limit<S: Clone + Send + Sync + 'static>(routes: Router<S>, max: usize) -> Router<S> {
     routes.layer(axum::extract::DefaultBodyLimit::max(max))
+}
+
+/// Generation routes authenticate before allocation. Extra space is only for inline images;
+/// callers must compact at least `excess` bytes before releasing the large-body permit. The
+/// normal limit still applies to chunked requests and routes that do not perform compaction.
+pub(crate) async fn upload(app: &App, headers: &HeaderMap, body: axum::body::Body)
+    -> Result<(Bytes, usize, Option<tokio::sync::SemaphorePermit<'static>>), ApiError>
+{
+    static LARGE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    check_auth(app, headers)?;
+    let normal = app.cfg.max_body_bytes;
+    let size = headers.get("content-length").and_then(|s| s.to_str().ok()).and_then(|s| s.parse::<usize>().ok());
+    let cap = if app.cfg.dump_dir.is_some() { normal } else { normal.max(app.cfg.max_inline_bytes) };
+    let too_large = || ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large", "request exceeds the HTTP body limit");
+    let declared = size.unwrap_or(normal);
+    if declared > cap { return Err(too_large()); }
+    let permit = if declared > normal {
+        let snapshot = app.pressure.sample();
+        if app.pressure.check_admit(true).is_err() || snapshot.avail_mib < 3072 + 4 * (declared >> 20) as u64 {
+            return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "memory_pressure", "retry large image upload later"));
+        }
+        Some(LARGE.try_acquire().map_err(|_| ApiError { retry_after: Some(IMAGE_RETRY_AFTER_S),
+            ..ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", "another large image upload is in progress") })?)
+    } else { None };
+    let read = axum::body::to_bytes(body, declared);
+    let bytes = if permit.is_some() {
+        tokio::time::timeout(Duration::from_secs(180), read).await
+            .map_err(|_| ApiError::new(StatusCode::REQUEST_TIMEOUT, "timeout", "image upload timed out"))?
+    } else { read.await }.map_err(|_| too_large())?;
+    let excess = bytes.len().saturating_sub(normal);
+    // Bound DOM expansion before serde_json. Canonical base64 cannot contain structural tokens.
+    if excess > 0 && bytes.iter().filter(|&&b| matches!(b, b',' | b'[' | b'{')).take(500001).count() > 500000 {
+        return Err(too_large());
+    }
+    Ok((bytes, excess, permit))
 }
 
 fn now_secs() -> u64 {
@@ -472,6 +511,7 @@ pub struct Prepared {
     pub ignore_eos: bool,
     /// vision: the image records in prompt order (encoding.py's), one per placeholder; empty for text
     pub images: Vec<Value>,
+    pub history_images: crate::history_images::HistoryImages,
     /// copy drafts: the texts of the request's `prediction` (OpenAI's predicted outputs), in order; empty
     /// for none or for a shape this server does not know
     pub prediction: Vec<String>,
@@ -756,8 +796,8 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     let (encoded, images) = encode_messages_prompt(&messages, &o).map_err(|e| format!("cannot encode messages: {e}"))?;
     let prompt = encoded.text;
     let special_spans = encoded.special_spans;
-    if images.len() > crate::vision::MAX_IMAGES {
-        return Err(format!("at most {} images per request", crate::vision::MAX_IMAGES));
+    if images.len() > crate::protocol::MAX_IMAGE_DESCRIPTORS {
+        return Err(format!("at most {} image descriptors per request", crate::protocol::MAX_IMAGE_DESCRIPTORS));
     }
 
     // sampling and limits
@@ -825,6 +865,7 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
         ignore_eos,
         prediction: if cfg.prediction { prediction_texts(r.get("prediction")) } else { Vec::new() },
         images,
+        history_images: Default::default(),
     })
 }
 
@@ -1344,19 +1385,21 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
     })
 }
 
-/// A request with images (docs/vision.md): its images through the encoder, the placeholders expanded
-/// into their spans, and a multimodal session that stays in the session table with FLAG_KEEP.
-///
-/// Image request reuse is append-only: a candidate is used only when every image mark in the token
-/// prefix being compared is identical (same span and same SHA-256 of the rows actually sent). The
-/// engine's LCP sees only token ids, and all image positions share IMAGE_TOKEN_ID, so a candidate
-/// with any changed/reordered/removed image is rejected outright and this request starts a fresh
-/// session with no base. All images' spans and leases are sent on every turn (even those whose tokens
-/// the engine will reuse), because the engine does not persist span metadata across turns.
+fn vision_error(e: String) -> ApiError {
+    if crate::vision::is_request_error(&e) {
+        ApiError::bad_request(e)
+    } else if crate::vision::is_row_store_busy(&e) {
+        ApiError { retry_after: Some(IMAGE_RETRY_AFTER_S), ..ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", e) }
+    } else {
+        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", e)
+    }
+}
+
+/// All occurrences count toward context. With paged rank 0 send only descriptors here; even
+/// the prefix may be requested later if the selected KV snapshot is older than prefix_hint.
 async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::protocol::HelloEngine, received_at: Instant) -> Result<Gen, ApiError> {
     let bad = |msg: String| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
-    // Each URL fetch can take 20 s; allow a full 100-image request to finish encoding.
-    let image_timeout = Duration::from_secs(90 + 20 * p.images.len().saturating_sub(1) as u64);
+    let image_timeout = Duration::from_secs(90 + 20 * p.images.len().min(100).saturating_sub(1) as u64);
     // Tokenizing placeholders does not depend on vision. Expand them only after both jobs finish.
     let mut batch = app.engine.vision_batch().map_err(|e| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", e))?;
     let started = Instant::now();
@@ -1364,21 +1407,19 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     let tok = app.tok.clone();
     let threads = app.cfg.tokenize_threads;
     let tokenization = tokio::task::spawn_blocking(move || (tok.encode_prompt(&ep, threads), started.elapsed()));
-    let (enc, stats) = crate::vision::encode_native(&mut batch, &p.images, image_timeout, app.cfg.max_image_rows).await.map_err(|e| {
-        if crate::vision::is_request_error(&e) {
-            bad(e)
-        } else if crate::vision::is_row_store_busy(&e) {
-            ApiError { retry_after: Some(IMAGE_RETRY_AFTER_S), ..ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", e) }
-        } else {
-            ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", e)
-        }
-    })?;
-    // `batch` owns all grants, including partial hits, until submit succeeds on the same connection.
-    let use_lease = !enc.leases.is_empty();
+    let (enc, stats, image_flags) = if let Some(epoch) = batch.paged_epoch {
+        let (enc, pages) = crate::vision::paged::describe(&p.images, &p.history_images, epoch,
+            info.max_context as usize, image_timeout).await.map_err(vision_error)?;
+        batch.pages = Some(pages);
+        (enc, None, crate::protocol::FLAG_IMAGES_PAGED)
+    } else {
+        let (enc, stats) = crate::vision::encode_native(&mut batch, &p.images, &p.history_images,
+            image_timeout, app.cfg.max_image_rows).await.map_err(vision_error)?;
+        (enc, Some(stats), crate::protocol::FLAG_IMAGES_LEASE)
+    };
     let (ids, tokenize) = tokenization.await.map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string()))?;
     let (ids, starts) = crate::vision::expand(&ids, &enc.rows).map_err(bad)?;
-    // Strong identity of the exact bf16 rows: the engine's digests for leased rows, or hashes of the
-    // legacy inline buffer, computed before `payload` consumes it.
+    // Paged marks include the connection epoch, grid and full original SHA; legacy marks hash rows.
     let fingerprints = crate::vision::row_fingerprints(&enc);
     let (n_images, n_rows, encoder_ms) = (enc.rows.len(), enc.rows.iter().sum::<u32>(), enc.ms);
     let marks: Vec<ImageMark> = (0..n_images)
@@ -1408,10 +1449,9 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         app.engine.release(s);
     }
     let (session_id, base_session_id, reused) = (plan.session_id, plan.base_session_id, plan.reused);
-    // Session text is the canonical decoding of the expanded ids, so token-byte sums and text
-    // lengths stay consistent in SessionTable for image sessions too.
-    let finish_text = String::from_utf8_lossy(&app.tok.decode_bytes(&plan.ids)).into_owned();
-    let plan_desc = plan.describe(finish_text.len());
+    // Image sessions compare ids and marks, never text. Don't materialize up to a million
+    // placeholder spellings solely to measure the rendered byte length.
+    let plan_desc = plan.describe(plan.ids.iter().map(|&id| app.tok.token_bytes(id).len()).sum());
     let ids = plan.ids;
     let history = ImageHistory { prompt_tokens: ids.len(), marks };
     let submit = Submit {
@@ -1424,7 +1464,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         top_k: p.top_k,
         max_new_tokens: max_new,
         flags: crate::protocol::FLAG_IMAGES
-            | if use_lease { crate::protocol::FLAG_IMAGES_LEASE } else { 0 }
+            | image_flags
             | FLAG_KEEP
             | if p.seed.is_some() { FLAG_SEED } else { 0 }
             | if p.logprobs { FLAG_LOGPROBS } else { 0 }
@@ -1433,7 +1473,10 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         prefix_hint: reused as u32,
         stop_ids: stop_ids.clone(),
         prompt: ids.clone(),
-        images: Some(crate::vision::payload(&starts, enc)), // spans + lease ids (or legacy inline rows)
+        images: Some(match &batch.pages {
+            Some(pages) => pages.payload(&starts),
+            None => crate::vision::payload(&starts, enc),
+        }),
         prediction: Vec::new(),
     };
     let (req_id, rx) = match batch.submit(submit) {
@@ -1446,17 +1489,19 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
             return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", e));
         }
     };
-    eprintln!(
-        "req {req_id} images: {n_images} ({n_rows} rows), encoder {encoder_ms:.0} ms; prompt {} ids, prefix {} ids; {plan_desc}; lookup_hits={} batches={} patch_bytes={} tokenize_ms={} handler_to_submit_ms={}",
-        ids.len(), reused, stats.hits, stats.lookups, stats.patch_bytes, tokenize.as_millis(), received_at.elapsed().as_millis()
-    );
+    let timings = match stats {
+        Some(s) => format!("encoder {encoder_ms:.0} ms; lookup_hits={} batches={} patch_bytes={}", s.hits, s.lookups, s.patch_bytes),
+        None => format!("paged metadata_ms={encoder_ms:.0} leases=0"),
+    };
+    eprintln!("req {req_id} images: {n_images} ({n_rows} rows), {timings}; prompt {} ids, prefix {} ids; {plan_desc}; tokenize_ms={} handler_to_submit_ms={}",
+        ids.len(), reused, tokenize.as_millis(), received_at.elapsed().as_millis());
     Ok(Gen {
         app: app.clone(),
         _pass: pass,
         req_id,
         session_id,
         prompt_text: p.prompt.clone(),
-        finish_text,
+        finish_text: String::new(),
         image_history: Some(history),
         context: Some(ContextShare::new(&app.context_tokens, ids.len())),
         prompt_ids: ids,
@@ -1529,6 +1574,16 @@ pub(crate) async fn admit(app: &Arc<App>, mut req: Value, record: Option<Value>,
     Ok(Admitted { p, req, pass: Some(pass), received_at })
 }
 
+fn generation_error(e: String) -> ApiError {
+    if e.starts_with("numerical_corruption") {
+        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "numerical_error", e)
+    } else if e.starts_with("vision:") || crate::vision::is_request_error(&e) || crate::vision::is_row_store_busy(&e) {
+        vision_error(e)
+    } else {
+        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e)
+    }
+}
+
 /// A non-streamed answer: everything the model said, and how it ended.
 pub(crate) async fn collect(gen: &mut Gen) -> Result<(Vec<Delta>, End), ApiError> {
     let mut all = Vec::new();
@@ -1539,32 +1594,34 @@ pub(crate) async fn collect(gen: &mut Gen) -> Result<(Vec<Delta>, End), ApiError
         match end {
             None => continue,
             Some(Ok(end)) => return Ok((all, end)),
-            Some(Err(e)) => {
-                if e.starts_with("numerical_corruption") {
-                    return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "numerical_error", e));
-                }
-                return Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e));
-            }
+            Some(Err(e)) => return Err(generation_error(e)),
         }
     }
 }
 
-async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body::Body) -> Response {
+    let (body, excess, permit) = match upload(&app, &headers, body).await {
+        Ok(x) => x,
+        Err(e) => return e.response(),
+    };
     let received_at = Instant::now();
-    if let Err(e) = check_auth(&app, &headers) {
-        return e.response();
-    }
-    let req: Value = match serde_json::from_slice(&body) {
+    let mut req: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => return bad_request(format!("invalid JSON: {e}")),
     };
     // A request with inline images is megabytes: each copy is freed when its last reader is done,
     // rather than held until the answer ends. The body's bytes are not needed once parsed.
     drop(body);
-    let Admitted { p, req, pass, received_at } = match admit(&app, req, None, received_at).await {
+    let images = match crate::history_images::HistoryImages::compact_messages(&mut req, false, excess) {
+        Ok(x) => x,
+        Err(e) => return e.response(),
+    };
+    drop(permit);
+    let Admitted { mut p, req, pass, received_at } = match admit(&app, req, None, received_at).await {
         Ok(a) => a,
         Err(e) => return e.response(),
     };
+    p.history_images = images;
     if p.stream {
         let wire = OpenAiWire { id: format!("chatcmpl-{}", app.random_hex(24)), created: now_secs(), include_usage: p.include_usage, app: app.clone() };
         return stream(app, p, req, pass, received_at, wire);
@@ -1574,6 +1631,8 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
         Err(e) => return e.response(),
     };
     dump(&app, &req, &p, &gen);
+    let (mode, logprobs) = (p.mode, p.logprobs);
+    drop((req, p));
     let id = format!("chatcmpl-{}", app.random_hex(24));
     let created = now_secs();
     let model = app.cfg.model_name.clone();
@@ -1592,13 +1651,13 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
     }
     let mut message = json!({"role": "assistant",
         "content": if content.is_empty() && !calls.is_empty() { Value::Null } else { json!(content) }});
-    if p.mode == ThinkingMode::Thinking {
+    if mode == ThinkingMode::Thinking {
         message["reasoning_content"] = json!(reasoning);
     }
     if !calls.is_empty() {
         message["tool_calls"] = Value::Array(calls);
     }
-    let logprobs_val = if p.logprobs { json!({"content": gen.token_logprobs}) } else { Value::Null };
+    let logprobs_val = if logprobs { json!({"content": gen.token_logprobs}) } else { Value::Null };
     let body = json!({"id": id, "object": "chat.completion", "created": created, "model": model,
         "choices": [{"index": 0, "message": message, "logprobs": logprobs_val, "finish_reason": finish.as_str()}],
         "usage": usage.json()});
@@ -1743,12 +1802,16 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
             }
         };
         dump(&app, &req, &p, &gen);
+        drop((req, p)); // pending owns recoverable compressed sources; do not retain base64 through decode
         if !send_all(&tx, wire.start(gen.prompt_ids.len())).await {
             return;
         }
         let mut out = Vec::new();
         loop {
-            let end = gen.next(&mut out).await;
+            let end = tokio::select! {
+                _ = tx.closed() => return,
+                result = gen.next(&mut out) => result,
+            };
             let lp_batch = if gen.want_logprobs && !gen.stream_logprobs.is_empty() {
                 Some(std::mem::take(&mut gen.stream_logprobs))
             } else {
@@ -1768,7 +1831,7 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
                     break;
                 }
                 Some(Err(e)) => {
-                    send_all(&tx, wire.error(&ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e))).await;
+                    send_all(&tx, wire.error(&generation_error(e))).await;
                     break;
                 }
             }
@@ -1816,6 +1879,7 @@ pub(crate) mod tests {
             vision_addr: None,
             max_image_rows: crate::vision::DEFAULT_MAX_IMAGE_ROWS,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            max_inline_bytes: 0,
             table_max_sessions: 256,
             table_max_tokens: 16 << 20,
         }
@@ -2282,8 +2346,8 @@ pub(crate) mod tests {
         let mut r = json!({"messages": [{"role": "user", "content": "hi"}]});
         r["messages"][0]["content"] = json!(vec![image.clone(); 100]);
         assert_eq!(prepare(&cfg, &r).unwrap().images.len(), 100);
-        r["messages"][0]["content"] = json!(vec![image; 101]);
-        assert_eq!(prepare(&cfg, &r).err().unwrap(), "at most 100 images per request");
+        r["messages"][0]["content"] = json!(vec![image; 1000]);
+        assert_eq!(prepare(&cfg, &r).unwrap().images.len(), 1000);
     }
 
     #[test]

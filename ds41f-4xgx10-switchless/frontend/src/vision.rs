@@ -25,12 +25,15 @@ use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::TlsConnector;
 use url::{Host, Url};
 
+#[path = "vision_paged.rs"]
+pub(crate) mod paged;
+
 /// `<｜deepseek_image｜>`: the placeholder the chat encoding writes, and the id of every span position.
 pub const IMAGE_TOKEN_ID: u32 = 129264;
 pub const IMAGE_DIM: usize = 5120;
 /// The encoder's JSON reply for images is a few hundred bytes per image.
 const MAX_HEADER: usize = 16 << 20;
-pub const MAX_IMAGES: usize = 100;
+pub const MAX_IMAGES: usize = 100; // legacy submits, video expansion and LOOKUP batches only
 pub const MAX_IMAGE_ROWS: usize = 1100;
 /// The default cap on the rows (image tokens) of all the images of one request (--max-image-rows).
 /// Memory follows rows, not the number of images: a row is 10 KiB here (bf16 x 5120) and again in the
@@ -126,6 +129,7 @@ pub fn is_request_error(e: &str) -> bool {
 /// capacity wait (429 + Retry-After), not a malformed request and not a failed encoder.
 pub fn is_row_store_busy(e: &str) -> bool {
     e.starts_with("native vision row store is busy: ") || e == "native vision lease store is full"
+        || e == "native vision source store is busy"
 }
 
 fn too_many_rows(max_rows: usize, total: usize) -> String {
@@ -234,24 +238,36 @@ fn check_image_size(raw: Vec<u8>) -> Result<Vec<u8>, String> {
 /// base64 alphabet, then require standard padding.
 fn decode_base64(s: &str) -> Result<Vec<u8>, String> {
     use base64::Engine as _;
+    const MAX_ENCODED: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4;
     // Canonical inline images don't need a second, filtered copy of their entire payload.
-    if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(s) {
-        return Ok(raw);
+    if s.len() <= MAX_ENCODED {
+        if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(s) {
+            return check_image_size(raw);
+        }
     }
     if !s.is_ascii() {
         return Err("the image data is not ASCII base64".into());
     }
     let filtered: Vec<u8> =
-        s.bytes().filter(|b| b.is_ascii_alphanumeric() || matches!(*b, b'+' | b'/' | b'=')).collect();
+        s.bytes().filter(|b| b.is_ascii_alphanumeric() || matches!(*b, b'+' | b'/' | b'=')).take(MAX_ENCODED + 1).collect();
+    if filtered.len() > MAX_ENCODED { return Err(image_too_large()); }
     base64::engine::general_purpose::STANDARD
         .decode(&filtered)
         .map_err(|e| format!("the image data is not valid base64: {e}"))
 }
 
+pub(crate) fn inline_bytes(url: &str) -> Result<Vec<u8>, String> {
+    check_image_size(decode_data_url(url)?)
+}
+
+pub(crate) fn inline_base64(data: &str) -> Result<Vec<u8>, String> {
+    check_image_size(decode_base64(data)?)
+}
+
 fn decode_data_url(url: &str) -> Result<Vec<u8>, String> {
     let (header, payload) = url.split_once(',').unwrap_or((url, ""));
     if !header.contains(";base64") {
-        return Err(format!("Unsupported data URL encoding: {header}"));
+        return Err("Unsupported data URL encoding: expected base64".into());
     }
     decode_base64(payload)
 }
@@ -707,6 +723,8 @@ async fn fetch_url_once(url: &Url) -> Result<HttpResponse, String> {
 }
 
 async fn fetch_image_url(url: &str) -> Result<Vec<u8>, String> {
+    static FETCH: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let _permit = FETCH.acquire().await.map_err(|_| "image fetch unavailable")?;
     let mut url = Url::parse(url).map_err(|e| format!("image URL is not valid: {e}"))?;
     for redirects in 0..=MAX_REDIRECTS {
         let response = fetch_url_once(&url).await?;
@@ -830,6 +848,7 @@ async fn prepare_one(
 pub(crate) async fn encode_native(
     batch: &mut VisionBatch<'_>,
     records: &[Value],
+    history: &crate::history_images::HistoryImages,
     timeout: Duration,
     max_rows: usize,
 ) -> Result<(Encoded, VisionStats), String> {
@@ -855,10 +874,13 @@ pub(crate) async fn encode_native(
             let mut bytes = 0;
             let mut projected = total;
             for record in input.by_ref() {
-                let raw = tokio::time::timeout(IMAGE_FETCH_TIMEOUT, fetch_image_record(record))
-                    .await
-                    .map_err(|_| "cannot read the image: the image fetch timed out".to_string())?
-                    .map_err(|e| format!("cannot read the image: {e}"))?;
+                let raw = match history.resolve(record)? {
+                    Some(raw) => (*raw).clone(),
+                    None => tokio::time::timeout(IMAGE_FETCH_TIMEOUT, fetch_image_record(record))
+                        .await
+                        .map_err(|_| "cannot read the image: the image fetch timed out".to_string())?
+                        .map_err(|e| format!("cannot read the image: {e}"))?,
+                };
                 let image: [u8; 32] = Sha256::digest(&raw).into();
                 bytes += raw.len();
                 staged.push((image, raw));

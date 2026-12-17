@@ -21,11 +21,12 @@ stream socket that rank 0 listens on. The message layouts are in
 - Payloads are a fixed struct (a multiple of 8 bytes) followed by arrays in the order given below.
   All integers are little-endian, floats are IEEE `float`. There is no padding between arrays.
 - Both sides send `HELLO` first and close the connection if the other side's `version` differs.
-- Version 1: on `HELLO` from rank 0 only, bit `0x0001` of the frame header's `reserved` field
-  advertises `VISION_LOOKUP`. Without it, send `VISION_PREPARE` for every image as before.
+- Version 1: on `HELLO` from rank 0 only, header `reserved` bit 1 (`0x0002`) advertises
+  paged image submission and bit 0 (`0x0001`) advertises `VISION_LOOKUP`. Prefer paging,
+  else use legacy leases with optional lookup. Do not reuse capabilities across connections.
 - Either side may close the socket at any time. The front-end reconnects with backoff and fails the
   requests that were in flight; rank 0 cancels everything the old connection submitted.
-- Rank 0 must never block on the socket: the front-end reads continuously. Frames from rank 0 for
+- The socket readers run independently of prefill and image processing. Frames from rank 0 for
   different requests interleave freely, but for one request all `TOKENS` come before its `DONE`.
 
 ## Messages
@@ -41,6 +42,7 @@ Front-end → rank 0
 | 0x05 | `VISION_PREPARE` | `{u64 id; u32 h, w, npatches, reserved}`, bf16 patches `[h*w][588]` |
 | 0x06 | `VISION_RELEASE` | `{u64 lease}`: drop one unused grant on this connection (idempotent) |
 | 0x07 | `VISION_LOOKUP` | `{u64 id; u32 count, reserved=0}` then `count` × `{u32 rows; u8 digest[32]}` |
+| 0x08 | `VISION_SUPPLY` | `{u64 req_id, ticket; u32 index, status}`, then BF16 patches or a bounded error |
 
 Rank 0 → front-end
 
@@ -51,6 +53,24 @@ Rank 0 → front-end
 | 0x83 | `DONE` | `DoneHeader`, `char error[error_len]` |
 | 0x84 | `VISION_RESULT` | `{u64 id; u32 rows, status, error_len, reserved; u64 lease; u8 digest[32]}`, then `error_len` bytes |
 | 0x85 | `VISION_LOOKUP_RESULT` | `{u64 id; u32 count, status}` then `u64 leases[count]` |
+| 0x86 | `VISION_NEED` | `{u64 req_id, ticket; u32 index, reserved=0}` |
+
+`IMAGES | REUSE_CAP | IMAGES_PAGED` (`8 | 32 | 128`, never `64`) appends `u32 count`, then
+all `count` spans `{u32 start, rows; u64 hash}`, then all `count` descriptors
+`{u32 h, w; u8 sha256[32]}`. These follow the prediction, if any. The envelope permits
+1..min(16384, n_prompt/3) occurrences. The 64-bit hash is informational. Each descriptor
+identifies original image bytes and patch grid, not a URL, disk path, lease or tensor address.
+Validate sorted, non-overlapping spans over image tokens with a trailing position left for text;
+`rows = ceil(h/3) * (ceil(w/3)+1) + 2`, at most 1100; `1 <= h*w <= 16384`.
+
+Rank 0 chooses `q` before pulling anything. A source not covered by KV and missing from RAM and
+disk triggers `VISION_NEED` with a zero-based index and unique connection-local ticket. For status
+0 the matching `VISION_SUPPLY` carries exactly `h*w*588` little-endian BF16 values. For status 1
+it carries 1–1024 bytes of error text. No extra length word. One outstanding pull per connection;
+each has a 30-second deadline. A stale ticket cannot fill a different request. A page is staged
+in full before initiating its collective; failed staging discards the flight's partial state.
+Sources are retained through any later replays until `DONE`, cancellation or disconnect. A warm
+turn may complete without any `VISION_NEED`. See [paging](native-vision.md#paged-image-history).
 
 `VISION_LOOKUP` asks for 1–100 previously observed SHA-256 digests of **output rows**, each
 paired with the original row count. Status 0 returns a fresh one-use lease per hit (including
@@ -70,7 +90,7 @@ struct SubmitHeader {            // 72 bytes
   float    top_p;                // 1 = off
   uint32_t top_k;                // 0 = off
   uint32_t max_new_tokens;       // >= 1; the front-end has already clamped it to the context
-  uint32_t flags;                // 1 SEED, 2 KEEP (keep the session after DONE), 4 LOGPROBS, 8 IMAGES, 16 PREDICTION
+  uint32_t flags;                // 1 SEED, 2 KEEP, 4 LOGPROBS, 8 IMAGES, 16 PREDICTION, 32 REUSE_CAP, 64 LEASE, 128 PAGED
   uint32_t n_top_logprobs;       // 0..20, with LOGPROBS
   uint32_t prefix_hint;          // prompt tokens the front-end expects to match the session
   uint32_t n_stop_ids;           // token ids that end generation (the front-end sends EOS here)

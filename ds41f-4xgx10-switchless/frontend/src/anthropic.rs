@@ -205,7 +205,7 @@ fn tool_result_content(b: &Value, at: &str) -> Result<Value, String> {
     }
     let mut blocks: Vec<Value> = Vec::new();
     let mut pending = String::new();
-    let mut flush = |blocks: &mut Vec<Value>, pending: &mut String| {
+    let flush = |blocks: &mut Vec<Value>, pending: &mut String| {
         if !pending.is_empty() {
             blocks.push(json!({"type": "text", "text": std::mem::take(pending)}));
         }
@@ -676,15 +676,28 @@ fn message_id_hex(mut entropy: impl Read) -> io::Result<String> {
 }
 
 /// POST /v1/messages
-pub async fn messages(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, body: Bytes) -> Response {
-    let received_at = std::time::Instant::now();
+pub async fn messages(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, body: axum::body::Body) -> Response {
     let fail = |e: ApiError| e.response_as(Flavor::Anthropic);
     let peer = peer.ip().to_canonical();
-    let (req, chat) = match read_request(&app, peer, &headers, &body) {
+    let (body, excess, permit) = match crate::server::upload(&app, &headers, body).await {
         Ok(x) => x,
         Err(e) => return fail(e),
     };
+    let received_at = std::time::Instant::now();
+    let mut req: Value = match serde_json::from_slice(&body) {
+        Ok(x) => x,
+        Err(e) => return fail(ApiError::bad_request(format!("invalid JSON: {e}"))),
+    };
     drop(body);
+    let images = match crate::history_images::HistoryImages::compact_messages(&mut req, true, excess) {
+        Ok(x) => x,
+        Err(e) => return fail(e),
+    };
+    drop(permit);
+    let chat = match to_chat_request(&req, &app.tool_memory.request_recall(peer)) {
+        Ok(x) => x,
+        Err(e) => return fail(ApiError::bad_request(e)),
+    };
     if req.get("max_tokens").is_none_or(Value::is_null) {
         return fail(ApiError::bad_request("max_tokens: field required"));
     }
@@ -696,10 +709,11 @@ pub async fn messages(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInf
             return fail(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "could not allocate message ID"));
         }
     };
-    let a = match admit(&app, chat, Some(req), received_at).await {
+    let mut a = match admit(&app, chat, Some(req), received_at).await {
         Ok(a) => a,
         Err(e) => return fail(e),
     };
+    a.p.history_images = images;
     let mut out = Out::new(&id, model);
     if a.p.stream {
         let wire = AnthropicWire(out, app.clone(), peer);
@@ -710,6 +724,7 @@ pub async fn messages(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInf
         Err(e) => return fail(e),
     };
     dump(&app, &a.req, &a.p, &gen);
+    drop((a.req, a.p));
     let (deltas, end) = match collect(&mut gen).await {
         Ok(x) => x,
         Err(e) => return fail(e),

@@ -49,6 +49,8 @@
 #include "server/serve.h"
 #include "server/copy.h"
 #include "server/vision_cache.h"
+#include "server/vision_disk.h"
+#include "server/vision_pager.h"
 #include "vision/vision.h"
 #include "vision/vision_weights.h"
 
@@ -68,6 +70,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -108,6 +111,41 @@ size_t vision_row_budget() {
 std::atomic<bool> g_stop{false};
 bool g_prof = false;  // rank 0 opened nsys's capture range (--profile-from-req)
 std::unique_ptr<dsv::VisionEncoder> g_vision;
+std::unique_ptr<VisionDisk> g_disk;
+bool paged_vision() {
+  const char* flag = std::getenv("DSGB10_VISION_PAGED");
+  return g_vision && !(flag && !std::strcmp(flag, "0"));
+}
+
+// Persistent cache is explicit opt-in. Bind it to actual mapped weights and tensor layout, not
+// just an operator-supplied name or a potentially stale hash string in the manifest.
+void init_vision_disk(const dsw::VisionWeights& weights) {
+  const char* dir = std::getenv("DSGB10_VISION_CACHE_DIR");
+  if (!dir || !*dir || !paged_vision()) return;
+  uint64_t mib = 32768;
+  if (const char* v = std::getenv("DSGB10_VISION_CACHE_MIB")) {
+    const char* end = v + std::strlen(v);
+    auto result = std::from_chars(v, end, mib);
+    if (result.ec != std::errc{} || result.ptr != end || mib > (1ull << 20)) {
+      std::fprintf(stderr, "serve: invalid DSGB10_VISION_CACHE_MIB; disk cache disabled\n");
+      return;
+    }
+  }
+  if (!mib) return;
+  std::string epoch = "dsv-1214-bf16-grid14-rust-v1";  // bump on encoder/preprocessor changes
+  auto sha = fe::sha256(weights.data(), weights.data_bytes());
+  epoch.append(reinterpret_cast<const char*>(sha.data()), sha.size());
+  std::set<std::string> names;
+  for (const auto& pair : weights.tensors()) names.insert(pair.first);
+  for (const auto& name : names) {
+    const auto& t = weights.at(name);
+    epoch += name + ":" + std::to_string((uintptr_t)t.ptr - (uintptr_t)weights.data()) + ":" + std::to_string(int(t.dtype));
+    for (auto x : t.shape) epoch += ":" + std::to_string(x);
+    epoch += ";";
+  }
+  g_disk = std::make_unique<VisionDisk>(dir, mib << 20, epoch);
+  std::printf("serve: vision NVMe %s, limit %llu MiB\n", g_disk->enabled() ? "enabled" : "disabled", (unsigned long long)mib);
+}
 void on_signal(int) { g_stop = true; }
 
 bool read_all(int fd, void* p, size_t n) {
@@ -145,6 +183,7 @@ struct Conn {
   std::atomic<bool> dead{false};
   std::mutex mu;
   std::set<uint64_t> cancel;  // CANCELs received (ids are per connection)
+  VisionSupplySlot supply;
   explicit Conn(int f) : fd(f) {}
   ~Conn() { close(fd); }
   void kill() {
@@ -162,6 +201,7 @@ struct Request {
   // span (bf16 [rows][kImageDim], never copied on SUBMIT), in span order; empty for text.
   std::vector<fe::ImageSpan> spans;
   std::vector<VisionRowPtr> img;
+  std::vector<fe::VisionSource> sources;  // paged: one descriptor per occurrence, no lease or row pins
   std::vector<int32_t> pred;  // copy drafts (fe::kFlagPrediction): the client's prediction as token ids
 };
 
@@ -237,6 +277,15 @@ class Io {
       if (!e.release && !e.rq.conn->dead) return true;
     return false;
   }
+  // Do not reorder a session's commands to bypass a long prefill. Only the queue head may run.
+  template<class Eligible>
+  bool take_short(Event& e, Eligible eligible) {
+    std::lock_guard<std::mutex> l(mu_);
+    if (ev_.empty() || (!ev_.front().release && !eligible(ev_.front().rq))) return false;
+    e = std::move(ev_.front());
+    ev_.pop_front();
+    return true;
+  }
   void send(const ConnP& c, std::vector<char> f) {
     if (c->dead) return;
     {
@@ -261,22 +310,97 @@ class Io {
     r.conn->cancel.erase(r.h.req_id);
   }
 
+  // One staging worker at most. It may overlap the preceding chunk on the four ranks but never
+  // owns a model slot, ring command or scheduler state. The reader remains free to accept CANCEL.
+  VisionPage page(const Request& rq, int lo, int hi) {
+    return stage_page(rq.spans, lo, hi, [&](uint32_t i, VisionPage& page) -> VisionRowPtr {
+      if (cancelled(rq)) return {};
+      const auto& src = rq.sources[i];
+      const uint32_t rows = rq.spans[i].rows;
+      const auto source = fe::sha256(&src, sizeof src);  // original SHA-256 and exact patch grid
+      std::string key("source:"); // disjoint from legacy 40-byte patch + grid keys
+      key.append(reinterpret_cast<const char*>(source.data()), source.size());
+      std::array<uint8_t, 32> digest{};
+      {
+        std::lock_guard<std::mutex> lock(lease_mu_);
+        if (auto block = vision_cache_.find(key, rows, digest)) {
+          ++page.ram;
+          return block;
+        }
+      }
+      std::vector<uint16_t> data;
+      const bool disk = g_disk && g_disk->get(source, rows, data, digest);
+      std::vector<char> reply;
+      const size_t bytes = size_t(src.h) * src.w * 588 * 2;
+      if (!disk) {
+        // Never hold a cache or CUDA lock across a frontend RPC. Its reply is processed by the
+        // same socket reader that handles legacy PREPARE and RELEASE.
+        if (!rq.conn->supply.pull(rq.h.req_id, i, bytes, reply, page.error,
+                [&](const fe::VisionNeed& need) { send(rq.conn, Frame(fe::kVisionNeed).add(&need).take()); },
+                [&] { return cancelled(rq); })) return {};
+        page.patch_bytes += bytes;
+      }
+      if (cancelled(rq)) return {};
+      std::lock_guard<std::mutex> encode(encode_mu_);
+      if (!reserve(rows, page.error)) return {};
+      if (!disk) {
+        if (!compute(src.h, src.w, rows, reply.data() + sizeof(fe::VisionSupply), data, page.error)) return {};
+        digest = fe::sha256(data.data(), data.size() * 2);
+        if (g_disk) g_disk->put(source, rows, data, digest);
+        ++page.encoded;
+      } else {
+        ++page.disk;
+      }
+      auto block = share_vision_rows(std::move(data), rows, row_ledger_);
+      std::lock_guard<std::mutex> lock(lease_mu_);
+      vision_cache_.insert(std::move(key), block, digest);
+      return block;
+    });
+  }
+
  private:
   void clear_leases() {
     std::lock_guard<std::mutex> l(lease_mu_);
     leases_.clear();
   }
 
-  // Caller holds lease_mu_. A cache miss is about to create `rows` new unique rows: make room by
-  // dropping cache-only references (LRU first), then check the ledger. A cache hit is never charged
-  // again and does not come through here. True may only be followed by one allocation (the frame
-  // reader is the only caller), and other threads can only return rows meanwhile.
-  bool make_vision_row_room(size_t rows) {
+  // Callers serialize admission, encoder workspace and ledger charging with encode_mu_.
+  bool reserve(size_t rows, std::string& error) {
+    std::lock_guard<std::mutex> lock(lease_mu_);
     while (true) {
       const size_t live = row_ledger_->rows.load(std::memory_order_relaxed);
       if (rows <= vision_row_budget_ && live <= vision_row_budget_ - rows) return true;
-      if (!vision_cache_.evict()) return false;
+      if (rows > vision_row_budget_ || !vision_cache_.evict()) {
+        error = "native vision row store is busy: " + std::to_string(live) + " of " +
+                std::to_string(vision_row_budget_) + " unique rows are resident; try again shortly";
+        return false;
+      }
     }
+  }
+
+  bool compute(uint32_t h, uint32_t w, uint32_t rows, const void* patches, std::vector<uint16_t>& out,
+               std::string& err) {
+    const size_t pbytes = size_t(h) * w * 588 * 2;
+    out.resize(size_t(rows) * fe::kImageDim);
+    const size_t rbytes = out.size() * 2;
+    __nv_bfloat16 *dp = nullptr, *dr = nullptr;
+    cudaStream_t vs = nullptr;
+    cudaError_t ce = cudaStreamCreateWithFlags(&vs, cudaStreamNonBlocking);
+    if (ce == cudaSuccess) ce = cudaMalloc((void**)&dp, pbytes);
+    if (ce == cudaSuccess) ce = cudaMalloc((void**)&dr, rbytes);
+    if (ce == cudaSuccess) ce = cudaMemcpyAsync(dp, patches, pbytes, cudaMemcpyHostToDevice, vs);
+    if (ce == cudaSuccess && !vision_->encode_patches(dp, int(h), int(w), dr, vs, &err)) {
+      if (err.empty()) err = "vision encode failed";
+      ce = cudaErrorInvalidValue;
+    }
+    if (ce == cudaSuccess) ce = cudaMemcpyAsync(out.data(), dr, rbytes, cudaMemcpyDeviceToHost, vs);
+    if (ce == cudaSuccess) ce = cudaStreamSynchronize(vs);
+    if (ce != cudaSuccess && err.empty()) err = cudaGetErrorString(ce);
+    if (dp) cudaFree(dp);
+    if (dr) cudaFree(dr);
+    if (vs) cudaStreamDestroy(vs);
+    if (!err.empty()) err = "vision: " + err;
+    return err.empty();
   }
 
   void push(Event&& e) {
@@ -293,8 +417,11 @@ class Io {
     if (!read_all(c->fd, &h, sizeof h) || h.size > kMaxFrame) return false;
     // LOOKUP never carries image data. Reject oversized requests before allocating their payload.
     if (h.type == fe::kVisionLookup && (!vision_ || h.reserved || h.size > fe::kMaxVisionLookupBytes)) return false;
+    if (h.type == fe::kVisionSupply && (!paged_vision() || h.reserved || h.size <= sizeof(fe::VisionSupply) ||
+                                       h.size > fe::kMaxVisionSupplyBytes)) return false;
     std::vector<char> p(h.size);
     if (!p.empty() && !read_all(c->fd, p.data(), p.size())) return false;
+    if (h.type == fe::kVisionSupply) return c->supply.deliver(std::move(p));
     if (h.type == fe::kHello) {
       fe::HelloFe hi;
       if (p.size() < sizeof hi) return false;
@@ -312,6 +439,9 @@ class Io {
       const size_t base = sizeof r.h + 4 * (size_t(r.h.n_stop_ids) + r.h.n_prompt + npred);
       const bool has_images = (r.h.flags & (fe::kFlagImages | fe::kFlagImagesLease)) != 0;
       const bool lease_images = (r.h.flags & fe::kFlagImagesLease) != 0;
+      const bool paged = r.h.flags & fe::kFlagImagesPaged;
+      if (paged && (!paged_vision() || !has_images || lease_images || !(r.h.flags & fe::kFlagReuseCap) ||
+                    r.h.prefix_hint > r.h.n_prompt)) return false;
       if (!has_images ? p.size() != base : p.size() < base + 4) return false;
       r.stop.resize(r.h.n_stop_ids);
       r.prompt.resize(r.h.n_prompt);
@@ -327,7 +457,8 @@ class Io {
       if (has_images) {  // vision: n, the spans, then inline rows or lease ids
         uint32_t ni = 0;
         std::memcpy(&ni, p.data() + base, 4);
-        if (ni < 1 || ni > fe::kMaxImages || p.size() < base + 4 + ni * sizeof(fe::ImageSpan)) return false;
+        const uint32_t limit = paged ? std::min(fe::kMaxImageDescriptors, r.h.n_prompt / 3) : fe::kMaxImages;
+        if (ni < 1 || ni > limit || p.size() < base + 4 + ni * sizeof(fe::ImageSpan)) return false;
         r.spans.resize(ni);
         std::memcpy(r.spans.data(), p.data() + base + 4, ni * sizeof(fe::ImageSpan));
         size_t rows = 0;
@@ -336,7 +467,13 @@ class Io {
           rows += s.rows;
         }
         const size_t off = base + 4 + ni * sizeof(fe::ImageSpan);
-        if (lease_images) {  // kFlagImagesLease: n uint64 lease ids, no rows on the wire
+        if (paged) {
+          if (p.size() != off + size_t(ni) * sizeof(fe::VisionSource) || rows >= r.h.n_prompt) return false;
+          r.sources.resize(ni);
+          std::memcpy(r.sources.data(), p.data() + off, ni * sizeof(fe::VisionSource));
+          for (size_t i = 0; i < ni; ++i)
+            if (!valid_source(r.sources[i], r.spans[i].rows)) return false;
+        } else if (lease_images) {  // kFlagImagesLease: n uint64 lease ids, no rows on the wire
           if (p.size() != off + (size_t)ni * sizeof(uint64_t)) return false;
           std::vector<uint64_t> ids(ni);
           std::memcpy(ids.data(), p.data() + off, ids.size() * sizeof(uint64_t));
@@ -358,10 +495,9 @@ class Io {
           r.img = std::move(got);
         } else {  // legacy inline rows: each image gets its own shared block
           if (p.size() != off + rows * fe::kImageDim * 2) return false;
-          {
-            std::lock_guard<std::mutex> l(lease_mu_);
-            if (!make_vision_row_room(rows)) return false;  // old clients obey the same ledger
-          }
+          std::lock_guard<std::mutex> encode(encode_mu_);
+          std::string err;
+          if (!reserve(rows, err)) return false;  // old clients obey the same ledger
           r.img.reserve(ni);
           size_t at = 0;
           for (const auto& sp : r.spans) {
@@ -422,52 +558,24 @@ class Io {
       } else {
         const auto lay = dsv::VisionEncoder::layout((int)vh.n_vit_h, (int)vh.n_vit_w);
         rh.rows = (uint32_t)lay.rows;
-        const size_t pbytes = np * 588 * 2, rbytes = (size_t)lay.rows * fe::kImageDim * 2;
+        if (lay.rows < 3 || lay.rows > int(fe::kMaxImageRows)) return false;
+        const size_t pbytes = np * 588 * 2;
         // Cache key: the actual bf16 patch input plus its grid. A preprocessing or weight/algorithm
         // change changes the patches or restarts the process, so there is no stale-key risk.
         const auto phash = fe::sha256(p.data() + sizeof vh, pbytes);
         std::string key(reinterpret_cast<const char*>(phash.data()), phash.size());
         uint32_t grid[2] = {vh.n_vit_h, vh.n_vit_w};
         key.append(reinterpret_cast<const char*>(grid), sizeof grid);
+        std::lock_guard<std::mutex> encode(encode_mu_);
         VisionRowPtr rows;
         std::array<uint8_t, 32> rdigest{};
         {
           std::lock_guard<std::mutex> l(lease_mu_);
           rows = vision_cache_.find(key, (size_t)lay.rows, rdigest);
         }
-        if (!rows) {
-          std::lock_guard<std::mutex> l(lease_mu_);
-          if (!make_vision_row_room((size_t)lay.rows)) {
-            err = "native vision row store is busy: " +
-                  std::to_string(row_ledger_->rows.load(std::memory_order_relaxed)) + " of " +
-                  std::to_string(vision_row_budget_) + " unique rows are resident; try again shortly";
-          }
-        }
-        if (!rows && err.empty()) {
-          __nv_bfloat16 *dp = nullptr, *dr = nullptr;
-          cudaStream_t vs = nullptr;
+        if (!rows && reserve(rh.rows, err)) {
           std::vector<uint16_t> outv;
-          cudaError_t ce = cudaStreamCreateWithFlags(&vs, cudaStreamNonBlocking);
-          if (ce == cudaSuccess) ce = cudaMalloc((void**)&dp, pbytes);
-          if (ce == cudaSuccess) ce = cudaMalloc((void**)&dr, rbytes);
-          if (ce == cudaSuccess)
-            ce = cudaMemcpyAsync(dp, p.data() + sizeof vh, pbytes, cudaMemcpyHostToDevice, vs);
-          if (ce == cudaSuccess) {
-            if (!vision_->encode_patches(dp, (int)vh.n_vit_h, (int)vh.n_vit_w, dr, vs, &err)) {
-              if (err.empty()) err = "vision encode failed";
-              ce = cudaErrorInvalidValue;
-            }
-          }
-          if (ce == cudaSuccess) {
-            outv.resize((size_t)lay.rows * fe::kImageDim);
-            ce = cudaMemcpyAsync(outv.data(), dr, rbytes, cudaMemcpyDeviceToHost, vs);
-          }
-          if (ce == cudaSuccess) ce = cudaStreamSynchronize(vs);
-          if (ce != cudaSuccess && err.empty()) err = cudaGetErrorString(ce);
-          if (dp) cudaFree(dp);
-          if (dr) cudaFree(dr);
-          if (vs) cudaStreamDestroy(vs);
-          if (err.empty()) {
+          if (compute(vh.n_vit_h, vh.n_vit_w, rh.rows, p.data() + sizeof vh, outv, err)) {
             rows = share_vision_rows(std::move(outv), (size_t)lay.rows, row_ledger_);
             rdigest = fe::sha256(rows->data(), rows->size() * sizeof(uint16_t));
             std::lock_guard<std::mutex> l(lease_mu_);
@@ -543,7 +651,7 @@ class Io {
   dsv::VisionEncoder* vision_ = nullptr;
   std::shared_ptr<VisionRowLedger> row_ledger_ = std::make_shared<VisionRowLedger>();
   size_t vision_row_budget_ = vision_row_budget();
-  std::mutex lease_mu_;
+  std::mutex lease_mu_, encode_mu_;
   VisionLeases leases_;  // lease id -> shared, immutable bf16 rows
   uint64_t next_lease_ = 0;  // lease ids are unique and increasing across PREPARE and LOOKUP
   VisionCache vision_cache_;
@@ -1011,7 +1119,12 @@ class Server {
   }
   // A request's session (or a fork's base) that was spilled comes back to the store before its plan
   // sees it. The slots' sessions stay where they are (every command pins them).
-  void unspill(const fe::SubmitHeader& h, const std::vector<int32_t>& prompt) {
+  // Use the same verified bound for disk preflight and actual planning. A resumed flight built
+  // its own newer session from the verified input; a fallback fork base still needs the cap.
+  static int safe_prefix(const fe::SubmitHeader& h, int p, bool resume_own) {
+    return (h.flags & fe::kFlagReuseCap) && !resume_own ? std::min(p, int(h.prefix_hint)) : p;
+  }
+  void unspill(const fe::SubmitHeader& h, const std::vector<int32_t>& prompt, bool resume) {
     Session* x = find(h.session_id);
     uint64_t id = h.session_id;
     if (!x && h.base_session_id) x = find(h.base_session_id), id = h.base_session_id;
@@ -1021,7 +1134,7 @@ class Server {
     // Disk metadata gives an upper bound. Re-plan after a possibly partial restore.
     const int n = (int)prompt.size();
     int p = std::min(lcp(x->hist, prompt), n - 1);
-    if (h.flags & fe::kFlagReuseCap) p = std::min(p, (int)h.prefix_hint);
+    p = safe_prefix(h, p, resume && id == h.session_id);
     if (choose(*x, false, p, n).q == 0) return;
     const double t0 = now_s();
     state({{kStUnspill, x->h, 0, 0}});
@@ -1200,7 +1313,7 @@ class Server {
     Turn resumed;
     Turn& tu = resume ? resumed : f.tu;  // the log splits a request's first run
     forget_evicted();
-    unspill(h, prompt);
+    unspill(h, prompt, resume);
 
     // ---- the slot, where the state comes from, and from which position on it is computed
     Session* S = find(h.session_id);
@@ -1224,7 +1337,7 @@ class Server {
     // vision: only the prefix the front-end verified against both token ids and image fingerprints
     // may be reused. This is what makes an image fork safe across a changed/removed image: the
     // engine may start from a snapshot before the cap, never from the same-named IMAGE ids beyond.
-    if (h.flags & fe::kFlagReuseCap) p = std::min(p, (int)h.prefix_hint);
+    p = safe_prefix(h, p, resume && S);
     const Plan pl = src ? choose(*src, src_live, p, n) : Plan{};
     const int q = pl.q;
     const int lvl = reuse_exact();
@@ -1354,7 +1467,7 @@ class Server {
         if (c.n_pred > 0) bcast_payload(ring_, f.rq.pred.data(), f.rq.pred.size() * 4, 0);
         set_prediction(s, f.rq.pred.data(), c.n_pred);
       }
-      if (!f.rq.spans.empty()) images(f.rq, q);
+      if (!f.rq.spans.empty() && f.rq.sources.empty()) images(f.rq, q);
       tu.ops_ms = 1e3 * (now_s() - (resume ? t0 : f.t_start));
     }
     // ---- prefill [q, n): chunks of prefill_rows; a short remainder as one step
@@ -1362,13 +1475,71 @@ class Server {
     model::SampleOut first{};
     int first_row = 0;
     bool cancelled = false;
-    while (pos < n) {
+    const bool paged = !f.rq.sources.empty();
+    bool installed = false;
+    size_t windows = 0, peak = 0, sent = 0, ram = 0, disk = 0, vit = 0, patches = 0, yields = 0;
+    std::string page_error;
+    std::future<VisionPage> next;
+    // One lookahead window. A worker never touches scheduler state, even when a short request
+    // borrows another slot. Always join before releasing the flight or starting another pager.
+    auto stage = [&](int from) {
+      if (!paged || from >= n) return;
+      const int hi = std::min(from + o_.prefill_rows, n);
+      const int lo = page_lo(from, hi, n, ced ? kReplay : 0);
+      auto it = first_image(f.rq.spans, lo);
+      if (it == f.rq.spans.end() || int(it->start) >= hi) return;
+      try {
+        next = std::async(std::launch::async | std::launch::deferred, [&, lo, hi] { return io_.page(f.rq, lo, hi); });
+      } catch (const std::exception&) { page_error = "vision: cannot allocate staging worker"; }
+    };
+    auto clear_images = [&] {
+      Cmd reset{};
+      reset.op = kCmdImages;
+      issue(reset);
+      m_.set_images(0, nullptr, nullptr, nullptr);
+      installed = false;
+    };
+    stage(pos);
+    while (pos < n && page_error.empty()) {
       if (Io::cancelled(f.rq)) {
         cancelled = true;
         break;
       }
       const int R = std::min(o_.prefill_rows, n - pos);
       const bool last = pos + R == n;
+      if (paged) {
+        VisionPage page;
+        if (next.valid()) {
+          try { page = next.get(); }
+          catch (const std::exception&) { page.error = "vision: staging failed"; }
+        }
+        if (Io::cancelled(f.rq)) { cancelled = true; break; }
+        if (!page.error.empty()) { page_error = std::move(page.error); break; }
+        // CED's final 128 rows share scratch across slots. Never interrupt that tail.
+        // A bounded turn cannot take this flight's slot (it is live, pinned and not in rot_).
+        if (!resume && pos != q && (!ced || n - pos >= kReplay) && (!rot_.empty() || io_.submit_waiting())) {
+          if (installed) clear_images();
+          yields += vision_turn();
+          if (Io::cancelled(f.rq)) { cancelled = true; break; }
+        }
+        if (!page.bounds.empty()) {
+          Cmd put{};
+          put.op = kCmdImages;
+          put.n = int(page.bounds.size() / 2);
+          // The complete bounds and row buffer exist before the followers enter the collective.
+          issue(put);
+          bcast_payload(ring_, page.bounds.data(), page.bounds.size() * sizeof(int32_t), 0);
+          bcast_payload(ring_, page.data.data(), page.data.size() * sizeof(uint16_t), 0);
+          m_.set_images(put.n, page.bounds.data(), page.bounds.data() + put.n, page.data.data());
+          installed = true;
+          ++windows;
+          const size_t rows = page.data.size() / fe::kImageDim;
+          peak = std::max(peak, rows);
+          sent += rows;
+          ram += page.ram, disk += page.disk, vit += page.encoded, patches += page.patch_bytes;
+        } else if (installed) clear_images();
+        stage(pos + R);
+      }
       Cmd c{};
       c.slot = s;
       c.pos0 = pos;
@@ -1399,6 +1570,7 @@ class Server {
         c.flags = (last ? kPfSample : 0) | (ced ? kPfCed : 0);
         const int rest = n - pos - R;
         c.next = rest > o_.small_rows || ((ced || !step_ok) && rest > 0) ? std::min(o_.prefill_rows, rest) : 0;
+        if (paged && (!rot_.empty() || io_.submit_waiting())) c.next = 0;
         for (int i = 0; i < c.n_snaps; ++i)
           if (ced && c.snaps[i] < n) S->enc_snaps.push_back(c.snaps[i]);  // the replay covers only one at n
         issue(c);
@@ -1414,12 +1586,18 @@ class Server {
       S->hist.insert(S->hist.end(), prompt.begin() + pos, prompt.begin() + pos + R);
       pos += R;
     }
-    if (!f.rq.spans.empty()) {  // vision: the spans are for this prompt's chunks only
-      Cmd c{};
-      c.op = kCmdImages;
-      c.n = 0;
-      issue(c);
-      m_.set_images(0, nullptr, nullptr, nullptr);
+    if (next.valid()) next.wait();  // cancellation before next.get(); don't outlive rq
+    if (installed || !f.rq.img.empty()) clear_images();
+    if (paged) {
+      std::printf("serve: req %llu paged images=%zu q=%d kv_skipped=%zu windows=%zu peak_rows=%zu sent_rows=%zu "
+                  "ram=%zu disk=%zu vit=%zu patch_bytes=%zu yields=%zu\n", (unsigned long long)h.req_id,
+                  f.rq.spans.size(), q, size_t(first_image(f.rq.spans, q) - f.rq.spans.begin()),
+                  windows, peak, sent, ram, disk, vit, patches, yields);
+      if (!page_error.empty()) {
+        m_.drain();
+        finish(f, fe::kError, page_error);
+        return false;
+      }
     }
     // WARM: [0, pos) is the prefill path's when this run was, from a restart at or below the source's frontier
     S->pf = all_pf && q <= src_pf ? pos : std::min(src_pf, q);
@@ -1461,7 +1639,45 @@ class Server {
     return true;
   }
 
-  // Vision: the spans that intersect the prefill [q, n) and their rows to every rank (kCmdImages).
+  // At a committed chunk boundary, admit at most one independent short request, then give one
+  // already-live decoder up to eight tokens. No go(true) recursion, no unbounded decode, and no
+  // new fork of an in-progress prefill. A short request fits one chunk and cannot yield again.
+  size_t vision_turn() {
+    size_t served = 0;
+    Event e;
+    for (int i = 0; i < 8 && io_.take_short(e, [&](const Request& r) {
+      return !r.h.base_session_id && !flying_.count(r.h.session_id) && r.spans.size() <= 4 &&
+             r.prompt.size() <= size_t(std::min(o_.prefill_rows, 4096)) && pick_slot(flying_, need_clamped(r)) >= 0;
+    }); ++i) {
+      if (!e.release) {
+        if (!e.rq.conn->dead) { admit(std::move(e.rq)); ++served; }
+        break;
+      }
+      if (flying_.count(e.session)) later_.insert(e.session);
+      else release(e.session);
+    }
+    // start() pushes short newcomers to the front. Serve the oldest resident instead, so a
+    // stream of arrivals does not starve decoders that were already paused by this prefill.
+    auto it = rot_.end();
+    for (auto cur = rot_.begin(); cur != rot_.end(); ++cur) {
+      const Session* session = find(cur->rq.h.session_id);
+      if (session && session->slot >= 0 && (it == rot_.end() || cur->t_paused < it->t_paused)) it = cur;
+    }
+    if (it != rot_.end()) {
+      Flight other = std::move(*it);
+      rot_.erase(it);
+      other.paused_s += now_s() - other.t_paused;
+      const uint32_t why = Io::cancelled(other.rq) ? uint32_t(fe::kCancelled) : decode_one(other, false, 8);
+      if (why == kPaused || why == kTurn) {
+        other.t_paused = now_s();
+        rot_.push_back(std::move(other));
+      } else finish(other, why);
+      ++served;
+    }
+    return served;
+  }
+
+  // Legacy vision: the spans that intersect the prefill [q, n) to every rank (kCmdImages).
   // Spans entirely before q are in the state choose() selected and are not recomputed; repeating
   // them cost 3.3 s for a 36-image turn even when 99.9% of the prompt was reused. A span crossing q
   // is still sent whole: set_images addresses its rows by absolute position. Everything that needs
@@ -1605,7 +1821,7 @@ class Server {
 
   // Flight f's run alone, in its slot: the decode loop (speculative with drafts, unless --no-spec) from its
   // next token on. Its end (fe::k*), or kPaused / kTurn.
-  uint32_t decode_one(Flight& f, bool turns) {
+  uint32_t decode_one(Flight& f, bool turns, int quantum = 0) {
     const fe::SubmitHeader& h = f.rq.h;
     Session* S = find(h.session_id);
     const int pos = (int)(f.rq.prompt.size() + f.out.size()) - 1, max_new = (int)h.max_new_tokens;
@@ -1618,6 +1834,7 @@ class Server {
     c.tokens[0] = f.out.back();
     c.sp = f.sp;
     c.max_new = turns ? std::min(left, o_.slice) : left;  // a turn while others wait for a slot
+    if (quantum) c.max_new = std::min(c.max_new, quantum);
     c.limit = m_.slot_ctx(S->slot);
     c.n_stop = (int)f.rq.stop.size();
     std::copy(f.rq.stop.begin(), f.rq.stop.end(), c.stop);
@@ -1842,9 +2059,9 @@ class Server {
 
   // DONE, then the session kept (its snapshots thinned) or freed, and the store held to its budget; the
   // requests held for the session go on.
-  void finish(Flight& f, uint32_t why) {
+  void finish(Flight& f, uint32_t why, std::string err = {}) {
     const fe::SubmitHeader& h = f.rq.h;
-    const std::string err = why == fe::kError ? "numerical_corruption: invalid numerical state detected" : "";
+    if (why == fe::kError && err.empty()) err = "numerical_corruption: invalid numerical state detected";
     if (f.t_done <= 0) done(f.rq, why, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first, err);
     Io::forget(f.rq);
     const double t_end = f.t_done > 0 ? f.t_done : now_s();  // DSGB10_END_EARLY: its DONE went out inside its run
@@ -1941,7 +2158,7 @@ int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o
   const size_t budget = cap > room ? cap - room : 0;
   hi.max_sessions = (uint32_t)std::max<size_t>(1, budget / (64ull << 20));
   hi.name_len = (uint32_t)o.name.size();
-  const uint16_t caps = g_vision ? fe::kCapVisionLookup : 0;
+  const uint16_t caps = (g_vision ? fe::kCapVisionLookup : 0) | (paged_vision() ? fe::kCapVisionPaged : 0);
   Io io(o.socket, Frame(fe::kHelloEngine, caps).add(&hi).add(o.name.data(), o.name.size()).take(), g_vision.get());
   std::printf("serve: listening on %s (context %d, session store %.2f GiB, kept between requests %.2f GiB)\n",
               o.socket.c_str(), o.max_ctx, m.state_capacity() / 1073741824.0, budget / 1073741824.0);
@@ -1967,6 +2184,7 @@ void init_vision(const char* manifest_path) {
     std::printf("serve: native vision loaded (%zu tensors, %.1f MB weights)\n", vw.size(),
                 (double)vw.data_bytes() / 1e6);
     g_vision = std::move(vision);
+    init_vision_disk(vw);
   } catch (const std::exception& e) {
     die("serve: native vision weights %s: %s", manifest_path, e.what());
   }

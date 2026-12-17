@@ -38,8 +38,8 @@ struct Session {
 }
 
 /// One image occurrence in an expanded prompt. `start` is its first token position in the prompt
-/// ids and `rows` is the span length. `fingerprint` is the SHA-256 of the exact bf16 rows sent to
-/// the engine, so two images with the same placeholder count are not assumed equal.
+/// ids and `rows` is the span length. `fingerprint` binds the full original SHA, grid and engine
+/// connection epoch for paged input, or the exact BF16 rows for legacy leases.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageMark {
     pub start: usize,
@@ -473,7 +473,7 @@ impl SessionTable {
 
     /// Choose the session for an already-tokenized prompt with images. `ids` is the prompt after
     /// `vision::expand` (each image placeholder is `rows` copies of IMAGE_TOKEN_ID), and `marks`
-    /// carries the span and SHA-256 of the exact rows of each image in prompt order.
+    /// carries each span and its strong input identity in prompt order.
     ///
     /// The engine's LCP has no knowledge of images: every image position has the same
     /// IMAGE_TOKEN_ID. Thus a candidate is usable up to the first image layout difference.
@@ -577,11 +577,11 @@ impl SessionTable {
             self.sessions.remove(&session_id);
             return vec![session_id];
         }
-        let mut text = prompt_text.to_string();
+        let mut text = if image.is_some() { String::new() } else { prompt_text.to_string() };
         let mut ids = prompt_ids.to_vec();
         // Generated text that is not valid UTF-8 cannot come back verbatim; keep the prompt only.
         if let Ok(g) = std::str::from_utf8(&gen_bytes) {
-            text.push_str(g);
+            if image.is_none() { text.push_str(g); }
             ids.extend_from_slice(generated);
         }
         let mut ends = Vec::with_capacity(ids.len());
@@ -590,11 +590,13 @@ impl SessionTable {
             at += tok.token_bytes(id).len();
             ends.push(at);
         }
-        debug_assert_eq!(at, text.len());
+        debug_assert!(image.is_some() || at == text.len());
+        s.prompt_len = if image.is_some() {
+            ends.get(prompt_ids.len().wrapping_sub(1)).copied().unwrap_or(0)
+        } else { prompt_text.len() };
         s.text = text;
         s.ids = ids;
         s.ends = ends;
-        s.prompt_len = prompt_text.len();
         s.kind = match image {
             Some(h) => SessionKind::Image(h.clone()),
             None => SessionKind::Text,

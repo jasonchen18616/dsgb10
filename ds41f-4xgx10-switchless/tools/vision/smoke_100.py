@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the live endpoint's vision path and its 100-image boundary."""
+"""Exercise the live endpoint's vision path across the old 100-image boundary."""
 import argparse
 import base64
 import io
@@ -15,6 +15,7 @@ parser.add_argument('url', help='chat-completions URL of a running vision-enable
 parser.add_argument('--key-file', type=Path, help='optional bearer API key file')
 parser.add_argument('--font', default='/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf')
 parser.add_argument('--output', type=Path, help='optional JSON results file')
+parser.add_argument('--legacy', action='store_true', help='expect a non-paged engine to reject 101 images')
 args = parser.parse_args()
 URL, FONT = args.url, args.font
 HEADERS = {'Content-Type': 'application/json'}
@@ -58,11 +59,15 @@ first, last = card(1, 7319), card(100, 8624)
 chat('one_image_ocr', [first, {'type': 'text', 'text': 'Read the large four-digit number in the image. Reply with only that number.'}], ['7319'])
 chat('two_images_ocr', [first, last, {'type': 'text', 'text': 'Read the large four-digit number in each image. Reply with the first number, then the second number.'}], ['7319', '8624'])
 images = [first] + [card(i, 5000+i) for i in range(2, 100)] + [last]
-chat('101_images_rejected', images + [first], status=400)
 chat('broken_image_rejected', [{'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,AAAA'}}], status=400)
 large = chat('100_images_ocr', images + [{'type': 'text', 'text': 'Read the large four-digit code in the FIRST image and the LAST image only. Reply as first code, last code.'}], ['7319', '8624'])
 assert large['usage']['prompt_tokens'] > 20000, large
+if args.legacy:
+    chat('101_images_rejected', images + [first], status=400)
+else:
+    extended = chat('101_images_paged', images + [first, {'type': 'text', 'text': 'Reply OK.'}], max_tokens=6)
+    assert extended['usage']['prompt_tokens'] > large['usage']['prompt_tokens'], extended
 chat('text_after_images', 'What is 17 multiplied by 23? Reply with only the integer.', ['391'])
 if args.output:
     args.output.write_text(json.dumps(RESULTS, indent=2) + '\n')
-print('PASS: single image, two images, 100 images, 101-image rejection, invalid image, and text afterwards', flush=True)
+print('PASS: single image, two images, 100 images, 101-image boundary, invalid image, and text afterwards', flush=True)

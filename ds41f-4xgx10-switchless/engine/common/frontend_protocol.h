@@ -19,6 +19,7 @@ enum MsgType : uint16_t {
   kVisionPrepare = 0x05,  // VisionPrepareHeader, bf16 patches [n_vit_h*n_vit_w][588]
   kVisionRelease = 0x06,  // uint64 lease: return an unconsumed lease (unknown/repeated ids are a no-op)
   kVisionLookup = 0x07,   // VisionLookupHeader, VisionLookupItem[count]; requires kCapVisionLookup
+  kVisionSupply = 0x08,   // VisionSupply, then one requested image's patches or error text
   // rank 0 -> front-end
   kHelloEngine = 0x81,  // HelloEngine, char name[name_len]
   kTokens = 0x82,       // TokensHeader, uint32 ids[n], [float logprob[n]], [TopLogprob top[n * n_top]]
@@ -27,9 +28,11 @@ enum MsgType : uint16_t {
   // of the bf16 rows in the engine and the rows' SHA-256; no rows travel back to the front-end.
   kVisionResult = 0x84,
   kVisionLookupResult = 0x85,  // VisionLookupResultHeader, uint64 leases[count] in request order
+  kVisionNeed = 0x86,          // VisionNeed: request one source of a paged SUBMIT
 };
 
 constexpr uint16_t kCapVisionLookup = 0x0001;
+constexpr uint16_t kCapVisionPaged = 0x0002;
 struct FrameHeader {
   uint32_t size;  // payload bytes after this header
   uint16_t type;  // MsgType
@@ -47,7 +50,7 @@ enum SubmitFlags : uint32_t {
   kFlagLogprobs = 4,  // send logprobs in TOKENS
   // vision (docs/vision.md): after prompt[], uint32 n_images, ImageSpan spans[n_images], then the spans' rows,
   // bf16 [sum rows][5120] in span order. Only image requests set it; a text SUBMIT is unchanged.
-  // Legacy inline-row form; kFlagImagesLease selects the leased form below.
+  // Legacy inline-row form unless kFlagImagesLease or kFlagImagesPaged selects another form below.
   kFlagImages = 8,
   // copy drafts (docs/copy.md): the client's `prediction` as token ids: SubmitHeader::reserved of them follow
   // prompt[] (before the image part). Drafts only: the engine verifies every token. Only requests with a prediction
@@ -60,9 +63,12 @@ enum SubmitFlags : uint32_t {
   // vision lease: an image request whose part after prompt[] is uint32 n_images,
   // ImageSpan spans[n_images], then uint64 lease_ids[n_images] (no rows).  Each lease comes from a
   // successful kVisionResult or kVisionLookupResult; the engine checks its row count and consumes
-  // it once.  The front-end sets this together with kFlagImages; without this bit kFlagImages keeps
-  // its legacy inline layout above.
+  // it once. The front-end sets this together with kFlagImages.
   kFlagImagesLease = 64,
+  // Requires kCapVisionPaged, kFlagImages and kFlagReuseCap; incompatible with kFlagImagesLease.
+  // After prompt[] and optional prediction[]: uint32 n, ImageSpan spans[n], VisionSource sources[n].
+  // No rows or leases. 1 <= n <= min(n_prompt / 3, kMaxImageDescriptors).
+  kFlagImagesPaged = 128,
 };
 
 // An image's span of the prompt: positions [start, start + rows), every id 129264 (<｜deepseek_image｜>);
@@ -100,10 +106,26 @@ struct VisionLookupResultHeader {
   uint64_t id;
   uint32_t count, status;  // 0: fresh lease per hit (zero on miss); 1: lease capacity exhausted, all zero
 };
+struct VisionSource {
+  uint32_t h, w;       // patch grid (not the output row grid)
+  uint8_t digest[32];  // SHA-256 of the original image bytes, not of patches or rows
+};
+struct VisionNeed {
+  uint64_t req_id, ticket;
+  uint32_t index, reserved;  // zero-based source index, zero
+};
+struct VisionSupply {
+  uint64_t req_id, ticket;  // echo the matching VisionNeed
+  uint32_t index, status;   // 0: bf16 patches[h*w][588]; 1: 1..kMaxVisionErrorBytes of UTF-8
+};
 constexpr uint32_t kMaxImages = 100;
 constexpr uint32_t kMaxImageRows = 1100;
 constexpr uint32_t kImageTokenId = 129264;
 constexpr size_t kMaxVisionLookupBytes = sizeof(VisionLookupHeader) + kMaxImages * sizeof(VisionLookupItem);
+constexpr uint32_t kMaxImageDescriptors = 16384;  // paged SUBMIT safety bound only
+constexpr uint32_t kMaxVisionPatches = 16384;     // per supplied image
+constexpr size_t kMaxVisionErrorBytes = 1024;
+constexpr size_t kMaxVisionSupplyBytes = sizeof(VisionSupply) + size_t(kMaxVisionPatches) * 588 * 2;
 
 struct SubmitHeader {
   uint64_t req_id;           // unique per connection
@@ -193,6 +215,12 @@ static_assert(sizeof(VisionLookupHeader) == 16);
 static_assert(sizeof(VisionLookupItem) == 36);
 static_assert(offsetof(VisionLookupItem, digest) == 4);
 static_assert(sizeof(VisionLookupResultHeader) == 16);
+static_assert(sizeof(VisionSource) == 40);
+static_assert(offsetof(VisionSource, digest) == 8);
+static_assert(sizeof(VisionNeed) == 24);
+static_assert(offsetof(VisionNeed, index) == 16);
+static_assert(sizeof(VisionSupply) == 24);
+static_assert(offsetof(VisionSupply, status) == 20);
 static_assert(sizeof(DoneHeader) == 56);
 static_assert(offsetof(DoneHeader, queue_us) == 24);
 

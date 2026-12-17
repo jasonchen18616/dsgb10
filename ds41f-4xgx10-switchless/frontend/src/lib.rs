@@ -5,6 +5,7 @@ pub mod encoding;
 pub mod engine;
 pub mod gate;
 pub mod guard;
+pub mod history_images;
 pub mod mock;
 pub mod pressure;
 pub mod protocol;

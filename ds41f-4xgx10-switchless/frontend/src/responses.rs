@@ -9,16 +9,17 @@
 //! background and cancel.
 
 use crate::encoding::{api_tool_name, Delta, Encoding};
+use crate::history_images::{HistoryImages, ImagePool};
 use crate::server::{
     admit, check_auth, collect, dump, refused, start, stream, ApiError, App, End, Finish, Wire,
 };
-use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::Event;
 use axum::response::{IntoResponse, Response};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(unix)]
 use std::io::Read;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -33,20 +34,66 @@ fn unix_now() -> u64 {
 
 /// Response IDs are bearer capabilities for GET/cancel; use the OS CSPRNG, not the time/counter
 /// `App::random_hex` used for display-only request IDs. This mirrors anthropic message IDs.
-fn os_random_hex(n: usize) -> std::io::Result<String> {
-    let mut f = std::fs::File::open("/dev/urandom")?;
+pub(crate) fn os_random_hex(n: usize) -> std::io::Result<String> {
     let mut b = vec![0u8; (n + 1) / 2];
-    f.read_exact(&mut b)?;
+    #[cfg(unix)]
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+    #[cfg(not(unix))]
+    tokio_rustls::rustls::crypto::ring::default_provider().secure_random.fill(&mut b)
+        .map_err(|_| std::io::Error::other("OS random generator failed"))?;
     Ok(hex_encode(&b)[..n].to_string())
 }
 
 // ------------------------------------------------------------------ response store
 
+/// Persistent wire history. Each stored response adds only its own input and output; branching,
+/// queued snapshots and eviction of an ancestor do not copy or invalidate the shared prefix.
+#[derive(Clone, Default)]
+struct History(Option<Arc<Segment>>);
+
+struct Segment {
+    previous: History,
+    items: Vec<Value>,
+    images: HistoryImages,
+}
+
+impl History {
+    fn append(&mut self, items: Vec<Value>, images: HistoryImages) {
+        if !items.is_empty() {
+            let previous = std::mem::take(self);
+            self.0 = Some(Arc::new(Segment { previous, items, images }));
+        }
+    }
+
+    /// Flatten only for a live request, outside the store lock. Normalize one item at a time.
+    fn replay(&self) -> (impl Iterator<Item = Value> + '_, HistoryImages) {
+        let mut segments = Vec::new();
+        let mut images = HistoryImages::default();
+        let mut tail = self.0.as_deref();
+        while let Some(segment) = tail {
+            segments.push(segment);
+            images.extend(&segment.images);
+            tail = segment.previous.0.as_deref();
+        }
+        (segments.into_iter().rev().flat_map(|s| s.items.iter().cloned()), images)
+    }
+}
+
+impl Drop for History {
+    fn drop(&mut self) {
+        // A single surviving descendant may own thousands of otherwise evicted turns.
+        while let Some(tail) = self.0.take() {
+            let Some(mut segment) = Arc::into_inner(tail) else { break };
+            self.0 = segment.previous.0.take();
+        }
+    }
+}
+
 struct Stored {
     response: Value,
     /// The wire input items of this response and, after it finishes, its output items. A later
     /// request with `previous_response_id` starts from this list, as SGLang's `msg_store` does.
-    history: Vec<Value>,
+    history: History,
     abort: Option<AbortHandle>,
     last_used: u64,
 }
@@ -54,6 +101,7 @@ struct Stored {
 /// Bounded in-memory Responses store. It never outlives the dsfront process.
 pub struct ResponseStore {
     inner: Mutex<StoreInner>,
+    images: ImagePool,
 }
 
 #[derive(Default)]
@@ -64,7 +112,7 @@ struct StoreInner {
 
 impl ResponseStore {
     pub fn new() -> Self {
-        Self { inner: Mutex::new(StoreInner::default()) }
+        Self { inner: Mutex::new(StoreInner::default()), images: ImagePool::default() }
     }
 
     fn touch(g: &mut StoreInner, id: &str) {
@@ -102,7 +150,7 @@ impl ResponseStore {
         }
     }
 
-    fn insert_inner(&self, id: &str, response: Value, history: Vec<Value>, abort: Option<AbortHandle>) {
+    fn insert_inner(&self, id: &str, response: Value, history: History, abort: Option<AbortHandle>) {
         let mut g = self.inner.lock().unwrap();
         let now = unix_now();
         g.entries.insert(id.to_string(), Stored { response, history, abort, last_used: now });
@@ -111,7 +159,7 @@ impl ResponseStore {
     }
 
     /// Retain a new response object (usually status queued/in_progress) and its input history.
-    pub fn insert(&self, response: &Value, history: Vec<Value>, abort: Option<AbortHandle>) {
+    fn insert(&self, response: &Value, history: History, abort: Option<AbortHandle>) {
         let Some(id) = response.get("id").and_then(Value::as_str) else { return };
         self.insert_inner(id, response.clone(), history, abort);
     }
@@ -129,7 +177,7 @@ impl ResponseStore {
         v
     }
 
-    pub fn history(&self, id: &str) -> Option<Vec<Value>> {
+    fn history(&self, id: &str) -> Option<History> {
         self.inner.lock().unwrap().entries.get(id).map(|e| e.history.clone())
     }
 
@@ -149,28 +197,25 @@ impl ResponseStore {
 
     /// Replace a pending response with its terminal object. A cancelled response is never
     /// overwritten by a late completion.
-    pub fn complete(&self, id: &str, response: Value, history: Vec<Value>) -> bool {
-        self.complete_inner(id, response, history, false)
-    }
-
-    fn complete_inner(&self, id: &str, response: Value, history: Vec<Value>, append_to_pending: bool) -> bool {
+    fn complete(&self, id: &str, response: Value, history: Option<History>) -> bool {
+        let output = response.get("output").and_then(Value::as_array).cloned().unwrap_or_default();
         let mut g = self.inner.lock().unwrap();
         if let Some(e) = g.entries.get_mut(id) {
             if !matches!(e.response.get("status").and_then(Value::as_str), Some("queued" | "in_progress")) {
                 return false;
             }
             e.response = response;
-            if append_to_pending {
-                e.history.extend(history);
-            } else {
+            if let Some(history) = history {
                 e.history = history;
             }
+            e.history.append(output, HistoryImages::default());
             e.last_used = unix_now();
             return true;
         }
-        if append_to_pending {
+        let Some(mut history) = history else {
             return false; // a cancelled, evicted background job must not reappear with output-only history
-        }
+        };
+        history.append(output, HistoryImages::default());
         let last_used = unix_now();
         g.entries.insert(id.to_string(), Stored { response, history, abort: None, last_used });
         Self::touch(&mut g, id);
@@ -781,7 +826,8 @@ fn text_response_format(request: &Value) -> Result<Option<Value>, ApiError> {
 /// answer back.
 struct Parsed {
     chat: Value,
-    history: Vec<Value>,
+    history: History,
+    history_images: HistoryImages,
     stream: bool,
     background: bool,
     store: bool,
@@ -791,7 +837,12 @@ struct Parsed {
 }
 
 impl Parsed {
+    #[cfg(test)]
     fn from_request(responses: &ResponseStore, request: &mut Value) -> Result<Self, ApiError> {
+        Self::from_upload(responses, request, 0)
+    }
+
+    fn from_upload(responses: &ResponseStore, request: &mut Value, excess: usize) -> Result<Self, ApiError> {
         // The response envelope never echoes input, which may contain many large data URLs.
         let input = request.as_object_mut().ok_or_else(|| bad("the request body must be a JSON object"))?.remove("input");
         let stream = a_bool(request, "stream", false)?;
@@ -803,7 +854,7 @@ impl Parsed {
         let instructions = a_opt_string(request, "instructions")?;
 
         let prev_id = a_opt_string(request, "previous_response_id")?;
-        let mut history: Vec<Value> = if let Some(ref id) = prev_id {
+        let mut history = if let Some(ref id) = prev_id {
             if !id.starts_with("resp_") {
                 return Err(bad(format!("Invalid 'previous_response_id': '{id}'. Expected an ID that begins with 'resp_'.")));
             }
@@ -811,16 +862,17 @@ impl Parsed {
                 ApiError::new(StatusCode::NOT_FOUND, "invalid_request_error", format!("Response with id '{id}' not found."))
             })?
         } else {
-            Vec::new()
+            History::default()
         };
+        let mut incoming = Vec::new();
         match input {
-            Some(s @ Value::String(_)) => history.push(with_content(json!({"role": "user"}), s)),
+            Some(s @ Value::String(_)) => incoming.push(with_content(json!({"role": "user"}), s)),
             Some(Value::Array(a)) => {
                 for (i, item) in a.into_iter().enumerate() {
                     if item.is_string() {
-                        history.push(with_content(json!({"role": "user"}), item));
+                        incoming.push(with_content(json!({"role": "user"}), item));
                     } else if item.is_object() {
-                        history.push(item);
+                        incoming.push(item);
                     } else {
                         return Err(bad(format!("input[{i}] must be an object or string")));
                     }
@@ -830,12 +882,21 @@ impl Parsed {
             Some(_) => return Err(bad("input must be a string or a list of items")),
         }
 
-        // Only a stored response needs the original wire items alongside the chat messages.
-        let mut messages = if store {
-            normalize_history(history.iter().cloned())?
-        } else {
-            normalize_history(std::mem::take(&mut history))?
-        };
+        // Expired entries must not pin the image budget until another insert succeeds. The
+        // selected prefix is already held by this request even if its store entry expires.
+        if store {
+            ResponseStore::gc(&mut responses.inner.lock().unwrap());
+        }
+        let delta = HistoryImages::compact(&mut incoming, store.then_some(&responses.images), excess)?;
+        if store {
+            history.append(std::mem::take(&mut incoming), delta.clone());
+        }
+        let (items, mut history_images) = history.replay();
+        if !store { history_images.extend(&delta); }
+        let mut messages = normalize_history(items.chain(incoming))?;
+        if !store {
+            history = History::default();
+        }
         if let Some(ins) = instructions.as_deref().filter(|s| !s.is_empty()) {
             let mut all = Vec::with_capacity(messages.len() + 1);
             all.push(json!({"role": "system", "content": ins}));
@@ -958,7 +1019,7 @@ impl Parsed {
             }
         }
 
-        Ok(Parsed { chat: Value::Object(chat), history, stream, background, store, custom_names, wants_summary, include_encrypted })
+        Ok(Parsed { chat: Value::Object(chat), history, history_images, stream, background, store, custom_names, wants_summary, include_encrypted })
     }
 }
 
@@ -1004,13 +1065,6 @@ impl ResponseContext {
     fn initial(&self, status: &str) -> Value {
         response_json(self, status, Vec::new(), None, Value::Null, Value::Null)
     }
-}
-
-/// Turn a Responses-format `output` turn into wire input items for history. Assistant content
-/// (message), reasoning and tool call items are exactly the item types input accepts back.
-fn history_with_output(mut history: Vec<Value>, output: &[Value]) -> Vec<Value> {
-    history.extend(output.iter().cloned());
-    history
 }
 
 fn push_ev(out: &mut Vec<(String, Value)>, seq: &mut u64, ty: &str, mut data: Value) {
@@ -1269,12 +1323,12 @@ fn axum_events(v: Vec<(String, Value)>) -> Vec<Event> {
 struct ResponsesWire {
     app: Arc<App>,
     state: ResponsesState,
-    history: Option<Vec<Value>>, // None only if queued input is already in the store
+    history: Option<History>, // None only if queued input is already in the store
     finished: bool,
 }
 
 impl ResponsesWire {
-    fn new(app: Arc<App>, ctx: ResponseContext, history: Option<Vec<Value>>) -> Self {
+    fn new(app: Arc<App>, ctx: ResponseContext, history: Option<History>) -> Self {
         Self { app, state: ResponsesState::new(ctx), history, finished: false }
     }
 
@@ -1284,10 +1338,7 @@ impl ResponsesWire {
             return;
         }
         if let Some(resp) = self.state.terminal.clone() {
-            let history = self.history.take();
-            let queued = history.is_none();
-            let new_hist = history_with_output(history.unwrap_or_default(), resp.get("output").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]));
-            self.app.responses.complete_inner(&self.state.ctx.id, resp, new_hist, queued);
+            self.app.responses.complete(&self.state.ctx.id, resp, self.history.take());
         }
         self.finished = true;
     }
@@ -1367,11 +1418,12 @@ pub async fn cancel(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): P
     (StatusCode::OK, [("content-type", "application/json")], value.to_string()).into_response()
 }
 
-pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body::Body) -> Response {
+    let (body, excess, permit) = match crate::server::upload(&app, &headers, body).await {
+        Ok(x) => x,
+        Err(e) => return response_err(e),
+    };
     let received_at = std::time::Instant::now();
-    if let Err(e) = check_auth(&app, &headers) {
-        return response_err(e);
-    }
     let mut request: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => return bad(format!("invalid JSON: {e}")).response(),
@@ -1379,10 +1431,11 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes
     drop(body);
     // Parsing consumes input; only --dump-dir needs a second copy of the original request.
     let record = app.cfg.dump_dir.as_ref().map(|_| request.clone());
-    let mut parsed = match Parsed::from_request(&app.responses, &mut request) {
+    let mut parsed = match Parsed::from_upload(&app.responses, &mut request, excess) {
         Ok(p) => p,
         Err(e) => return response_err(e),
     };
+    drop(permit);
 
     // A background request should return a queued response object before waiting for the gate.
     // The stream flag is the only switch admit uses to avoid waiting at the gate, so borrow it
@@ -1402,6 +1455,7 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes
         Ok(c) => c,
         Err(e) => return response_err(e),
     };
+    p.history_images = parsed.history_images;
     let history = parsed.history;
 
     if parsed.background && !parsed.stream {
@@ -1436,6 +1490,7 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes
                 }
             };
             dump(&app2, &record, &p, &gen);
+            drop((record, p));
             let (deltas, end) = match collect(&mut gen).await {
                 Ok(x) => x,
                 Err(e) => {
@@ -1457,21 +1512,17 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes
         return stream(app, p, record, pass, received_at, wire);
     }
 
-    // Non-streaming foreground request.
+    // Foreground errors do not expose a response ID. Do not retain an unreachable history
+    // (or its image budget) on validation, prefill or decode failure.
     let mut gen = match start(&app, &p, pass.expect("a non-stream request passed the gate"), received_at).await {
         Ok(g) => g,
-        Err(e) => {
-            let _ = wire.error(&e);
-            return response_err(e);
-        }
+        Err(e) => return response_err(e),
     };
     dump(&app, &record, &p, &gen);
+    drop((record, p));
     let (deltas, end) = match collect(&mut gen).await {
         Ok(x) => x,
-        Err(e) => {
-            let _ = wire.error(&e);
-            return response_err(e);
-        }
+        Err(e) => return response_err(e),
     };
     if !crate::server::gen_token_logprobs(&gen).is_empty() {
         wire.state.logprobs = Some(Value::Array(crate::server::gen_token_logprobs(&gen).to_vec()));
@@ -1595,7 +1646,7 @@ mod tests {
         let user_url = request["input"][0]["content"][0]["image_url"].as_str().unwrap().as_ptr();
         let tool_url = request["input"][1]["output"][1]["image_url"]["url"].as_str().unwrap().as_ptr();
         let parsed = Parsed::from_request(&ResponseStore::new(), &mut request).unwrap();
-        assert!(parsed.history.is_empty());
+        assert!(parsed.history.0.is_none());
         assert!(request.get("input").is_none());
         let msgs = &parsed.chat["messages"];
         assert_eq!(msgs[0]["content"][0]["image_url"]["url"].as_str().unwrap().as_ptr(), user_url);
@@ -1609,36 +1660,135 @@ mod tests {
     }
 
     #[test]
-    fn queued_history_replays_original_input_and_appends_output_once() {
+    fn queued_history_replays_compact_input_and_appends_output_once() {
         let store = ResponseStore::new();
         let mut request = json!({"background":true, "input":[
             {"type":"custom_tool_call_output", "call_id":"c", "output":[
                 {"type":"input_image", "image_url":"data:image/png;base64,QUJD"}
             ]}
         ]});
-        let input = request["input"][0].clone();
+        let mut input = request["input"][0].clone();
         let parsed = Parsed::from_request(&store, &mut request).unwrap();
+        let record = parsed.chat["messages"][0]["content"][0]["image_url"].clone();
+        assert!(record["url"].as_str().unwrap().starts_with("ds-internal:"));
+        input["output"][0]["image_url"] = record["url"].clone();
         store.insert(&json!({"id":"resp_a", "status":"queued"}), parsed.history, None);
-        assert_eq!(store.history("resp_a").unwrap(), vec![input.clone()]);
+        drop(parsed.history_images);
+        let queued = store.history("resp_a").unwrap();
+        assert_eq!(queued.replay().0.collect::<Vec<_>>(), vec![input.clone()]);
         assert!(store.begin("resp_a"));
         let output = json!({"type":"message", "role":"assistant", "content":"answer"});
-        assert!(store.complete_inner("resp_a", json!({"status":"completed"}), vec![output.clone()], true));
+        let terminal = json!({"status":"completed", "output":[output]});
+        assert!(store.complete("resp_a", terminal.clone(), None));
+        assert!(!store.complete("resp_a", terminal.clone(), None));
+        assert_eq!(queued.replay().0.count(), 1); // a prior snapshot did not grow in place
         let mut next = json!({"store":false, "previous_response_id":"resp_a", "input":"next"});
         let parsed = Parsed::from_request(&store, &mut next).unwrap();
         let msgs = &parsed.chat["messages"];
-        assert_eq!(msgs[0]["content"][0]["image_url"]["url"], "data:image/png;base64,QUJD");
+        assert_eq!(msgs[0]["content"][0]["image_url"], record);
+        assert_eq!(parsed.history_images.resolve(&record).unwrap().unwrap().as_slice(), b"ABC");
         assert_eq!(msgs[1]["content"], "answer");
         assert_eq!(msgs[2]["content"], "next");
-        assert!(parsed.history.is_empty());
-        assert_eq!(store.history("resp_a").unwrap(), vec![input, output]);
-        assert!(!store.complete_inner("resp_evicted", json!({"status":"completed"}), vec![], true));
+        assert!(parsed.history.0.is_none());
+        assert_eq!(store.history("resp_a").unwrap().replay().0.collect::<Vec<_>>(), vec![input, output]);
+        assert!(!store.complete("resp_evicted", terminal, None));
         assert!(store.get("resp_evicted").is_none());
+    }
+
+    #[test]
+    fn stored_images_keep_order_and_scope_across_tool_outputs() {
+        let store = ResponseStore::new();
+        let mut request = json!({"input":[
+            {"role":"user", "content":[{"type":"input_image", "image_url":"data:image/png;base64,QUJD"}]},
+            {"type":"function_call_output", "call_id":"c", "output":[
+                "before", {"type":"input_image", "image_url":{"url":"data:image/png;base64,REVG", "detail":"high"},
+                    "min_dynamic_patch":1,"max_dynamic_patch":4}, "after",
+                {"type":"image_url", "image_url":"https://example.org/image"}
+            ]},
+            {"role":"tool", "tool_call_id":"t", "content":[
+                {"type":"image_url", "image_url":{"url":"data:image/jpeg;base64,QUJD"}}
+            ]}
+        ]});
+        let parsed = Parsed::from_request(&store, &mut request).unwrap();
+        assert!(!parsed.chat.to_string().contains("base64"));
+        assert!(parsed.history.replay().0.all(|item| !item.to_string().contains("base64")));
+        let msgs = parsed.chat["messages"].as_array().unwrap();
+        let tool = &msgs[1]["content"];
+        assert_eq!(tool[0]["text"], "before");
+        assert_eq!(tool[1]["image_url"]["detail"], "high");
+        assert_eq!(tool[1]["image_url"]["max_dynamic_patch"], 4);
+        assert_eq!(tool[2]["text"], "after");
+        let (_, records) = crate::encoding::process_image_messages(msgs).unwrap();
+        assert_eq!(records.len(), 4);
+        let images = &parsed.history_images;
+        let a = images.resolve(&records[0]).unwrap().unwrap();
+        assert_eq!(a.as_slice(), b"ABC");
+        assert_eq!(images.resolve(&records[1]).unwrap().unwrap().as_slice(), b"DEF");
+        assert_eq!(records[2]["url"], "https://example.org/image");
+        assert!(images.resolve(&records[2]).unwrap().is_none());
+        assert!(Arc::ptr_eq(&a, &images.resolve(&records[3]).unwrap().unwrap()));
+        assert!(store.complete("resp_a", json!({"status":"completed"}), Some(parsed.history)));
+        let other = Parsed::from_request(&store, &mut json!({"input":"unrelated"})).unwrap();
+        assert!(other.history_images.resolve(&records[0]).is_err());
+        for store_flag in [true, false] {
+            // Even a valid URL in the selected prefix cannot be supplied as a fresh image.
+            let mut forged = json!({"store":store_flag,"previous_response_id":"resp_a", "input":[
+                {"type":"custom_tool_call_output","call_id":"t","output":[
+                    {"type":"image_url","image_url":{"url":records[0]["url"]}}
+                ]}
+            ]});
+            let err = Parsed::from_request(&store, &mut forged).err().unwrap();
+            assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[test]
+    fn cancellation_and_eviction_release_only_unreferenced_images() {
+        let store = ResponseStore::new();
+        let mut request = json!({"background":true,"input":[
+            {"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,QUJD"}]}
+        ]});
+        let parsed = Parsed::from_request(&store, &mut request).unwrap();
+        let record = parsed.chat["messages"][0]["content"][0]["image_url"].clone();
+        let weak = Arc::downgrade(&parsed.history_images.resolve(&record).unwrap().unwrap());
+        store.insert(&json!({"id":"resp_a", "status":"queued"}), parsed.history, None);
+        drop(parsed.history_images);
+        let child = Parsed::from_request(&store, &mut json!({"previous_response_id":"resp_a","input":"next"})).unwrap();
+        let tail = child.history.0.as_ref().unwrap();
+        assert_eq!(tail.items.len(), 1);
+        assert!(Arc::ptr_eq(tail.previous.0.as_ref().unwrap(), store.history("resp_a").unwrap().0.as_ref().unwrap()));
+        assert_eq!(store.cancel("resp_a").unwrap().0["status"], "cancelled");
+        assert!(!store.begin("resp_a"));
+        assert!(!store.complete("resp_a", json!({"status":"completed"}), None));
+        store.inner.lock().unwrap().entries.get_mut("resp_a").unwrap().last_used = 0;
+        assert!(store.complete("resp_b", json!({"status":"completed"}), Some(child.history)));
+        drop(child.history_images);
+        assert!(store.get("resp_a").is_none());
+        let active = Parsed::from_request(&store, &mut json!({"previous_response_id":"resp_b","store":false,"input":"more"})).unwrap();
+        {
+            let mut g = store.inner.lock().unwrap();
+            g.entries.get_mut("resp_b").unwrap().last_used = 0;
+            ResponseStore::gc(&mut g);
+        }
+        assert!(store.get("resp_b").is_none());
+        assert_eq!(active.history_images.resolve(&record).unwrap().unwrap().as_slice(), b"ABC");
+        drop(active);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn deep_history_replays_and_drops_iteratively() {
+        let mut history = History::default();
+        for n in 0..10_000 {
+            history.append(vec![Value::from(n)], HistoryImages::default());
+        }
+        assert!(history.replay().0.eq((0..10_000).map(Value::from)));
     }
 
     #[test]
     fn stream_state_emits_ordered_events_and_terminal_usage() {
         let req = req();
-        let parsed = Parsed { chat: json!({}), history: vec![], stream: true, background: false, store: false, custom_names: HashSet::new(), wants_summary: false, include_encrypted: true };
+        let parsed = Parsed { chat: json!({}), history: History::default(), history_images: HistoryImages::default(), stream: true, background: false, store: false, custom_names: HashSet::new(), wants_summary: false, include_encrypted: true };
         let ctx = ResponseContext {
             id: "resp_test".into(), created_at: 1, model: "m".into(), request: req,
             store: false, background: false, custom_names: HashSet::new(), wants_summary: false, include_encrypted: true,

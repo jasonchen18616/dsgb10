@@ -8,6 +8,13 @@ pub const VERSION: u32 = 1;
 pub const DEFAULT_SOCKET: &str = "/tmp/dsgb10-engine.sock";
 /// Up to 100 image spans, plus room for a 1M-token prompt and framing.
 pub const MAX_FRAME: usize = crate::vision::MAX_IMAGES * crate::vision::MAX_IMAGE_ROWS * crate::vision::IMAGE_DIM * 2 + (8 << 20);
+/// Safety bounds for paged SUBMIT and one VISION_SUPPLY, not legacy image or lease limits.
+pub const MAX_IMAGE_DESCRIPTORS: usize = 16384;
+pub const MAX_VISION_PATCHES: usize = 16384;
+pub const MAX_VISION_ERROR_BYTES: usize = 1024;
+const PATCH_WORDS: usize = 588;
+const VISION_PAGE_HEADER: usize = 24; // VisionNeed or VisionSupply
+const MAX_VISION_SUPPLY_BYTES: usize = VISION_PAGE_HEADER + MAX_VISION_PATCHES * PATCH_WORDS * 2;
 
 /// A SUBMIT's fields before stop_ids[] (docs/protocol.md).
 const SUBMIT_FIXED: usize = 72;
@@ -24,6 +31,10 @@ pub const T_VISION_RELEASE: u16 = 0x06;
 pub const CAP_VISION_LOOKUP: u16 = 1;
 pub const T_VISION_LOOKUP: u16 = 0x07;
 pub const T_VISION_LOOKUP_RESULT: u16 = 0x85;
+/// Only send a paged SUBMIT if the current HELLO_ENGINE advertised this header bit.
+pub const CAP_VISION_PAGED: u16 = 2;
+pub const T_VISION_SUPPLY: u16 = 0x08;
+pub const T_VISION_NEED: u16 = 0x86;
 pub const T_HELLO_ENGINE: u16 = 0x81;
 pub const T_TOKENS: u16 = 0x82;
 pub const T_DONE: u16 = 0x83;
@@ -39,6 +50,9 @@ pub const FLAG_IMAGES: u32 = 8;
 /// vision lease: the image part after prompt[] is `u32 n`, `ImageSpan spans[n]`, then `n` u64 lease
 /// ids (from T_VISION_RESULT) instead of the bf16 rows. Used together with FLAG_IMAGES.
 pub const FLAG_IMAGES_LEASE: u32 = 64;
+/// With FLAG_IMAGES and FLAG_REUSE_CAP, never FLAG_IMAGES_LEASE: `u32 n`, n spans, then
+/// n sources (u32 patch height, u32 patch width, SHA-256 of the original image bytes).
+pub const FLAG_IMAGES_PAGED: u32 = 128;
 /// copy drafts: the client's `prediction` as token ids after prompt[], their count in the header's
 /// reserved word. Drafts only (the engine verifies every token); only requests with a prediction set
 /// it, and only with `--prediction`.
@@ -105,8 +119,8 @@ pub struct Submit {
     pub prefix_hint: u32,
     pub stop_ids: Vec<u32>,
     pub prompt: Vec<u32>,
-    /// vision: the image part after prompt[] (with FLAG_IMAGES, or FLAG_IMAGES_LEASE for lease ids);
-    /// None for text
+    /// Image part after prompt[] and optional prediction[]: spans and inline rows, leases or
+    /// paged sources, selected by the flags. None for text.
     pub images: Option<Vec<u8>>,
     /// copy drafts: the prediction's token ids (with FLAG_PREDICTION); empty for none
     pub prediction: Vec<u32>,
@@ -117,15 +131,14 @@ impl Submit {
     /// within it, on image placeholders, in order and without overlap. Empty for a text request.
     pub fn image_spans(&self) -> Result<Vec<(u32, u32, u64)>, String> {
         let Some(part) = &self.images else { return Ok(Vec::new()) };
-        let n = u32::from_le_bytes(part.get(..4).ok_or("image part too short")?.try_into().unwrap()) as usize;
-        let table = part.get(4..4 + 16 * n).ok_or("image part too short")?;
+        let mut r = R { p: part, i: 0 };
+        let n = r.image_count(self.flags, self.prompt.len())?;
         let mut spans = Vec::with_capacity(n);
         let mut end = 0usize;
-        for t in table.chunks_exact(16) {
-            let start = u32::from_le_bytes(t[..4].try_into().unwrap());
-            let rows = u32::from_le_bytes(t[4..8].try_into().unwrap());
-            let hash = u64::from_le_bytes(t[8..].try_into().unwrap());
-            let (a, b) = (start as usize, start as usize + rows as usize);
+        for _ in 0..n {
+            let (start, rows, hash) = r.image_span()?;
+            let a = start as usize;
+            let b = a.checked_add(rows as usize).ok_or("image span overflow")?;
             if a < end || b > self.prompt.len() || self.prompt[a..b].iter().any(|&id| id != crate::vision::IMAGE_TOKEN_ID) {
                 return Err(format!("image span {start}+{rows} is not on image placeholders of the prompt"));
             }
@@ -179,6 +192,8 @@ pub enum Frame {
     VisionRelease { lease: u64 },
     VisionLookup { id: u64, keys: Vec<VisionKey> },
     VisionLookupResult { id: u64, busy: bool, leases: Vec<u64> },
+    VisionNeed { req_id: u64, ticket: u64, index: u32 },
+    VisionSupply { req_id: u64, ticket: u64, index: u32, patches: Vec<u16>, error: String },
     HelloEngine(HelloEngine),
     Tokens(Tokens),
     Done(Done),
@@ -209,6 +224,11 @@ impl W {
         self.0.extend_from_slice(&x.to_le_bytes());
         self
     }
+    fn patches(&mut self, patches: &[u16]) {
+        for x in patches {
+            self.0.extend_from_slice(&x.to_le_bytes());
+        }
+    }
     fn u32s(&mut self, xs: &[u32]) -> &mut Self {
         self.0.reserve(xs.len() * 4);
         for x in xs {
@@ -225,12 +245,28 @@ impl W {
 
 /// Serialize directly from the preprocessing cache. No intermediate clone of a multi-MiB image.
 pub(crate) fn vision_prepare(id: u64, h: u32, w: u32, patches: &[u16]) -> Vec<u8> {
-    assert_eq!(patches.len(), h as usize * w as usize * 588);
+    assert_eq!(patches.len(), h as usize * w as usize * PATCH_WORDS);
     let mut buf = W::new(T_VISION_PREPARE);
     buf.0.reserve_exact(24 + patches.len() * 2);
     buf.u64(id).u32(h).u32(w).u32(h * w).u32(0);
-    for x in patches {
-        buf.0.extend_from_slice(&x.to_le_bytes());
+    buf.patches(patches);
+    buf.finish()
+}
+
+/// Serialize one borrowed patch buffer, or just a bounded UTF-8 error for the matching NEED.
+pub(crate) fn vision_supply(req_id: u64, ticket: u64, index: u32, patches: &[u16], error: &str) -> Vec<u8> {
+    let mut buf = W::new(T_VISION_SUPPLY);
+    buf.u64(req_id).u64(ticket).u32(index).u32(u32::from(!error.is_empty()));
+    if error.is_empty() {
+        assert!(!patches.is_empty() && patches.len() <= MAX_VISION_PATCHES * PATCH_WORDS && patches.len() % PATCH_WORDS == 0);
+        buf.0.reserve_exact(patches.len() * 2);
+        buf.patches(patches);
+    } else {
+        let mut n = error.len().min(MAX_VISION_ERROR_BYTES);
+        while !error.is_char_boundary(n) {
+            n -= 1;
+        }
+        buf.0.extend_from_slice(&error.as_bytes()[..n]);
     }
     buf.finish()
 }
@@ -272,6 +308,12 @@ impl Frame {
                 w.finish()
             }
             Frame::VisionPrepare { id, n_vit_h, n_vit_w, patches } => vision_prepare(*id, *n_vit_h, *n_vit_w, patches),
+            Frame::VisionNeed { req_id, ticket, index } => {
+                let mut w = W::new(T_VISION_NEED);
+                w.u64(*req_id).u64(*ticket).u32(*index).u32(0);
+                w.finish()
+            }
+            Frame::VisionSupply { req_id, ticket, index, patches, error } => vision_supply(*req_id, *ticket, *index, patches, error),
             Frame::VisionLookup { id, keys } => {
                 let mut w = W::new(T_VISION_LOOKUP);
                 w.u64(*id).u32(keys.len() as u32).u32(0);
@@ -366,29 +408,31 @@ impl Frame {
                 let stop_ids = r.u32s(n_stop)?;
                 let prompt = r.u32s(n_prompt)?;
                 let prediction = if flags & FLAG_PREDICTION != 0 { r.u32s(n_pred)? } else { Vec::new() };
-                // vision: the image part, taken only when it is laid out as rank 0 requires it
-                // (engine/server/serve.cpp): u32 n, n spans, then either exactly the spans' rows
-                // (FLAG_IMAGES) or n u64 lease ids (FLAG_IMAGES_LEASE), never both.
-                let images = if flags & (FLAG_IMAGES | FLAG_IMAGES_LEASE) != 0 {
+                // One common span table, then exactly one of sources, lease ids or inline rows.
+                let images = if flags & (FLAG_IMAGES | FLAG_IMAGES_LEASE | FLAG_IMAGES_PAGED) != 0 {
                     let start = r.i;
-                    let n = r.u32()? as usize;
-                    if !(1..=crate::vision::MAX_IMAGES).contains(&n) {
-                        return Err(format!("SUBMIT with {n} images"));
-                    }
+                    let n = r.image_count(flags, n_prompt)?;
                     let mut rows = 0usize;
+                    let mut lengths = Vec::new();
                     for _ in 0..n {
-                        r.u32()?; // start
-                        let span = r.u32()? as usize;
-                        r.u64()?; // hash
-                        if !(3..=crate::vision::MAX_IMAGE_ROWS).contains(&span) {
-                            return Err(format!("SUBMIT with an image span of {span} rows"));
-                        }
-                        rows += span;
+                        let span = r.image_span()?.1;
+                        rows += span as usize;
+                        if flags & FLAG_IMAGES_PAGED != 0 { lengths.push(span); }
                     }
-                    if flags & FLAG_IMAGES_LEASE != 0 {
-                        for _ in 0..n {
-                            r.u64()?; // lease id, consumed by the engine
+                    if flags & FLAG_IMAGES_PAGED != 0 {
+                        if prefix_hint as usize > n_prompt || rows >= n_prompt {
+                            return Err("invalid paged prefix or image count".into());
                         }
+                        for span in lengths {
+                            let (h, w) = (u64::from(r.u32()?), u64::from(r.u32()?));
+                            if !(1..=MAX_VISION_PATCHES as u64).contains(&(h*w)) ||
+                                h.div_ceil(3) * (w.div_ceil(3) + 1) + 2 != u64::from(span) {
+                                return Err("invalid paged image patch grid".into());
+                            }
+                            if r.bytes(32)? == [0; 32] { return Err("empty image digest".into()); }
+                        }
+                    } else if flags & FLAG_IMAGES_LEASE != 0 {
+                        r.bytes(n * 8)?; // n lease ids, consumed by the engine
                     } else {
                         r.bytes(rows * crate::vision::IMAGE_DIM * 2)
                             .map_err(|_| "SUBMIT: the image rows do not match the spans".to_string())?;
@@ -418,6 +462,28 @@ impl Frame {
             T_CANCEL => Frame::Cancel { req_id: r.u64()? },
             T_RELEASE => Frame::Release { session_id: r.u64()? },
             T_VISION_RELEASE => Frame::VisionRelease { lease: r.u64()? },
+            T_VISION_NEED | T_VISION_SUPPLY => {
+                let req_id = r.u64()?;
+                let ticket = r.u64()?;
+                let index = r.u32()?;
+                let status = r.u32()?; // reserved on NEED
+                if index as usize >= MAX_IMAGE_DESCRIPTORS {
+                    return Err("invalid paged image index".into());
+                }
+                let n = p.len() - r.i;
+                match (ty, status) {
+                    (T_VISION_NEED, 0) => Frame::VisionNeed { req_id, ticket, index },
+                    (T_VISION_SUPPLY, 0) if n > 0 && n % (2 * PATCH_WORDS) == 0 && p.len() <= MAX_VISION_SUPPLY_BYTES => {
+                        let patches = r.bytes(n)?.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+                        Frame::VisionSupply { req_id, ticket, index, patches, error: String::new() }
+                    }
+                    (T_VISION_SUPPLY, 1) if (1..=MAX_VISION_ERROR_BYTES).contains(&n) => {
+                        let error = std::str::from_utf8(r.bytes(n)?).map_err(|_| "invalid VISION_SUPPLY error text")?.to_owned();
+                        Frame::VisionSupply { req_id, ticket, index, patches: Vec::new(), error }
+                    }
+                    _ => return Err("invalid VISION_NEED or VISION_SUPPLY".into()),
+                }
+            }
             T_VISION_LOOKUP | T_VISION_LOOKUP_RESULT => {
                 let id = r.u64()?;
                 let n = r.u32()? as usize;
@@ -457,8 +523,8 @@ impl Frame {
                 if n_patches > crate::vision::MAX_IMAGES * crate::vision::MAX_IMAGE_ROWS {
                     return Err(format!("VISION_PREPARE with {n_patches} patches"));
                 }
-                let mut patches = Vec::with_capacity(n_patches * 588);
-                for _ in 0..n_patches * 588 { patches.push(r.u16()?); }
+                let mut patches = Vec::with_capacity(n_patches * PATCH_WORDS);
+                for _ in 0..n_patches * PATCH_WORDS { patches.push(r.u16()?); }
                 Frame::VisionPrepare { id, n_vit_h, n_vit_w, patches }
             }
             T_HELLO_ENGINE => {
@@ -556,6 +622,29 @@ impl<'a> R<'a> {
         let b = self.bytes(n.checked_mul(4).ok_or("bad length")?)?;
         Ok(b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect())
     }
+    fn image_count(&mut self, flags: u32, prompt_len: usize) -> Result<usize, String> {
+        let max = if flags & FLAG_IMAGES_PAGED != 0 {
+            let required = FLAG_IMAGES | FLAG_REUSE_CAP;
+            if flags & (required | FLAG_IMAGES_LEASE) != required {
+                return Err("invalid paged SUBMIT flags".into());
+            }
+            MAX_IMAGE_DESCRIPTORS.min(prompt_len / 3)
+        } else {
+            crate::vision::MAX_IMAGES
+        };
+        let n = self.u32()? as usize;
+        if !(1..=max).contains(&n) {
+            return Err(format!("SUBMIT with {n} images"));
+        }
+        Ok(n)
+    }
+    fn image_span(&mut self) -> Result<(u32, u32, u64), String> {
+        let (start, rows, hash) = (self.u32()?, self.u32()?, self.u64()?);
+        if !(3..=crate::vision::MAX_IMAGE_ROWS).contains(&(rows as usize)) {
+            return Err(format!("SUBMIT with an image span of {rows} rows"));
+        }
+        Ok((start, rows, hash))
+    }
 }
 
 /// Read one frame: (type, payload). Ok(None) on a clean end of stream between frames.
@@ -573,8 +662,14 @@ pub(crate) async fn read_with_flags<Rd: AsyncRead + Unpin>(rd: &mut Rd) -> std::
     let size = u32::from_le_bytes(h[..4].try_into().unwrap()) as usize;
     let ty = u16::from_le_bytes(h[4..6].try_into().unwrap());
     let flags = u16::from_le_bytes(h[6..8].try_into().unwrap());
-    if size > MAX_FRAME || (ty == T_VISION_LOOKUP_RESULT && size > 16 + 8 * crate::vision::MAX_IMAGES) {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("frame of {size} bytes")));
+    let valid = match ty {
+        T_VISION_LOOKUP_RESULT => size <= 16 + 8 * crate::vision::MAX_IMAGES,
+        T_VISION_NEED => flags == 0 && size == VISION_PAGE_HEADER,
+        T_VISION_SUPPLY => flags == 0 && size > VISION_PAGE_HEADER && size <= MAX_VISION_SUPPLY_BYTES,
+        _ => size <= MAX_FRAME,
+    };
+    if !valid {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("invalid frame type {ty:#x} header: {size} bytes, flags {flags:#x}")));
     }
     let mut p = vec![0u8; size];
     rd.read_exact(&mut p).await?;
@@ -584,6 +679,140 @@ pub(crate) async fn read_with_flags<Rd: AsyncRead + Unpin>(rd: &mut Rd) -> std::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn paged_submit(n: usize) -> Submit {
+        let mut part = W(Vec::new());
+        part.u32(n as u32);
+        for i in 0..n {
+            part.u32(4 * i as u32).u32(4).u64(i as u64 + 1);
+        }
+        for _ in 0..n {
+            part.u32(1).u32(1);
+            part.0.extend_from_slice(&[0x37; 32]);
+        }
+        Submit {
+            req_id: 1,
+            session_id: 2,
+            base_session_id: 0,
+            seed: 0,
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            max_new_tokens: 8,
+            flags: FLAG_IMAGES | FLAG_REUSE_CAP | FLAG_IMAGES_PAGED | FLAG_PREDICTION,
+            n_top_logprobs: 0,
+            prefix_hint: 0,
+            stop_ids: vec![1],
+            prompt: [vec![crate::vision::IMAGE_TOKEN_ID; 4 * n], vec![7]].concat(),
+            images: Some(part.0),
+            prediction: vec![7, 8],
+        }
+    }
+
+    #[test]
+    fn paged_submit_bounds_and_layout() {
+        let decode = |s| Frame::decode(T_SUBMIT, &Frame::Submit(s).encode()[8..], |_| 0);
+        for n in [101, MAX_IMAGE_DESCRIPTORS] {
+            let s = paged_submit(n);
+            assert_eq!(s.images.as_ref().unwrap().len(), 4 + n * (16 + 40));
+            assert_eq!(s.image_spans().unwrap()[n - 1], (4 * (n - 1) as u32, 4, n as u64));
+            assert_eq!(decode(s.clone()).unwrap(), Frame::Submit(s));
+        }
+        assert!(decode(paged_submit(0)).is_err());
+        assert!(decode(paged_submit(MAX_IMAGE_DESCRIPTORS + 1)).is_err());
+        let mut short = paged_submit(101);
+        short.prompt.pop(); // must leave room for trailing text
+        assert!(decode(short).is_err());
+        let mut lease = paged_submit(101);
+        lease.flags = FLAG_IMAGES | FLAG_IMAGES_LEASE | FLAG_REUSE_CAP;
+        lease.images.as_mut().unwrap().truncate(4 + 101 * (16 + 8));
+        assert!(decode(lease).is_err(), "legacy requests are still capped at 100");
+
+        let s = paged_submit(2);
+        for flags in [s.flags & !FLAG_IMAGES, s.flags & !FLAG_REUSE_CAP, s.flags | FLAG_IMAGES_LEASE] {
+            assert!(decode(Submit { flags, ..s.clone() }).is_err());
+        }
+        let mut b = Frame::Submit(s).encode();
+        let start = 8 + SUBMIT_FIXED + 4 * (1 + 9 + 2); // stop, prompt, prediction
+        let source = start + 4 + 2 * 16;
+        assert_eq!(b.len(), source + 2 * 40);
+        for end in [start, source - 1, source, b.len() - 1] {
+            assert!(Frame::decode(T_SUBMIT, &b[8..end], |_| 0).is_err());
+        }
+        let mut zero = b.clone();
+        zero[source + 8..source + 40].fill(0);
+        assert!(Frame::decode(T_SUBMIT, &zero[8..], |_| 0).is_err());
+        for (at, value) in [(start, u32::MAX), (start + 8, 2), (start + 8, 1101), (source, 0), (source, 4), (source + 4, u32::MAX)] {
+            let mut bad = b.clone();
+            bad[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            assert!(Frame::decode(T_SUBMIT, &bad[8..], |_| 0).is_err());
+        }
+        b.extend_from_slice(&[0; 16]); // no lease ids or rows
+        assert!(Frame::decode(T_SUBMIT, &b[8..], |_| 0).is_err());
+    }
+
+    #[test]
+    fn vision_need_and_supply_wire_and_bounds() {
+        let (req_id, ticket, index) = (0x1112_1314_1516_1718, 0x2122_2324_2526_2728, 123);
+        let need = Frame::VisionNeed { req_id, ticket, index };
+        let b = need.encode();
+        assert_eq!(&b[..8], &[24, 0, 0, 0, 0x86, 0, 0, 0]);
+        assert_eq!(&b[8..16], &req_id.to_le_bytes());
+        assert_eq!(&b[16..24], &ticket.to_le_bytes());
+        assert_eq!(&b[24..], &[123, 0, 0, 0, 0, 0, 0, 0]);
+        let decode = |p: &[u8]| Frame::decode(T_VISION_NEED, p, |_| 0);
+        assert_eq!(decode(&b[8..]).unwrap(), need);
+        assert!(decode(&b[8..31]).is_err());
+        assert!(decode(&[&b[8..], &[0]].concat()).is_err());
+        for at in [24, 28] { // invalid index or nonzero reserved
+            let mut bad = b.clone();
+            bad[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert!(decode(&bad[8..]).is_err());
+        }
+
+        let decode = |p: &[u8]| Frame::decode(T_VISION_SUPPLY, p, |_| 0);
+        let patches = vec![0x3f80; 2 * 588];
+        let mut ok = vision_supply(req_id, ticket, index, &patches, "");
+        assert_eq!((ok.len(), ok.capacity()), (32 + 2 * 588 * 2, 32 + 2 * 588 * 2));
+        assert_eq!(&ok[4..8], &[0x08, 0, 0, 0]);
+        assert_eq!(&ok[8..32], &b[8..]);
+        assert_eq!(&ok[32..34], &[0x80, 0x3f]);
+        assert_eq!(decode(&ok[8..]).unwrap(), Frame::VisionSupply { req_id, ticket, index, patches, error: String::new() });
+        for end in [31, 32, ok.len() - 2, ok.len() - 1] {
+            assert!(decode(&ok[8..end]).is_err());
+        }
+        ok[28] = 2;
+        assert!(decode(&ok[8..]).is_err());
+        assert!(decode(&vec![0; MAX_VISION_SUPPLY_BYTES + 2 * PATCH_WORDS]).is_err());
+
+        let err = Frame::VisionSupply { req_id, ticket, index, patches: Vec::new(), error: "x".repeat(1024) };
+        let mut bad = err.encode();
+        assert_eq!(&bad[28..32], &[1, 0, 0, 0]);
+        assert_eq!(decode(&bad[8..]).unwrap(), err);
+        assert!(decode(&bad[8..32]).is_err());
+        bad.push(b'x');
+        assert!(decode(&bad[8..]).is_err());
+        bad[32] = 0xff;
+        assert!(decode(&bad[8..33]).is_err());
+        let long = vision_supply(req_id, ticket, index, &[], &"界".repeat(342));
+        assert_eq!(&long[32..], "界".repeat(341).as_bytes());
+    }
+
+    #[tokio::test]
+    async fn paged_frame_headers_checked_before_payload() {
+        // Header alone must yield InvalidData, not an EOF from trying to read the payload.
+        for (ty, size, flags) in [(T_VISION_NEED, 23, 0u16), (T_VISION_NEED, 25, 0), (T_VISION_NEED, 24, 2),
+                                  (T_VISION_SUPPLY, 24, 0), (T_VISION_SUPPLY, MAX_VISION_SUPPLY_BYTES + 1, 0), (T_VISION_SUPPLY, 25, 1)] {
+            let mut h = W::new(ty).finish();
+            h[..4].copy_from_slice(&(size as u32).to_le_bytes());
+            h[6..8].copy_from_slice(&flags.to_le_bytes());
+            assert_eq!(read_frame(&mut h.as_slice()).await.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        }
+        let mut h = W::new(T_HELLO_ENGINE).finish();
+        h[6..8].copy_from_slice(&3u16.to_le_bytes());
+        let (_, caps, _) = read_with_flags(&mut h.as_slice()).await.unwrap().unwrap();
+        assert_eq!(caps, CAP_VISION_LOOKUP | CAP_VISION_PAGED);
+    }
 
     #[test]
     fn vision_lookup_wire_and_bounds() {

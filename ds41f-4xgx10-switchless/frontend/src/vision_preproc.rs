@@ -236,10 +236,7 @@ struct RgbBuf {
     pixels: Vec<u8>,
 }
 
-/// Decode to RGB8 without EXIF transposition. Pillow's `convert("RGB")` drops an alpha channel
-/// rather than compositing it; the `image` crate's RGB conversion does the same for the common
-/// 8-bit RGB/RGBA/L/LA cases.
-fn decode_rgb(bytes: &[u8]) -> Result<RgbBuf, String> {
+fn dimensions(bytes: &[u8]) -> Result<(image::ImageFormat, u32, u32), String> {
     // Read dimensions first to apply the reference's decompression-bomb bound before decode.
     let reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
@@ -259,6 +256,19 @@ fn decode_rgb(bytes: &[u8]) -> Result<RgbBuf, String> {
             "cannot read image: image has {pixels} pixels, more than the reference limit of {MAX_IMAGE_PIXELS}"
         ));
     }
+    Ok((format, w, h))
+}
+
+/// Same grid computation as prepare_image, but only parse the header. No pixel/patch allocation.
+pub(crate) fn image_grid(bytes: &[u8]) -> Result<(u32, u32, u32), String> {
+    let (_, w, h) = dimensions(bytes)?;
+    let p = plan_image_grid(w, h, &DEFAULT_CONFIG)?;
+    Ok((p.vit_h, p.vit_w, num_image_tokens(p.llm_h as u64, p.llm_w as u64) as u32))
+}
+
+/// No EXIF transposition; `convert("RGB")` drops alpha rather than compositing it.
+fn decode_rgb(bytes: &[u8]) -> Result<RgbBuf, String> {
+    let (format, w, h) = dimensions(bytes)?;
     // The pixel-count bound above is the reference's limit. Lift image's default 512 MiB
     // allocation cap so e.g. a valid 16-bit RGBA image near that bound is not refused here.
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);

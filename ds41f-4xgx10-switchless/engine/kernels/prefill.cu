@@ -609,8 +609,9 @@ void launch_gemm16(const G16Args& a, cudaStream_t st) {
   if (BN < 32 && a.q) die("launch_gemm16: act_quant needs 32 columns a tile (BN=%d)", BN);
   const size_t smem =
       std::max<size_t>((size_t)STAGES * (BM * 128 + BN * (WIDEN ? 64 : 128)), (size_t)BM * (BN + 8) * 2);
-  static bool attr = false;
-  if (!attr) set_smem(k_gemm16<BM, BN, WM, WN, STAGES, WIDEN>, smem), attr = true;
+  // ViT page prefetch and the text prefill may first use this specialization concurrently.
+  static const bool attr = (set_smem(k_gemm16<BM, BN, WM, WN, STAGES, WIDEN>, smem), true);
+  (void)attr;
   launch_pdl(k_gemm16<BM, BN, WM, WN, STAGES, WIDEN>, dim3(a.N / BN, (a.M + BM - 1) / BM), dim3(NTH), smem, st, true,
              a);
 }

@@ -35,15 +35,15 @@ fn usage() -> ! {
                                 start (mode 600, in a directory of mode 700; it holds the
                                 conversations' text), so that the engine's kept sessions are found again
       --table-days N            sessions unused for longer are not kept: 7
-      --vision-addr HOST:PORT   accept image_url / image parts: the image encoder (tools/vision) turns
-                                them into embedding rows (docs/vision.md); without it images are refused
+      --vision-addr HOST:PORT   legacy video decoder; native images use the rank-0 encoder
       --max-body-mb N           the largest request body taken, in MiB: 64; a larger one is answered
                                 413. Raise it for requests that carry many large images or video
                                 inline; a body costs several times its size in memory while its
                                 request is prepared (docs/vision.md)
-      --max-image-rows N        the most image tokens (embedding rows) the images of one request may
-                                take together: 40000; more is answered 400. Memory on rank 0's box
-                                follows rows, not the number of images (docs/vision.md); at most 110000
+      --max-inline-mb N         opt-in total body ceiling for inline-image uploads (up to 512 MiB);
+                                only with Content-Length, without --dump-dir, one large upload at a time
+      --max-image-rows N        legacy non-paged image budget (40000; up to 110000). Paged engines
+                                use the token context and stage only one prefill window at a time
       --max-image-rows-in-flight N
                                 ignored (kept so older launch settings still parse). Native vision
                                 rows are shared references admitted in the engine by their actual
@@ -140,6 +140,7 @@ fn serve(args: &[String]) {
         vision_addr: opt(args, "--vision-addr"),
         max_image_rows: max_image_rows(args),
         max_body_bytes: max_body_bytes(args),
+        max_inline_bytes: max_inline_bytes(args),
         table_max_sessions: parse_opt(args, "--table-sessions", 512usize).max(1),
         table_max_tokens: parse_opt(args, "--table-tokens", 16usize << 20).max(1),
     };
@@ -282,6 +283,15 @@ fn max_body_bytes(args: &[String]) -> usize {
     let mb = parse_opt(args, "--max-body-mb", default_mb);
     if !(1..=4096).contains(&mb) {
         eprintln!("bad value for --max-body-mb: {mb} (1 to 4096)");
+        std::process::exit(2);
+    }
+    mb << 20
+}
+
+fn max_inline_bytes(args: &[String]) -> usize {
+    let mb = parse_opt(args, "--max-inline-mb", 0usize);
+    if mb > 512 {
+        eprintln!("bad value for --max-inline-mb: {mb} (0 to 512)");
         std::process::exit(2);
     }
     mb << 20

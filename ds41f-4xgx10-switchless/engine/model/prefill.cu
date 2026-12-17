@@ -897,6 +897,9 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
 // ---- Model -----------------------------------------------------------------------------------------
 
 void Model::set_tokens(int pos0, int n, const int32_t* tokens) {
+  // A cancelled/yielded prompt can leave an unused Engram lookahead tagged by position and
+  // length alone. A new token history is a new generation, even at the same coordinates.
+  if (d_->pf) d_->pf->e_pos0[0] = d_->pf->e_pos0[1] = -1;
   auto& h = d_->hist;
   if (pos0 < 0 || n < 0) die("model: set_tokens(%d, %d)", pos0, n);
   h.resize(pos0 + n);

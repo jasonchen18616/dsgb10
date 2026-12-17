@@ -1,7 +1,7 @@
 # Vision input (image_url / image parts)
 
-> **Current image path (2026-12-16):** images are now encoded inside `dsgb10_rank` with the native
-> CUDA ViT/aligner and a lease-based protocol; the PyTorch sidecar (`--vision-addr`) is no longer
+> **Current image path:** still images now use [KV-aware paging](native-vision.md#paged-image-history)
+> with the native CUDA ViT/aligner. The 100-image limit below is historical. The PyTorch sidecar (`--vision-addr`) is no longer
 > used for images. See [native-vision.md](native-vision.md) for the current architecture, limits,
 > caches and verification. This page is kept for the original sidecar design and for the legacy
 > video-frame path.

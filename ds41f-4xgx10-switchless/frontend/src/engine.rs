@@ -2,6 +2,7 @@
 //! Reconnects with backoff; requests in flight when the connection drops end with an error.
 
 use crate::protocol::{read_frame, read_with_flags, vision_prepare, Done, DoneReason, Frame, HelloEngine, Submit, Tokens, VisionKey, CAP_VISION_LOOKUP, VERSION};
+use crate::vision::paged::Pages;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,6 +21,7 @@ pub enum Event {
 struct Pending {
     tx: mpsc::UnboundedSender<Event>,
     n_top: u32,
+    pages: Option<Arc<Pages>>,
 }
 
 #[derive(Default)]
@@ -28,6 +30,7 @@ struct Conn {
     pending: HashMap<u64, Pending>,
     vision: HashMap<u64, oneshot::Sender<VisionReply>>,
     hints: Option<Arc<Mutex<RowHints>>>,
+    paged_epoch: Option<u64>,
 }
 
 // Tiny, connection-local hints survive patch LRU eviction. No image bytes or leases live here.
@@ -68,6 +71,8 @@ pub(crate) struct VisionBatch<'a> {
     writer: mpsc::UnboundedSender<Vec<u8>>,
     hints: Option<Arc<Mutex<RowHints>>>,
     replies: Vec<VisionReply>,
+    pub paged_epoch: Option<u64>,
+    pub pages: Option<Arc<Pages>>,
 }
 
 impl VisionBatch<'_> {
@@ -137,7 +142,7 @@ impl VisionBatch<'_> {
     }
 
     pub fn submit(mut self, s: Submit) -> Result<(u64, mpsc::UnboundedReceiver<Event>), String> {
-        let sent = self.client.submit_on(s, Some(&self.writer))?;
+        let sent = self.client.submit_on(s, Some(&self.writer), self.pages.take())?;
         for reply in &mut self.replies {
             reply.release = None;
         }
@@ -191,22 +196,25 @@ impl EngineClient {
     /// Send a request (its req_id is assigned here). Events arrive on the receiver; the last one is
     /// always Done.
     pub fn submit(&self, s: Submit) -> Result<(u64, mpsc::UnboundedReceiver<Event>), String> {
-        self.submit_on(s, None)
+        self.submit_on(s, None, None)
     }
 
-    fn submit_on(&self, mut s: Submit, expected: Option<&mpsc::UnboundedSender<Vec<u8>>>) -> Result<(u64, mpsc::UnboundedReceiver<Event>), String> {
+    fn submit_on(&self, mut s: Submit, expected: Option<&mpsc::UnboundedSender<Vec<u8>>>, pages: Option<Arc<Pages>>) -> Result<(u64, mpsc::UnboundedReceiver<Event>), String> {
+        if (s.flags & crate::protocol::FLAG_IMAGES_PAGED != 0) != pages.is_some() {
+            return Err("missing or unexpected image sources".into());
+        }
         s.req_id = self.inner.next_req.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
+        let req_id = s.req_id;
+        let n_top = if s.flags & crate::protocol::FLAG_LOGPROBS != 0 { s.n_top_logprobs } else { 0 };
+        let bytes = Frame::Submit(s).encode();
         let mut c = self.inner.conn.lock().unwrap();
         let wtx = c.tx.clone().ok_or("engine not connected")?;
         if expected.is_some_and(|t| !t.same_channel(&wtx)) {
             return Err("vision connection changed before submit".into());
         }
-        let req_id = s.req_id;
-        c.pending.insert(req_id, Pending { tx, n_top: if s.flags & crate::protocol::FLAG_LOGPROBS != 0 { s.n_top_logprobs } else { 0 } });
-        // encoded from the request itself, which is dropped with it: a request with images carries their
-        // rows (10 KiB each), and a clone here was one more copy of them
-        if wtx.send(Frame::Submit(s).encode()).is_err() {
+        c.pending.insert(req_id, Pending { tx, n_top, pages });
+        if wtx.send(bytes).is_err() {
             c.pending.remove(&req_id);
             return Err("engine not connected".into());
         }
@@ -216,11 +224,20 @@ impl EngineClient {
     pub(crate) fn vision_batch(&self) -> Result<VisionBatch<'_>, String> {
         let c = self.inner.conn.lock().unwrap();
         let writer = c.tx.clone().ok_or("engine not connected")?;
-        Ok(VisionBatch { client: self, writer, hints: c.hints.clone(), replies: Vec::new() })
+        Ok(VisionBatch { client: self, writer, hints: c.hints.clone(), replies: Vec::new(), paged_epoch: c.paged_epoch, pages: None })
     }
 
     pub fn cancel(&self, req_id: u64) {
-        self.send(Frame::Cancel { req_id });
+        // Drop recoverable sources even if a queued request won't receive DONE until much later.
+        // Keep n_top and tx for late TOKENS and DONE. A running worker owns only its one image.
+        let pages = {
+            let mut c = self.inner.conn.lock().unwrap();
+            if let Some(tx) = &c.tx {
+                let _ = tx.send(Frame::Cancel { req_id }.encode());
+            }
+            c.pending.get_mut(&req_id).and_then(|p| p.pages.take())
+        };
+        drop(pages);
     }
 
     pub fn release(&self, session_id: u64) {
@@ -252,6 +269,7 @@ async fn run(inner: Arc<Inner>) {
                     c.tx = None;
                     c.vision.clear();
                     c.hints = None;
+                    c.paged_epoch = None;
                     std::mem::take(&mut c.pending)
                 };
                 for (req_id, p) in pending {
@@ -304,6 +322,9 @@ async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String
     {
         let mut c = inner.conn.lock().unwrap();
         c.hints = (flags & CAP_VISION_LOOKUP != 0).then(Default::default);
+        static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
+        c.paged_epoch = (flags & crate::protocol::CAP_VISION_PAGED != 0)
+            .then(|| NEXT_EPOCH.fetch_add(1, Ordering::Relaxed));
         c.tx = Some(tx.clone());
     }
     inner.info.send_replace(Some(hello));
@@ -314,6 +335,9 @@ async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String
             }
         }
     });
+    // Backpressure is local to page generation: never stall TOKENS, DONE, or cancellation.
+    // There is one active pull per rank-0 pager. Bound overlap with cancelled jobs, too.
+    static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
     let result = loop {
         let (ty, p) = match read_frame(&mut rd).await {
             Ok(Some(f)) => f,
@@ -338,6 +362,32 @@ async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String
                 if let Some(p) = p {
                     let _ = p.tx.send(Event::Done(d));
                 }
+            }
+            Ok(Frame::VisionNeed { req_id, ticket, index }) => {
+                let source = inner.conn.lock().unwrap().pending.get(&req_id)
+                    .filter(|p| !p.tx.is_closed()).and_then(|p| p.pages.as_ref()?.source(index));
+                let reply = tx.clone(); // an old job must not write to a replacement engine
+                let permit = WORKERS.try_acquire();
+                let owner = Arc::downgrade(inner);
+                tokio::spawn(async move {
+                    use crate::protocol::vision_supply;
+                    let bytes = match (source, permit) {
+                        (Some(source), Ok(permit)) => tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            match source.patches() {
+                                Ok(p) => vision_supply(req_id, ticket, index, &p, ""),
+                                Err(e) => vision_supply(req_id, ticket, index, &[], &e),
+                            }
+                        }).await.unwrap_or_else(|_| vision_supply(req_id, ticket, index, &[], "vision worker failed")),
+                        (None, _) => vision_supply(req_id, ticket, index, &[], "vision source no longer available"),
+                        _ => vision_supply(req_id, ticket, index, &[], "native vision source store is busy"),
+                    };
+                    if let Some(inner) = owner.upgrade() {
+                        if inner.conn.lock().unwrap().pending.get(&req_id).is_some_and(|p| p.pages.is_some()) {
+                            let _ = reply.send(bytes);
+                        }
+                    }
+                });
             }
             Ok(f @ (Frame::VisionResult(_) | Frame::VisionLookupResult { .. })) => {
                 let id = match &f {
@@ -387,6 +437,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn paged_source_survives_replay_and_releases_on_cancel_before_done() {
+        use crate::protocol::*;
+        use base64::Engine as _;
+        let timeout = Duration::from_secs(10);
+        tokio::time::timeout(timeout, async {
+            let (client, mut peer) = vision_peer(CAP_VISION_PAGED).await;
+            let mut batch = client.vision_batch().unwrap();
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::RgbImage::new(96, 96).write_to(&mut png, image::ImageFormat::Png).unwrap();
+            let records = [serde_json::json!({"data": base64::engine::general_purpose::STANDARD.encode(png.get_ref())})];
+            let (enc, pages) = crate::vision::paged::describe(&records, &Default::default(),
+                batch.paged_epoch.unwrap(), 4096, timeout).await.unwrap();
+            let (prompt, starts) = crate::vision::expand(&[crate::vision::IMAGE_TOKEN_ID, 2], &enc.rows).unwrap();
+            let images = Some(pages.payload(&starts));
+            let lifetime = Arc::downgrade(&pages);
+            batch.pages = Some(pages);
+            let (req_id, mut rx) = batch.submit(Submit {
+                req_id: 0, session_id: 1, base_session_id: 0, seed: 0, temperature: 0., top_p: 1., top_k: 0,
+                max_new_tokens: 1, flags: FLAG_IMAGES | FLAG_IMAGES_PAGED | FLAG_REUSE_CAP,
+                n_top_logprobs: 0, prefix_hint: 0, stop_ids: vec![], prompt, images, prediction: vec![],
+            }).unwrap();
+            assert!(matches!(from_client(&mut peer).await, Frame::Submit(_)));
+            for ticket in [1, 2] {
+                peer.write_all(&Frame::VisionNeed { req_id, ticket, index: 0 }.encode()).await.unwrap();
+                let Frame::VisionSupply { req_id: id, ticket: t, index, patches, error } = from_client(&mut peer).await else { panic!() };
+                assert_eq!((id, t, index), (req_id, ticket, 0));
+                assert!(error.is_empty());
+                assert_eq!(patches.len(), 39 * 39 * 588);
+            }
+            client.cancel(req_id);
+            assert!(lifetime.upgrade().is_none());
+            assert_eq!(from_client(&mut peer).await, Frame::Cancel { req_id });
+            peer.write_all(&Frame::Done(Done { req_id, reason: DoneReason::Cancelled, prompt_tokens: 185,
+                cached_tokens: 0, completion_tokens: 0, queue_us: 0, prefill_us: 0, decode_us: 0, error: String::new() }).encode()).await.unwrap();
+            assert!(matches!(rx.recv().await, Some(Event::Done(_))));
+        }).await.expect("paged exchange timed out");
+    }
+
+    #[tokio::test]
     async fn mixed_renewal_preserves_ordinals_and_releases_on_error() {
         use crate::vision::{encode_native, row_fingerprints};
         use base64::Engine as _;
@@ -406,7 +495,8 @@ mod tests {
                            serde_json::json!({"data":base64::engine::general_purpose::STANDARD.encode(png)}),
                            serde_json::json!({"url":"data:image/png;base64,QUJD"})];
             let caller = async {
-                let (enc, stats) = encode_native(&mut batch, &records, Duration::from_secs(8), 1000).await.unwrap();
+                let history = crate::history_images::HistoryImages::default();
+                let (enc, stats) = encode_native(&mut batch, &records, &history, Duration::from_secs(8), 1000).await.unwrap();
                 assert_eq!((stats.lookups, stats.hits), (1, 2));
                 assert!(stats.patch_bytes > 0);
                 assert_eq!(enc.leases, [71, 73, 72]);
@@ -414,10 +504,10 @@ mod tests {
                 drop(batch); // e.g. context validation failed after encoding
                 let mut second = client.vision_batch().unwrap();
                 let over = [records[0].clone(), records[2].clone(), serde_json::json!({"url":"invalid"})];
-                let err = encode_native(&mut second, &over, Duration::from_secs(2), 39).await.unwrap_err();
+                let err = encode_native(&mut second, &over, &history, Duration::from_secs(2), 39).await.unwrap_err();
                 assert!(err.starts_with("at most 39 image tokens"));
                 // Only the next valid batch reaches the peer, not the over-limit one.
-                let (warm, stats) = encode_native(&mut second, &over[..2], Duration::from_secs(2), 40).await.unwrap();
+                let (warm, stats) = encode_native(&mut second, &over[..2], &history, Duration::from_secs(2), 40).await.unwrap();
                 assert_eq!(warm.leases, [74, 75]);
                 assert_eq!((stats.lookups, stats.hits, stats.patch_bytes), (1, 2, 0));
             };
