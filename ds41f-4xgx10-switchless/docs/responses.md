@@ -84,8 +84,11 @@ reasoning text or summary events, function `function_call_arguments.delta/done`,
 `custom_tool_call_input.delta/done`, and one terminal `response.completed`,
 `response.incomplete` or `response.failed`. There is no `[DONE]`. The stream uses the same
 cancellation/backpressure path as chat/completions; client disconnect drops the generator.
-Since the engine parser yields a complete tool call once its DSML block is parsed, the arguments
-delta event carries the whole argument string.
+For live streaming calls, concatenate the argument or custom-input deltas by item ID and output
+index. Strings stream as escaped fragments, non-string JSON values are validated before release,
+and noncanonical custom wrappers can require a buffered suffix. Wait for the matching `.done`
+events and a successful terminal response before acting. Truncation or a parser error does not
+manufacture a completed invocation or add its pending arguments to replay history.
 
 ## Store, background and cancel
 

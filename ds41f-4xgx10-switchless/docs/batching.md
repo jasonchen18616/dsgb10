@@ -24,15 +24,16 @@ any kernel was written. When it was written the engine ran one request at a time
     said: four requests together made 91.9 tok/s from the first submit, prefills included, and one
     after another, alone with drafts, they decode at 93.4.
   - Departures from the plan:
-    - A new request's prefill runs whole while the others wait (prefill first), not in chunks of
-      2,048 rows between their steps.
+    - A new request's prefill of one chunk (8,192 rows) runs whole while the others wait (prefill
+      first). A longer one runs in chunks between the others' work (`--weave-ms`;
+      serve.h): after each chunk the server takes new requests and the requests decoding get their
+      steps, and of several reads the shortest goes first. `tests/weave_test.py` checks it.
     - The last request decoding in a batch leaves it, to go on alone with drafts.
     - With more requests than slots, they take turns of `--slice` tokens, as in B1.
   - Open:
     - A request's drafter windows miss the positions it decoded in a batch. When it goes on alone, its
       first drafts see stale windows: they are still verified, so only acceptance suffers, until the
       windows fill again.
-    - The 2,048-row prefill interleave.
 - **B3** was estimated from measured step times and acceptance on 2026-10-12 ([B3 from
   measurements](#b3-from-measurements)): with 2–4 agent sessions decoding at once, 18–32 % more in all
   than the better of B1 and B2, and one session alone unchanged. The owner ran several agents at once

@@ -2,6 +2,12 @@
 
 Detailed upstream engine history is preserved in [`CHANGES.md`](CHANGES.md).
 
+## dsgb10 native fork — 2026-12-17
+
+- [Selected v1.5 integration](ds41f-4xgx10-switchless/docs/agent-serving.md). Preserve the fork's Responses API, SHA-256 reuse caps, native CUDA ViT, bounded paged image history and optional NVMe row cache. No display-memory lender or expert pruning required.
+- Incremental authenticated tool calls on Chat, Responses (including custom input) and Messages, cancellation rollback, EXIF-aware geometry and decoding. **Upgrade rank and frontend together.** The derived-image cache epoch and engine KV identity change.
+- Token-owner prefill with reference attention, guarded direct-MR ring reuse, correct raw compressor tails on odd restarts, adaptive layer scheduling through image pages and replay, draft, peer and numerical safety fixes. Optional faster attention order and extra output requantization are **off** by default.
+
 ## v1.2 (2026-12-15)
 
 *Note: All `v1.2` code was written clean-room from scratch for this C++/CUDA and Rust engine — zero code was copied from external repositories. All decode/prefill kernel optimizations were developed independently; several (not all) of the reliability, validation, and operational feature ideas below were surfaced by auditing Christopher Owen's [`christopherowen/spark-ds41f`](https://github.com/christopherowen/spark-ds41f) (see [`CREDITS.md`](CREDITS.md)).*

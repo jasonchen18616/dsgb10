@@ -47,6 +47,11 @@ for generating goldens; it is not started for image serving.
 
 ## Model and preprocessing contract
 
+The native adapter reads EXIF orientation during metadata-only planning and applies it once to
+decoded pixels before resize. Codes 5–8 swap the axes. The `rust-exif-v2` disk cache epoch also
+invalidates unchanged-grid flips and 180° rotations from older versions. Deploy rank and frontend
+together; rolling only one side can mix different preprocessing contracts.
+
 The implementation reproduces the publisher's `ref/inference/vision.py` and
 `ref/inference/image_processor.py`, not an approximation:
 
@@ -96,10 +101,11 @@ This is neither compression of the model's input nor a claim of perfect recall.
    Absolute span bounds are clipped to the window, including images split across chunks. The
    last CED window includes the 128-token decoder replay so VL routing still sees earlier positions.
    The full span table remains available for Engram masking. Never alter GPU chunk shape to fit a page.
-4. At most one page is prefetched alongside the current chunk. Per-image references drop after the
-   needed slice is copied. At a safe chunk boundary, an independent small queue-head request with
-   an available slot and a resident decoder can get a bounded turn. This is not full preemption:
-   a large queue head, a single occupied slot or a slow page can still delay others.
+4. At most one page is staged across all slots. Per-image references drop after the needed slice
+   is copied. A waiting page can yield before installation. The scheduler uses remaining rows,
+   not total prompt length. Resident decoders can run between layer slices; no other prefill can
+   replace an installed page during a slice or pending CED replay. Full slot saturation, the final
+   replay, queueing and slow pages can still delay others. See [agent serving](agent-serving.md).
 5. On cancellation the frontend releases pending sources, and late supply tickets are ignored.
    Missing or corrupt disk blocks are cache misses; if necessary source decoding fails, return an
    error rather than continue with missing rows. An engine error discards partial state. A resumed
@@ -208,9 +214,9 @@ is started with `DSGB10_VISION_PAGED=0`. Both client and engine must support pag
   holding prepared BF16 patches + grid/rows. Only a paged pull or legacy prepare needs patches.
 * **Startup ordering**: `init_vision(getenv("DSGB10_VISION_WEIGHTS"))` runs in `main.cpp` before
   `state_reserve`/pool sizing, so the ~971 MB of weights and the encoder workspace reduce the
-  observed free memory before the 12 GiB session pool is offered. The encoder workspace grows on
-  demand (about 100-145 MB at typical/max grids) and weights are loaded from the local manifest.
-  Per-request temporary device buffers are freed after encoding; cache rows persist under the row
+  observed free memory before the 12 GiB session pool is offered. Native serving reserves ViT and
+  aligner workspaces, one nonblocking stream and reusable I/O buffers up to the per-image limits.
+  This avoids device-wide allocation fences per picture. Cache rows persist under the row
   cap. Keep the process memory guard enabled (default thresholds) — as before, MemAvailable can
   dip after a start while pages settle.
 * **Docker removal**: the PyTorch vision container was stopped and is not started by the service

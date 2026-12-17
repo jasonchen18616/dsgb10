@@ -18,13 +18,15 @@
 > in-engine vision**: a CUDA ViT + aligner inside `dsgb10_rank`, Pillow-compatible Rust
 > pre-processing, lease-based image rows (no rows back on the wire), image/result caches,
 > Responses/Anthropic tool-image support, access logging, and the [native-vision
-> notes](ds41f-4xgx10-switchless/docs/native-vision.md). The upstream v1.2 is the baseline; where
-> this README states a fork-specific setting below it is marked as such.
+> notes](ds41f-4xgx10-switchless/docs/native-vision.md). This fork now also incorporates selected
+> [v1.5 changes](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks/tree/2e1ff66c5d92eb34c5d37463d8ae83af40535ae2).
+> See the [integration and validation notes](ds41f-4xgx10-switchless/docs/agent-serving.md) for
+> the differences from upstream and reproducible tests. The performance tables below are historical.
 
 Serve [**DeepSeek-V4.1-Flash-1214**](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) at native FP8/FP4 precision on four NVIDIA DGX Sparks (GB10, 128 GB each) at tensor-parallel 4, over either a **200G ConnectX-7 RoCE switch** (`./start.sh`) or a **switchless 4-box ConnectX-7 ring** (`./start-switchless.sh`). Upstream v1.2 ships **16M total live KV** (16 × 1M context slots); the **dsgb10 deployment runs 12 × 1M slots (12M live KV)** with native vision to keep memory headroom.
 
 ```
-spark1  rank 0: OpenAI (/v1/chat/completions), Anthropic (/v1/messages), /metrics, supervisor
+spark1  rank 0: OpenAI (/v1/chat/completions, /v1/responses), Anthropic (/v1/messages), /metrics, supervisor
 spark2  rank 1 ┐
 spark3  rank 2 ├ TP=4 workers over 200G ConnectX-7 RoCE (switch or switchless ring)
 spark4  rank 3 ┘
@@ -33,7 +35,7 @@ spark4  rank 3 ┘
 What you get with `./start.sh`:
 
 - **Native FP8/FP4 weights (`DERISKED=0|1`):** defaults to [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (`DERISKED=0`, `8108c1f4`, 510 GB, 96,085 tensors, nothing requantised) — or set `DERISKED=1` for [`Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8`](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8). Auto-downloaded, converted to four `72.38 GiB` rank files + `50.7 GB` Engram shard pairs, synced over ConnectX-7, and GPU CRC-verified on first run.
-- **16M total live KV (16 × 1M context window, `1,048,576` tokens/slot):** the v1.2 recipe's 16 simultaneous full-1M slots, prefix reuse and kept sessions across planned restarts (this fork's current .189 deployment configures 12 slots).
+- **12 × 1M context slots** by default with prefix reuse, kept KV on compatible planned restarts, and headroom for vision. A new rank binary invalidates saved KV. Responses history handles are process-local.
 - **Native images (fork):** CUDA ViT and aligner run inside `dsgb10_rank`; Rust `dsfront` prepares images for Chat, Responses and Anthropic Messages, including tool results. Set the native vision manifest as described in [the setup guide](ds41f-4xgx10-switchless/docs/native-vision.md#build-and-run). Video still requires the legacy PyAV sidecar.
 - **Paged image history (fork):** rank 0 selects the real KV restart point, skips covered images and stages the rest by prefill window. A 1,000-image synthetic tool history was tested on four GB10s, including a cold KV rebuild from NVMe, a 1,001st image and same-size replacement. Paged requests are bounded by context and resources, not the legacy 100 images / 55,000 rows. [Limits, measured results and client examples](ds41f-4xgx10-switchless/docs/native-vision.md#paged-image-history).
 - **Strictly lossless by default (`OEA=off`):** DSpark speculative drafting, MXFP4 single-user draft head, learned confidence gate, certified LM head, Gumbel-max coupled drafting (`DSGB10_GSAMPLE=1`), and copy drafts (`--prediction`).
@@ -161,7 +163,11 @@ Every default is defined in [`scripts/config.sh`](scripts/config.sh). Exported e
 | `MODEL_NAME` | `DeepSeek-V4.1-Flash-1214` | Served model ID (`DeepSeek-V4.1-Flash-1214-DERISKED-FP8` when `DERISKED=1`) |
 | `CHECKPOINT_DIR` | `~/models/hf/DeepSeek-V4.1-Flash-1214` | Local HF checkpoint dir (`...-DERISKED-FP8` when `DERISKED=1`) |
 | `AUTO_DOWNLOAD` | `1` | `1`: auto-download, convert, and distribute weights if missing |
-| `MAX_CTX`, `SLOTS`, `BIG_SLOTS` | `1048576`, `16`, `16` | Context window and slot counts (upstream v1.2 default 16 × 1M = 16M live KV; this fork's .189 deployment uses 12 slots) |
+| `MAX_CTX`, `SLOTS`, `BIG_SLOTS` | `1048576`, `12`, `SLOTS` | Context and live slot counts; check machine-specific overrides before upgrading. |
+| `PREFILL_ROWS`, `RING_CAP_BYTES` | `12288`, `16777216` | Idle prefill window and per-collective capacity. |
+| `WEAVE_ROWS`, `WEAVE_MS` | `2048`, `76` | Active window and decode-turn budget, not a hard deadline. |
+| `SESSION_MARGIN_GIB` | `3.25` | Kept clear when sizing the session pool, in addition to the growing Engram cache. |
+| `DSGB10_SSE_PACE_MS` | `0` | Immediate delivery; set 1–35 to opt in to pacing. |
 | `ENCODING` | `1214` | `1214`: 1214 `tokenize_prompt` control-token boundaries (`1017` or `v4.1` legacy) |
 | `VISION` | `1` | upstream recipe: enable the legacy video side-encoder (native image vision is loaded by `DSGB10_VISION_WEIGHTS`; see below) |
 | `VISION_MAX_IMAGES` | `100` | Legacy sidecar/video setting, not a paged still-image limit. |

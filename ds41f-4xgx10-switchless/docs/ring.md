@@ -562,9 +562,17 @@ host side uses the same synchronous copies as `DSGB10_RSCHECK`, which ran.
   big files, read weights with O_DIRECT (or drop them from the cache), and check MemFree in
   launchers.
 - **A rank that dies at start-up** leaves the others waiting in the bootstrap until
-  `Options::bootstrap_timeout_s` (default 600 s; ring_test uses 120 s). A rank that dies later
-  leaves the others spinning in `wait_all`. Launchers must time out and `pkill -x`
-  the survivors (run4.sh does). `ring_test` prints `describe()` and exits after 20–60 s.
+  `Options::bootstrap_timeout_s` (default 600 s; ring_test uses 120 s). A rank whose process
+  dies later (SIGKILL too) takes the others with it well under a second later (0.4 s measured at the
+  client): its kernel closes its bootstrap sockets, each proxy checks its two every 10 ms and exits (3),
+  after printing its `describe()`, when one has closed (`check_peers`; a main thread reading in a barrier
+  or an allgather does the same), and so round the ring. What each rank does with what its sockets show is
+  `comm/peers.h`, model checked (`tests/peers_model.cpp`, `tests/peers_mutants.py`). Two cases close no
+  socket. A rank that aborts where cores are written keeps its sockets open until the core is; the step
+  watchdog is then what is left. A box that loses power or a cable sends nothing: the others spin in
+  `wait_all` until the step watchdog, and an idle ring never notices (the watchdog is armed only inside a
+  step). Launchers must still time out and `pkill -x` the survivors (run4.sh does). `ring_test` prints
+  `describe()` and exits after 20–60 s when a collective hangs.
 - **A shared GPU slows every rank.** With another job on rank 2's GPU (the golden reference), the
   10 KB all-reduce took 34 µs instead of 12. The ring runs at the pace of its slowest box, so the
   engine must own all four GPUs and the proxies' cores (5–8).
@@ -602,7 +610,8 @@ host side uses the same synchronous copies as `DSGB10_RSCHECK`, which ran.
   chunks within a reduce-scatter (relay cut-through) would shorten the two-hop store-and-forward.
 - Programmatic dependent launch in the decode graph could hide part of the 3.2–3.6 µs GPU side.
 - Relay cut-through (forwarding part A in pieces) would save ~0.4 µs at 10 KB.
-- The engine needs a watchdog around steps (describe, then exit): a dead peer is otherwise a hang.
+- The engine needs a watchdog around steps (describe, then exit): a peer that hangs, or goes without
+  closing its sockets (power, a cable), is otherwise a hang.
 - What could stall one block of a prefill's reduce-scatter for ~0.17 ms, the race's natural window,
   is not known; the diagnostic meant to measure it hung the engine
   ([the race § Open](#the-pipelined-reduce-scatters-send-buffer-race-2026-10-13)). That hang is left

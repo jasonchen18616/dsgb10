@@ -55,7 +55,8 @@ Unknown content block types are skipped (the log names them), not refused.
 ## The answer
 
 - Reasoning is a `thinking` block, text a `text` block, each tool call a `tool_use` block (`toolu_…`
-  id, its whole input in one `input_json_delta`: the parser hands over a call once it has parsed).
+  id, incremental `input_json_delta` fragments). Concatenate `partial_json` in order. Do not execute
+  a block before its `content_block_stop`; an interrupted open invocation ends in an error.
   An answer of reasoning alone gets an empty text block after it.
 - `stop_reason`: `tool_use` for tool calls, `max_tokens` at the limit, `stop_sequence` (with
   `stop_sequence` naming it) for a stop string, else `end_turn` (also after the loop guard).
