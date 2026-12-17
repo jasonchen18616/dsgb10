@@ -463,15 +463,12 @@ fn custom_tool_input_payload(input: &str) -> String {
     json!({"input": input}).to_string()
 }
 
-fn decode_custom_tool_input(arguments: &str) -> String {
-    match serde_json::from_str::<Value>(arguments) {
-        Ok(Value::Object(mut m)) => match m.remove("input") {
-            Some(Value::String(s)) => s,
-            Some(other) => other.to_string(),
-            None if m.len() == 1 => m.into_values().next().map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).unwrap_or_default(),
-            None => arguments.to_string(),
-        },
-        _ => arguments.to_string(),
+fn decode_custom_tool_input(arguments: &str, mut m: Map<String, Value>) -> String {
+    match m.remove("input") {
+        Some(Value::String(s)) => s,
+        Some(other) => other.to_string(),
+        None if m.len() == 1 => m.into_values().next().map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).unwrap_or_default(),
+        None => arguments.to_string(),
     }
 }
 
@@ -1075,14 +1072,16 @@ fn push_ev(out: &mut Vec<(String, Value)>, seq: &mut u64, ty: &str, mut data: Va
 }
 
 /// The output-item state machine used by both a full (non-streaming) response and the SSE wire.
-/// `delta` accepts the typed `Delta`s already parsed by the shared StreamParser; because a tool
-/// call is one complete Delta, its arguments delta event carries the complete argument string.
+/// Tool starts reserve one ID and index but do not enter outputs (and hence replay history)
+/// until the parser commits a complete invocation with the matching End.
 struct ResponsesState {
     ctx: ResponseContext,
     seq: u64,
     next_id: u64,
     outputs: Vec<Value>,
     open: Option<OpenItem>,
+    tool: Option<OpenTool>,
+    bad_tool: bool,
     terminal: Option<Value>,
     logprobs: Option<Value>,
 }
@@ -1092,9 +1091,42 @@ enum OpenItem {
     Message { index: usize, item_id: String, text: String },
 }
 
+struct OpenTool {
+    call_index: usize,
+    item: Value,
+    args: String,
+    custom_cursor: Option<usize>,
+}
+
+impl OpenTool {
+    // The shared DSML parser writes this exact prefix and escapes whole UTF-8 slices. Decode
+    // only the new slice, never the growing prefix. An alternate wrapper or split escape falls
+    // back to the completed object, resuming after any input already sent, not the JSON wrapper.
+    const INPUT_PREFIX: &'static str = "{\"input\": \"";
+
+    fn custom_piece(&mut self) -> Option<String> {
+        let cursor = self.custom_cursor?;
+        if self.args.len() <= cursor || !self.args.starts_with(Self::INPUT_PREFIX) {
+            return None;
+        }
+        self.custom_cursor = None;
+        let quoted = format!("\"{}\"", &self.args[cursor..]);
+        let mut strings = serde_json::Deserializer::from_str(&quoted).into_iter::<String>();
+        let piece = strings.next()?.ok()?;
+        // A real (unescaped) closing quote terminates input before our synthetic quote.
+        if strings.byte_offset() == quoted.len() {
+            self.custom_cursor = Some(self.args.len());
+        }
+        if let Value::String(sent) = &mut self.item["input"] {
+            sent.push_str(&piece);
+        }
+        Some(piece)
+    }
+}
+
 impl ResponsesState {
     fn new(ctx: ResponseContext) -> Self {
-        Self { ctx, seq: 0, next_id: 0, outputs: Vec::new(), open: None, terminal: None, logprobs: None }
+        Self { ctx, seq: 0, next_id: 0, outputs: Vec::new(), open: None, tool: None, bad_tool: false, terminal: None, logprobs: None }
     }
 
     fn new_id(&mut self, prefix: &str) -> String {
@@ -1225,74 +1257,118 @@ impl ResponsesState {
         }));
     }
 
-    fn tool_call(&mut self, name: &str, args: &str, out: &mut Vec<(String, Value)>) {
+    fn tool_start(&mut self, call_index: usize, name: &str, out: &mut Vec<(String, Value)>) {
         self.close_open(out);
-        let index = self.outputs.len();
         let (ns, name) = api_tool_name(self.ctx.encoding, name);
         let custom = self.ctx.custom_names.contains(name);
+        let item_id = self.new_id(if custom { "ctc" } else { "fc" });
+        let call_id = self.new_id("call");
+        let mut item = json!({"id": item_id, "status": "in_progress", "call_id": call_id, "name": name});
         if custom {
-            let item_id = self.new_id("ctc");
-            let call_id = self.new_id("call");
-            let payload = decode_custom_tool_input(args);
-            push_ev(out, &mut self.seq, "response.output_item.added", json!({
-                "output_index": index,
-                "item": {"id": item_id, "type": "custom_tool_call", "status": "in_progress",
-                         "call_id": call_id, "name": name, "input": ""}
-            }));
-            if !payload.is_empty() {
-                push_ev(out, &mut self.seq, "response.custom_tool_call_input.delta", json!({
-                    "item_id": item_id, "output_index": index, "delta": payload
-                }));
-            }
-            push_ev(out, &mut self.seq, "response.custom_tool_call_input.done", json!({
-                "item_id": item_id, "output_index": index, "input": payload
-            }));
-            let item = json!({"id": item_id, "type": "custom_tool_call", "status": "completed",
-                "call_id": call_id, "name": name, "input": payload});
-            push_ev(out, &mut self.seq, "response.output_item.done", json!({"output_index": index, "item": item}));
-            self.outputs.push(item);
+            item["type"] = json!("custom_tool_call");
+            item["input"] = json!("");
         } else {
-            let item_id = self.new_id("fc");
-            let call_id = self.new_id("call");
-            push_ev(out, &mut self.seq, "response.output_item.added", json!({
-                "output_index": index,
-                "item": {"id": item_id, "type": "function_call", "status": "in_progress",
-                         "call_id": call_id, "name": name, "arguments": ""}
-            }));
-            if !args.is_empty() {
-                push_ev(out, &mut self.seq, "response.function_call_arguments.delta", json!({
-                    "item_id": item_id, "output_index": index, "delta": args
-                }));
-            }
-            push_ev(out, &mut self.seq, "response.function_call_arguments.done", json!({
-                "item_id": item_id, "output_index": index, "name": name, "arguments": args
-            }));
-            let mut item = json!({"id": item_id, "type": "function_call", "status": "completed",
-                "call_id": call_id, "name": name, "arguments": args});
+            item["type"] = json!("function_call");
+            item["arguments"] = json!("");
             if let Some(ns) = ns {
                 item["namespace"] = json!(ns);
             }
-            push_ev(out, &mut self.seq, "response.output_item.done", json!({"output_index": index, "item": item}));
-            self.outputs.push(item);
+        }
+        push_ev(out, &mut self.seq, "response.output_item.added", json!({"output_index": self.outputs.len(), "item": item}));
+        self.tool = Some(OpenTool { call_index, item, args: String::new(), custom_cursor: custom.then_some(OpenTool::INPUT_PREFIX.len()) });
+    }
+
+    fn tool_args(&mut self, i: usize, frag: String, out: &mut Vec<(String, Value)>) {
+        let Some(tool) = self.tool.as_mut().filter(|t| t.call_index == i) else {
+            self.bad_tool = true;
+            return;
+        };
+        tool.args.push_str(&frag);
+        let (ty, delta) = if tool.item.get("input").is_some() {
+            let Some(piece) = tool.custom_piece() else { return };
+            ("response.custom_tool_call_input.delta", piece)
+        } else {
+            ("response.function_call_arguments.delta", frag)
+        };
+        if !delta.is_empty() {
+            push_ev(out, &mut self.seq, ty, json!({
+                "item_id": tool.item["id"], "output_index": self.outputs.len(), "delta": delta
+            }));
         }
     }
 
+    fn tool_end(&mut self, i: usize, out: &mut Vec<(String, Value)>) {
+        let Some(OpenTool { mut item, args, .. }) = self.tool.take().filter(|t| t.call_index == i) else {
+            self.bad_tool = true;
+            return;
+        };
+        let Ok(Value::Object(params)) = serde_json::from_str::<Value>(&args) else {
+            self.bad_tool = true;
+            return;
+        };
+        let index = self.outputs.len();
+        if let Some(sent) = item.get("input").and_then(Value::as_str) {
+            let payload = decode_custom_tool_input(&args, params);
+            let Some(mut tail) = payload.strip_prefix(sent) else {
+                self.bad_tool = true;
+                return;
+            };
+            // Only a noncanonical or fragmented custom wrapper may need buffered replay.
+            while !tail.is_empty() {
+                let mut n = tail.len().min(1024);
+                while !tail.is_char_boundary(n) { n -= 1; }
+                push_ev(out, &mut self.seq, "response.custom_tool_call_input.delta", json!({
+                    "item_id": item["id"], "output_index": index, "delta": &tail[..n]
+                }));
+                tail = &tail[n..];
+            }
+            push_ev(out, &mut self.seq, "response.custom_tool_call_input.done", json!({
+                "item_id": item["id"], "output_index": index, "input": payload
+            }));
+            item["input"] = Value::String(payload);
+        } else {
+            push_ev(out, &mut self.seq, "response.function_call_arguments.done", json!({
+                "item_id": item["id"], "output_index": index, "name": item["name"], "arguments": args
+            }));
+            item["arguments"] = Value::String(args);
+        }
+        item["status"] = json!("completed");
+        push_ev(out, &mut self.seq, "response.output_item.done", json!({"output_index": index, "item": item}));
+        self.outputs.push(item);
+    }
+
     fn delta(&mut self, d: Delta, out: &mut Vec<(String, Value)>) {
+        if self.bad_tool || self.terminal.is_some() { return; }
+        if self.tool.is_some() && !matches!(&d, Delta::ToolCallArgs(..) | Delta::ToolCallEnd(_)) {
+            self.bad_tool = true;
+            return;
+        }
         match d {
             Delta::Reasoning(s) => self.reasoning_delta(s, out),
             Delta::Content(s) => self.content_delta(s, out),
-            Delta::ToolCall(_, name, args) => self.tool_call(&name, &args, out),
+            Delta::ToolCallStart(i, name) => self.tool_start(i, &name, out),
+            Delta::ToolCallArgs(i, frag) => self.tool_args(i, frag, out),
+            Delta::ToolCallEnd(i) => self.tool_end(i, out),
+            Delta::ToolCall(i, name, args) => {
+                self.tool_start(i, &name, out);
+                self.tool_args(i, args, out);
+                self.tool_end(i, out);
+            }
         }
     }
 
     fn finish(&mut self, end: &End, out: &mut Vec<(String, Value)>) -> Value {
         self.close_open(out);
-        let status = match end.finish {
-            Finish::Length => "incomplete",
-            _ => "completed",
+        let pending = self.tool.take().is_some();
+        let (status, error) = if self.bad_tool || (pending && end.finish != Finish::Length) {
+            ("failed", json!({"code":"server_error", "message":"Invalid or incomplete tool invocation"}))
+        } else if end.finish == Finish::Length {
+            ("incomplete", Value::Null)
+        } else {
+            ("completed", Value::Null)
         };
         let incomplete = if status == "incomplete" { json!({"reason": "max_output_tokens"}) } else { Value::Null };
-        let response = response_json(&self.ctx, status, self.outputs.clone(), Some(usage_json(&end.usage)), Value::Null, incomplete);
+        let response = response_json(&self.ctx, status, self.outputs.clone(), Some(usage_json(&end.usage)), error, incomplete);
         push_ev(out, &mut self.seq, &format!("response.{status}"), json!({"response": response}));
         self.terminal = Some(response.clone());
         response
@@ -1300,6 +1376,7 @@ impl ResponsesState {
 
     fn fail(&mut self, e: &ApiError, out: &mut Vec<(String, Value)>) -> Value {
         self.open = None;
+        self.tool = None;
         let response = response_json(
             &self.ctx,
             "failed",
@@ -1783,6 +1860,129 @@ mod tests {
             history.append(vec![Value::from(n)], HistoryImages::default());
         }
         assert!(history.replay().0.eq((0..10_000).map(Value::from)));
+    }
+
+    fn tool_state() -> ResponsesState {
+        ResponsesState::new(ResponseContext {
+            id: "resp_tools".into(), created_at: 1, model: "m".into(), request: req(),
+            store: true, background: true, custom_names: HashSet::from(["patch".into()]),
+            wants_summary: false, include_encrypted: false, encoding: Encoding::V41_1017, item_seed: "seed".into(),
+        })
+    }
+
+    fn tool_end(finish: Finish) -> End {
+        End { finish, usage: crate::server::Usage { prompt: 9, cached: 3, completion: 4, reasoning: 1 }, stop_sequence: None }
+    }
+
+    #[test]
+    fn dsml_streams_function_and_custom_before_end_and_replays_queued_history() {
+        use crate::encoding::{render_tool_calls, ControlMarker, StreamParser, ThinkingMode, DSML, EOS};
+        let store = ResponseStore::new();
+        let mut st = tool_state();
+        let input = Parsed::from_request(&store, &mut req()).unwrap();
+        store.insert(&st.ctx.initial("queued"), input.history, None);
+        assert!(store.begin("resp_tools"));
+        let payload = "前🙂\"\\\n\u{0001}尾";
+        let calls = render_tool_calls(&[
+            (json!("fs::write"), json!({"file":"名字", "n":3})),
+            (json!("patch"), json!({"input":payload})),
+        ]);
+        let text = format!("go{calls}{EOS}");
+        let mut p = StreamParser::with_tools_streaming(ThinkingMode::Chat, true, true);
+        let mut ev = Vec::new();
+        st.start(&mut ev);
+        let mut deltas = Vec::new();
+        for (i, ch) in text.char_indices() {
+            let s = &text[i..];
+            let markers: &[(usize, ControlMarker)] = if s.starts_with(DSML) { &[(0, ControlMarker::Dsml)] }
+                else if s.starts_with(EOS) { &[(0, ControlMarker::Eos)] } else { &[] };
+            p.push_marked(&s[..ch.len_utf8()], markers, &mut deltas);
+            for d in deltas.drain(..) { st.delta(d, &mut ev); }
+            if ch == '名' || ch == '前' {
+                assert_eq!(ev.last().unwrap().1["delta"], json!(ch.to_string()));
+                assert_eq!(p.tool_calls_seen(), if ch == '名' { 0 } else { 1 });
+                assert_eq!(store.history("resp_tools").unwrap().replay().0.count(), 1);
+            }
+        }
+        p.finish(&mut deltas);
+        assert!(p.saw_eos && deltas.is_empty() && !p.tool_call_incomplete());
+        let result = st.finish(&tool_end(Finish::ToolCalls), &mut ev);
+        assert_eq!(result["status"], "completed");
+        assert_eq!(result["usage"]["total_tokens"], 13);
+        assert_eq!(result["output"][1]["namespace"], "fs");
+        assert_eq!(result["output"][2]["input"], payload);
+        for (index, kind, field) in [(1usize,"function_call_arguments","arguments"), (2,"custom_tool_call_input","input")] {
+            let item = &result["output"][index];
+            let events: Vec<_> = ev.iter().filter(|(_, v)| v["output_index"] == json!(index)).collect();
+            let added = &events[0].1["item"];
+            assert_eq!(added["status"], "in_progress");
+            assert_eq!(added["id"], item["id"]);
+            assert_eq!(added["call_id"], item["call_id"]);
+            let mut joined = String::new();
+            assert!(events.len() > 4);
+            for (ty, data) in &events[1..events.len() - 2] {
+                assert_eq!(ty, &format!("response.{kind}.delta"));
+                assert_eq!(data["item_id"], item["id"]);
+                joined.push_str(data["delta"].as_str().unwrap());
+            }
+            let done = events[events.len() - 2];
+            assert_eq!(done.0, format!("response.{kind}.done"));
+            assert_eq!(done.1[field], joined);
+            assert_eq!(item[field], joined);
+            assert_eq!(events.last().unwrap().1["item"], *item);
+        }
+        for (i, (_, v)) in ev.iter().enumerate() { assert_eq!(v["sequence_number"], json!(i)); }
+        assert!(store.complete("resp_tools", result.clone(), None));
+        assert!(!store.complete("resp_tools", result.clone(), None));
+        let mut next = json!({"previous_response_id":"resp_tools", "input":[
+            {"type":"function_call_output", "call_id":result["output"][1]["call_id"], "output":"ok"},
+            {"type":"custom_tool_call_output", "call_id":result["output"][2]["call_id"], "output":"ok"}
+        ]});
+        let next = Parsed::from_request(&store, &mut next).unwrap();
+        let replay = &next.chat["messages"][1]["tool_calls"];
+        assert_eq!(replay.as_array().unwrap().len(), 2);
+        assert_eq!(replay[0]["id"], result["output"][1]["call_id"]);
+        assert_eq!(replay[0]["function"]["arguments"], result["output"][1]["arguments"]);
+        assert_eq!(replay[1]["function"]["arguments"], custom_tool_input_payload(payload));
+    }
+
+    #[test]
+    fn split_custom_escape_falls_back_without_duplicate_prefix() {
+        let mut st = tool_state();
+        let mut ev = Vec::new();
+        st.delta(Delta::ToolCallStart(0, "patch".into()), &mut ev);
+        let tail = "色".repeat(1000);
+        for frag in ["{\"input\": \"first", "\\uD83", "D\\uDE00", &tail, "\"}"] {
+            st.delta(Delta::ToolCallArgs(0, frag.into()), &mut ev);
+        }
+        assert_eq!(ev[1].1["delta"], "first");
+        st.delta(Delta::ToolCallEnd(0), &mut ev);
+        let pieces: Vec<_> = ev.iter().filter_map(|(_, v)| v["delta"].as_str()).collect();
+        assert!(pieces.len() >= 4);
+        assert_eq!(pieces.concat(), format!("first😀{tail}"));
+        assert_eq!(st.outputs[0]["input"], pieces.concat());
+    }
+
+    #[test]
+    fn incomplete_calls_never_commit_to_output_or_history() {
+        for (name, terminate, failure) in [("patch", false, false), ("write", true, false), ("patch", false, true)] {
+            let mut st = tool_state();
+            let mut ev = Vec::new();
+            st.delta(Delta::ToolCall(0, "good".into(), "{}".into()), &mut ev);
+            ev.clear();
+            st.delta(Delta::ToolCallStart(1, name.into()), &mut ev);
+            st.delta(Delta::ToolCallArgs(1, "{\"input\": \"partial".into()), &mut ev);
+            if terminate { st.delta(Delta::ToolCallEnd(1), &mut ev); }
+            let r = if failure { st.fail(&bad("engine error"), &mut ev) }
+                else { st.finish(&tool_end(Finish::Length), &mut ev) };
+            assert_eq!(r["status"], if failure || terminate { "failed" } else { "incomplete" });
+            assert!(!ev.iter().any(|(ty, _)| ty.ends_with(".done") || ty == "response.completed"));
+            assert_eq!(r["output"].as_array().unwrap().len(), 1);
+            let store = ResponseStore::new();
+            assert!(store.complete("resp_tools", r, Some(History::default())));
+            let history = store.history("resp_tools").unwrap();
+            assert_eq!(history.replay().0.collect::<Vec<_>>(), st.outputs);
+        }
     }
 
     #[test]

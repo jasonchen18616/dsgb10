@@ -36,6 +36,7 @@ fn usage() -> ! {
                                 conversations' text), so that the engine's kept sessions are found again
       --table-days N            sessions unused for longer are not kept: 7
       --vision-addr HOST:PORT   legacy video decoder; native images use the rank-0 encoder
+                                (set DSGB10_VISION_WEIGHTS to the vision manifest on the engine)
       --max-body-mb N           the largest request body taken, in MiB: 64; a larger one is answered
                                 413. Raise it for requests that carry many large images or video
                                 inline; a body costs several times its size in memory while its
@@ -194,6 +195,10 @@ fn serve(args: &[String]) {
                 let _ = stop.wait_for(|s| *s).await;
             };
             // with the peer's address: the Anthropic route keeps a client's remembered tool calls to it
+            use axum::serve::ListenerExt;
+            let l = l.tap_io(|socket| {
+                let _ = socket.set_nodelay(true);
+            });
             let service = routes.clone().into_make_service_with_connect_info::<std::net::SocketAddr>();
             servers.spawn(std::future::IntoFuture::into_future(axum::serve(l, service).with_graceful_shutdown(shutdown)));
         }
@@ -499,6 +504,7 @@ fn enccheck(args: &[String]) {
                             Delta::Reasoning(s) => r.push_str(&s),
                             Delta::Content(s) => ct.push_str(&s),
                             Delta::ToolCall(_, n, a) => calls.push((n, a)),
+                            Delta::ToolCallStart(_, _) | Delta::ToolCallArgs(_, _) | Delta::ToolCallEnd(_) => {}
                         }
                     }
                     if r != m.reasoning_content || ct != m.content || calls != m.tool_calls {

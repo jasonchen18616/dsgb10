@@ -476,11 +476,13 @@ pub(crate) struct Out {
     calls: usize,
     /// the tool calls written since `take_calls` was last asked: (id, name, the model's arguments)
     written: Vec<(String, String, String)>,
+    /// incrementally streamed tool_use block currently open: (block_index, id, name, args_buf)
+    open_tool: Option<(usize, String, String, String)>,
 }
 
 impl Out {
     pub(crate) fn new(hex: &str, model: String) -> Self {
-        Out { id: format!("msg_{hex}"), model, blocks: Vec::new(), open: None, calls: 0, written: Vec::new() }
+        Out { id: format!("msg_{hex}"), model, blocks: Vec::new(), open: None, calls: 0, written: Vec::new(), open_tool: None }
     }
 
     /// The opaque signature of a thinking block. Nothing checks it: clients only keep it and send it
@@ -523,21 +525,54 @@ impl Out {
 
     pub(crate) fn delta(&mut self, d: Delta) -> Vec<Value> {
         let mut ev = Vec::new();
+        // A streamed tool is provisional until its matching End; no generic block close
+        // (including a text fallback) may turn the empty start placeholder into a real call.
+        if self.open_tool.is_some() && !matches!(&d, Delta::ToolCallArgs(i, _) | Delta::ToolCallEnd(i) if *i == self.calls) {
+            return ev;
+        }
         match d {
             Delta::Reasoning(s) | Delta::Content(s) if s.is_empty() => {}
             Delta::Reasoning(s) => {
                 self.open(Kind::Thinking, &mut ev);
                 let index = self.blocks.len() - 1;
-                let b = &mut self.blocks[index]["thinking"];
-                *b = json!(format!("{}{s}", b.as_str().unwrap_or("")));
+                if let Value::String(dst) = &mut self.blocks[index]["thinking"] {
+                    dst.push_str(&s);
+                }
                 ev.push(json!({"type": "content_block_delta", "index": index, "delta": {"type": "thinking_delta", "thinking": s}}));
             }
             Delta::Content(s) => {
                 self.open(Kind::Text, &mut ev);
                 let index = self.blocks.len() - 1;
-                let b = &mut self.blocks[index]["text"];
-                *b = json!(format!("{}{s}", b.as_str().unwrap_or("")));
+                if let Value::String(dst) = &mut self.blocks[index]["text"] {
+                    dst.push_str(&s);
+                }
                 ev.push(json!({"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": s}}));
+            }
+            Delta::ToolCallStart(i, name) => {
+                if i != self.calls { return ev; }
+                self.close(&mut ev);
+                let id = format!("toolu_{}_{}", &self.id[4..], self.calls);
+                let index = self.blocks.len();
+                ev.push(json!({"type": "content_block_start", "index": index, "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}}));
+                self.open_tool = Some((index, id, name, String::new()));
+            }
+            Delta::ToolCallArgs(_, frag) => {
+                if let Some((index, _, _, ref mut buf)) = self.open_tool {
+                    buf.push_str(&frag);
+                    ev.push(json!({"type": "content_block_delta", "index": index, "delta": {"type": "input_json_delta", "partial_json": frag}}));
+                }
+            }
+            Delta::ToolCallEnd(_) => {
+                if let Some((index, id, name, args)) = self.open_tool.take() {
+                    if let Ok(input @ Value::Object(_)) = serde_json::from_str::<Value>(&args) {
+                        self.blocks.push(json!({"type": "tool_use", "id": id, "name": name, "input": input}));
+                        self.written.push((id, name, args));
+                        self.calls += 1;
+                        ev.push(json!({"type": "content_block_stop", "index": index}));
+                    } else {
+                        self.open_tool = Some((index, id, name, args));
+                    }
+                }
             }
             Delta::ToolCall(_, name, args) => {
                 match serde_json::from_str::<Value>(&args) {
@@ -559,8 +594,9 @@ impl Out {
                         self.open(Kind::Text, &mut ev);
                         let index = self.blocks.len() - 1;
                         let fallback = format!("[malformed tool call {name}: {args}]");
-                        let b = &mut self.blocks[index]["text"];
-                        *b = json!(format!("{}{fallback}", b.as_str().unwrap_or("")));
+                        if let Value::String(dst) = &mut self.blocks[index]["text"] {
+                            dst.push_str(&fallback);
+                        }
                         ev.push(json!({"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": fallback}}));
                     }
                 }
@@ -585,6 +621,9 @@ impl Out {
     }
 
     pub(crate) fn finish(&mut self, end: &End) -> Vec<Value> {
+        if self.open_tool.is_some() {
+            return vec![json!({"type": "error", "error": {"type": "api_error", "message": "Incomplete tool invocation"}})];
+        }
         let mut ev = Vec::new();
         self.conclude(&mut ev);
         ev.push(json!({"type": "message_delta", "delta": {"stop_reason": stop_reason(end), "stop_sequence": end.stop_sequence}, "usage": usage(end)}));
@@ -1134,6 +1173,34 @@ mod tests {
         assert_eq!(msg["content"][1], json!({"type": "text", "text": "Hello there"}));
         assert_eq!(msg["content"][2]["input"], json!({"command": "ls"}));
         assert_eq!(msg["content"].as_array().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn incremental_tools_commit_at_end_only() {
+        let mut out = Out::new("abc", "m".into());
+        out.delta(Delta::Content("Hi".into()));
+        let ev = out.delta(Delta::ToolCallStart(0, "Edit".into()));
+        assert_eq!(ev[0]["type"], "content_block_stop");
+        assert_eq!(ev[1]["index"], 1);
+        assert_eq!(ev[1]["content_block"]["id"], "toolu_abc_0");
+        for frag in ["{\"s\": \"", "hi🙂", "\"}"] {
+            let ev = out.delta(Delta::ToolCallArgs(0, frag.into()));
+            assert_eq!(ev[0]["index"], 1);
+            assert_eq!(ev[0]["delta"]["partial_json"], frag);
+            assert!(out.take_calls().is_empty());
+        }
+        let ev = out.delta(Delta::ToolCallEnd(0));
+        assert_eq!(ev, [json!({"type":"content_block_stop", "index":1})]);
+        assert_eq!(out.take_calls(), [("toolu_abc_0".to_string(), "Edit".to_string(), "{\"s\": \"hi🙂\"}".to_string())]);
+        assert_eq!(out.blocks[1]["input"]["s"], "hi🙂");
+        out.delta(Delta::ToolCallStart(1, "Edit".into()));
+        out.delta(Delta::ToolCallArgs(1, "{".into()));
+        assert!(out.delta(Delta::ToolCallEnd(1)).is_empty());
+        let ev = out.finish(&end(Finish::Length, None));
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0]["type"], "error");
+        assert_eq!(out.blocks.len(), 2);
+        assert!(out.take_calls().is_empty());
     }
 
     #[test]

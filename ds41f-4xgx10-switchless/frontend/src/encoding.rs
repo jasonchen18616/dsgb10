@@ -1271,6 +1271,22 @@ pub fn parse_message_from_completion_text(text: &str, mode: ThinkingMode, enc: E
 
 // ------------------------------------------------------------------ streaming parser
 
+/// Escape a string slice as JSON string contents (without outer quotes).
+fn json_escape_inner(s: &str) -> String {
+    let j = to_json(&Value::String(s.to_string()));
+    j[1..j.len() - 1].to_string()
+}
+
+/// Header up to the first `">`. Never search across a malformed parameter for the next header.
+fn match_param_header(s: &str) -> Option<(&str, bool)> {
+    let (name, flag) = s.strip_prefix(" name=\"")?.rsplit_once("\" string=\"")?;
+    match flag {
+        "true" => Some((name, true)),
+        "false" => Some((name, false)),
+        _ => None,
+    }
+}
+
 /// What the model has said so far, split the way the API reports it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Delta {
@@ -1278,6 +1294,10 @@ pub enum Delta {
     Content(String),
     /// A complete tool call: (index, name, arguments JSON).
     ToolCall(usize, String, String),
+    /// Incremental tool-call streaming (enabled on live SSE streams):
+    ToolCallStart(usize, String),
+    ToolCallArgs(usize, String),
+    ToolCallEnd(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1286,14 +1306,24 @@ enum Phase {
     Content,
     /// Inside the tool-call block, in the state parse_tool_calls would be in.
     ExpectCall,
+    CloseCall,
     Name,
     Param,
+    StringValue,
+    JsonValue,
     AfterParam,
     /// After the block: only EOS may follow.
     AfterCalls,
     /// Malformed tool calls: everything else is plain content.
     Raw,
     Done,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum ToolBlock {
+    Idle,
+    Pending,
+    Malformed,
 }
 
 const CALLS_END: &str = "</｜DSML｜ calls>";
@@ -1314,8 +1344,8 @@ pub enum ControlMarker {
 /// Incremental version of parse_message_from_completion_text for streamed output. Feed decoded text
 /// as it arrives: reasoning and content come out as soon as they cannot be the start of a marker,
 /// each tool call once its invoke block has parsed (with the same rules as parse_tool_calls).
-/// Where the reference parser would raise on malformed tool calls, the rest of the output is passed
-/// on as plain content instead.
+/// The reference parser falls back to text on malformed calls. Live parsers instead report a
+/// terminal error: a streamed prefix cannot be retracted or safely reinterpreted as content.
 pub struct StreamParser {
     phase: Phase,
     /// Text not yet consumed. In the tool-call phases it starts at the current invoke (or at the `>`
@@ -1331,6 +1361,11 @@ pub struct StreamParser {
     /// When true, structural markers (</think>, EOS, ｜DSML｜) only match at byte offsets that
     /// originated from their actual special-token IDs (ordinary BPE spellings remain content).
     provenance: bool,
+    /// When true, stream tool-call headers and string parameter values incrementally as they decode.
+    stream_tools: bool,
+    block: ToolBlock,
+    call_open: bool,
+    seen_params: std::collections::HashSet<String>,
     auth_think_end: Vec<usize>,
     auth_eos: Vec<usize>,
     auth_dsml: Vec<usize>,
@@ -1344,16 +1379,21 @@ impl StreamParser {
 
     /// `tools = false`: DSML in the output is plain content (the request offered no tools).
     pub fn with_tools(mode: ThinkingMode, tools: bool) -> Self {
-        Self::build(mode, tools, false)
+        Self::build(mode, tools, false, false)
     }
 
     /// Live HTTP streaming parser: requires authenticated special-token provenance for structural
     /// delimiters (`</think>`, EOS, `｜DSML｜`).
     pub fn with_tools_provenance(mode: ThinkingMode, tools: bool) -> Self {
-        Self::build(mode, tools, true)
+        Self::build(mode, tools, true, false)
     }
 
-    fn build(mode: ThinkingMode, tools: bool, provenance: bool) -> Self {
+    /// Live HTTP SSE parser with incremental DSML tool-call argument streaming.
+    pub fn with_tools_streaming(mode: ThinkingMode, tools: bool, stream_tools: bool) -> Self {
+        Self::build(mode, tools, true, stream_tools)
+    }
+
+    fn build(mode: ThinkingMode, tools: bool, provenance: bool, stream_tools: bool) -> Self {
         StreamParser {
             tools,
             phase: if mode == ThinkingMode::Thinking {
@@ -1370,6 +1410,10 @@ impl StreamParser {
             name: String::new(),
             args: Vec::new(),
             provenance,
+            stream_tools,
+            block: ToolBlock::Idle,
+            call_open: false,
+            seen_params: Default::default(),
             auth_think_end: Vec::new(),
             auth_eos: Vec::new(),
             auth_dsml: Vec::new(),
@@ -1379,6 +1423,17 @@ impl StreamParser {
 
     pub fn tool_calls_seen(&self) -> usize {
         self.calls
+    }
+
+    /// Both live modes must discard uncommitted blocks, even between invocations or when
+    /// interrupted before the first ToolCallStart. Only the authenticated block end commits.
+    pub fn tool_call_incomplete(&self) -> bool {
+        self.block != ToolBlock::Idle
+    }
+
+    /// Unlike an interrupted but still valid prefix, this cannot be fixed by more tokens.
+    pub fn tool_call_malformed(&self) -> bool {
+        self.block == ToolBlock::Malformed
     }
 
     pub fn push(&mut self, text: &str, out: &mut Vec<Delta>) {
@@ -1415,8 +1470,9 @@ impl StreamParser {
             Phase::Content | Phase::Raw if !rest.is_empty() => out.push(Delta::Content(rest)),
             // Cut off right after a complete call (or the block marker): parse_tool_calls accepts that.
             Phase::ExpectCall if self.pos >= rest.len() => {}
-            Phase::ExpectCall | Phase::Name | Phase::Param | Phase::AfterParam => {
-                // Cut off inside the block (max_tokens or a stop): show the unfinished call as text.
+            // Never close a partial live call or replay its DSML as assistant content.
+            _ if self.tool_call_incomplete() => {}
+            Phase::ExpectCall | Phase::CloseCall | Phase::Name | Phase::Param | Phase::AfterParam => {
                 let raw = self.unparsed(&rest);
                 if !raw.trim().is_empty() && !CALLS_END.starts_with(raw.trim_start_matches(['>', '\n'])) {
                     out.push(Delta::Content(raw));
@@ -1443,6 +1499,51 @@ impl StreamParser {
             let max = m.len().saturating_sub(1).min(s.len());
             for k in (1..=max).rev() {
                 if s.is_char_boundary(s.len() - k) && m.starts_with(&s[s.len() - k..]) {
+                    best = best.max(k);
+                    break;
+                }
+            }
+        }
+        best
+    }
+
+    fn auth_holdback_on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("DSGB10_SSE_AUTH_HOLDBACK")
+                .map(|v| v != "0" && v != "false")
+                .unwrap_or(true)
+        })
+    }
+
+    /// Provenance-aware holdback: rejects proper-prefix suffixes that cannot begin an authenticated marker.
+    fn holdback_checked(&self, markers: &[&str]) -> usize {
+        if !self.provenance || !Self::auth_holdback_on() {
+            return Self::holdback(&self.buf, markers);
+        }
+        let s = &self.buf;
+        let mut best = 0;
+        for m in markers {
+            let max = m.len().saturating_sub(1).min(s.len());
+            for k in (1..=max).rev() {
+                let start = s.len() - k;
+                if !s.is_char_boundary(start) || !m.starts_with(&s[start..]) {
+                    continue;
+                }
+                let ok = if *m == EOS {
+                    self.auth_eos.binary_search(&start).is_ok()
+                } else if *m == THINK_END {
+                    self.auth_think_end.binary_search(&start).is_ok()
+                } else if let Some(dsml_rel) = m.find(DSML) {
+                    if k <= dsml_rel {
+                        true // DSML offset has not arrived yet (e.g. "\n\n<")
+                    } else {
+                        self.auth_dsml.binary_search(&(start + dsml_rel)).is_ok()
+                    }
+                } else {
+                    true
+                };
+                if ok {
                     best = best.max(k);
                     break;
                 }
@@ -1538,10 +1639,42 @@ impl StreamParser {
         if gap.as_bytes()[..n] != b">\n"[..n] {
             return false;
         }
-        n < 2 || stops.iter().any(|s| s.starts_with(&gap[2..]) || gap[2..].starts_with(s))
+        // A complete authenticated tag would already have matched in find_stop.
+        n < 2 || stops.iter().any(|s| gap.len() - 2 < s.len() && s.starts_with(&gap[2..]))
+    }
+
+    /// Avoid accepting a later valid delimiter in place of a missing one. Ordinary BPE spellings
+    /// in string values are data, not structural markers.
+    fn stray_control(&self, end: usize) -> bool {
+        if !self.provenance {
+            let s = &self.buf[self.pos..end];
+            return s.contains(DSML) || s.contains(EOS);
+        }
+        [&self.auth_dsml, &self.auth_eos].iter().any(|v| {
+            v.get(v.partition_point(|&off| off < self.pos)).is_some_and(|&off| off < end)
+        })
+    }
+
+    /// A name, header or value can still be incomplete, but an authenticated control
+    /// outside a possible delimiter already proves a missing or wrong closing tag.
+    fn field_stop(&mut self, stops: &[&'static str], out: &mut Vec<Delta>) -> Option<(usize, &'static str)> {
+        let found = self.find_stop(stops);
+        if found.is_none() && self.provenance && self.stray_control(self.buf.len()) {
+            let end = self.buf.len() - self.holdback_checked(stops);
+            if self.stray_control(end) {
+                self.fail(out);
+            }
+        }
+        found
     }
 
     fn fail(&mut self, out: &mut Vec<Delta>) {
+        if self.tool_call_incomplete() {
+            self.block = ToolBlock::Malformed;
+            self.phase = Phase::Done;
+            self.buf.clear();
+            return;
+        }
         let raw = self.unparsed(&self.buf);
         self.buf.clear();
         self.pos = 0;
@@ -1558,6 +1691,21 @@ impl StreamParser {
         out.push(Delta::ToolCall(self.calls, std::mem::take(&mut self.name), args));
         self.args.clear();
         self.calls += 1;
+    }
+
+    fn after_invoke(&mut self, end: usize, out: &mut Vec<Delta>) {
+        if self.provenance || self.stream_tools {
+            // CALL_END stops before the '>'. Keep even a non-streamed live call provisional
+            // until its closing gap and next authenticated tag have actually arrived.
+            self.pos = end;
+            self.scan = end;
+            self.phase = Phase::CloseCall;
+        } else {
+            // Preserve the reference parser's acceptance of inputs cut off right at CALL_END.
+            self.emit_call(out);
+            self.consume(end);
+            self.phase = Phase::ExpectCall;
+        }
     }
 
     fn advance(&mut self, out: &mut Vec<Delta>, at_end: bool) {
@@ -1586,7 +1734,7 @@ impl StreamParser {
                         self.phase = if self.tools { Phase::Content } else { Phase::Raw };
                         continue;
                     }
-                    let keep = if at_end { 0 } else { Self::holdback(&self.buf, &[THINK_END, EOS]) };
+                    let keep = if at_end { 0 } else { self.holdback_checked(&[THINK_END, EOS]) };
                     let n = self.buf.len() - keep;
                     if n > 0 {
                         out.push(Delta::Reasoning(self.buf[..n].to_string()));
@@ -1614,11 +1762,14 @@ impl StreamParser {
                             out.push(Delta::Content(self.buf[..t].to_string()));
                         }
                         self.consume(t + TC_START.len());
+                        if self.provenance || self.stream_tools {
+                            self.block = ToolBlock::Pending;
+                        }
                         self.phase = Phase::ExpectCall;
                         continue;
                     }
                     let markers: &[&str] = if self.phase == Phase::Content { &[EOS, TC_START] } else { &[EOS] };
-                    let keep = if at_end { 0 } else { Self::holdback(&self.buf, markers) };
+                    let keep = if at_end { 0 } else { self.holdback_checked(markers) };
                     let n = self.buf.len() - keep;
                     if n > 0 {
                         out.push(Delta::Content(self.buf[..n].to_string()));
@@ -1626,7 +1777,7 @@ impl StreamParser {
                     }
                     return;
                 }
-                Phase::ExpectCall => {
+                Phase::ExpectCall | Phase::CloseCall => {
                     let stops = [CALL_START, CALLS_END];
                     match self.find_stop(&stops) {
                         Some((p, s)) => {
@@ -1634,12 +1785,24 @@ impl StreamParser {
                                 self.fail(out);
                                 continue;
                             }
+                            if self.call_open {
+                                out.push(Delta::ToolCallArgs(self.calls, "}".into()));
+                                out.push(Delta::ToolCallEnd(self.calls));
+                                self.call_open = false;
+                                self.seen_params.clear();
+                                self.calls += 1;
+                            } else if self.phase == Phase::CloseCall {
+                                self.emit_call(out);
+                            }
                             if s == CALLS_END {
+                                self.block = ToolBlock::Idle;
                                 self.consume(p + s.len());
                                 self.phase = Phase::AfterCalls;
                             } else {
-                                // keep the invoke text in the buffer until the call is complete
-                                self.pos = p + s.len();
+                                // Keep only the current invoke in the buffer for the fallback.
+                                let next = p + s.len() - self.pos;
+                                if self.pos != 0 { self.consume(self.pos); }
+                                self.pos = next;
                                 self.scan = self.pos;
                                 self.phase = Phase::Name;
                             }
@@ -1653,42 +1816,112 @@ impl StreamParser {
                         }
                     }
                 }
-                Phase::Name => match self.find_stop(&[PARAM_START, CALL_END]) {
+                Phase::Name => match self.field_stop(&[PARAM_START, CALL_END], out) {
                     Some((p, s)) => {
                         let Some(name) = match_tool_name(&self.buf[self.pos..p]) else {
                             self.fail(out);
                             continue;
                         };
-                        self.name = name;
+                        if (self.provenance || self.stream_tools) && (name.trim().is_empty() || self.stray_control(p)) {
+                            self.fail(out);
+                            continue;
+                        }
+                        if self.stream_tools {
+                            out.push(Delta::ToolCallStart(self.calls, name));
+                            out.push(Delta::ToolCallArgs(self.calls, "{".into()));
+                            self.call_open = true;
+                        } else {
+                            self.name = name;
+                        }
                         if s == PARAM_START {
                             self.pos = p + s.len();
                             self.scan = self.pos;
                             self.phase = Phase::Param;
                         } else {
-                            self.emit_call(out);
-                            self.consume(p + s.len());
-                            self.phase = Phase::ExpectCall;
+                            self.after_invoke(p + s.len(), out);
                         }
                     }
                     None => return,
                 },
-                Phase::Param => match self.find_stop(&[PARAM_END]) {
-                    Some((p, s)) => {
-                        let Some((pname, flag, value)) = match_param(&self.buf[self.pos..p]) else {
-                            self.fail(out);
-                            continue;
-                        };
-                        if self.args.iter().any(|(k, _, _)| *k == pname) {
-                            self.fail(out);
-                            continue;
-                        }
-                        self.args.push((pname, value, flag));
-                        self.pos = p + s.len();
-                        self.scan = self.pos;
-                        self.phase = Phase::AfterParam;
+                Phase::Param if self.call_open => {
+                    let Some((p, s)) = self.field_stop(&["\">", PARAM_END, EOS], out) else { return };
+                    let Some((key, string)) = match_param_header(&self.buf[self.pos..p]) else {
+                        self.fail(out);
+                        return;
+                    };
+                    let sep = if self.seen_params.is_empty() { "" } else { ", " };
+                    if s != "\">" || self.stray_control(p) || !self.seen_params.insert(key.to_string()) {
+                        self.fail(out);
+                        return;
                     }
-                    None => return,
-                },
+                    let quote = if string { "\"" } else { "" };
+                    out.push(Delta::ToolCallArgs(self.calls, format!("{sep}{}: {quote}", to_json(&Value::String(key.into())))));
+                    self.pos = p + s.len();
+                    self.scan = self.pos;
+                    self.phase = if string { Phase::StringValue } else { Phase::JsonValue };
+                }
+                Phase::StringValue | Phase::JsonValue => {
+                    let Some((p, s)) = self.field_stop(&[PARAM_END, EOS], out) else {
+                        if self.phase == Phase::StringValue {
+                            // Only retain a possible delimiter, not a constant delay for short
+                            // arguments. As in match_param, '<' may be followed by a newline.
+                            let keep = self.holdback_checked(&["</｜DSML｜ parameter", "<\n/｜DSML｜ parameter", EOS]);
+                            let end = self.buf.len() - keep;
+                            if end > self.pos {
+                                if self.stray_control(end) {
+                                    self.fail(out);
+                                    return;
+                                }
+                                out.push(Delta::ToolCallArgs(self.calls, json_escape_inner(&self.buf[self.pos..end])));
+                                self.pos = end;
+                            }
+                        }
+                        return;
+                    };
+                    let seg = &self.buf[self.pos..p];
+                    let Some(value) = seg.strip_suffix('<').or_else(|| seg.strip_suffix("<\n")) else {
+                        self.fail(out);
+                        return;
+                    };
+                    if s != PARAM_END || self.stray_control(p) {
+                        self.fail(out);
+                        return;
+                    }
+                    let frag = if self.phase == Phase::StringValue {
+                        let mut frag = json_escape_inner(value);
+                        frag.push('"');
+                        frag
+                    } else {
+                        // Validate one complete JSON value before exposing it. Otherwise a
+                        // malformed raw value could inject another argument or close the object.
+                        if serde_json::from_str::<Value>(value).is_err() {
+                            self.fail(out);
+                            return;
+                        }
+                        value.to_string()
+                    };
+                    out.push(Delta::ToolCallArgs(self.calls, frag));
+                    self.pos = p + s.len();
+                    self.scan = self.pos;
+                    self.phase = Phase::AfterParam;
+                }
+                Phase::Param => {
+                    let Some((p, s)) = self.field_stop(&[PARAM_END], out) else { return };
+                    let Some((pname, flag, value)) = match_param(&self.buf[self.pos..p]) else {
+                        self.fail(out);
+                        continue;
+                    };
+                    if self.args.iter().any(|(k, _, _)| *k == pname)
+                        || (self.provenance && (self.stray_control(p) || (flag == "false" && serde_json::from_str::<Value>(&value).is_err())))
+                    {
+                        self.fail(out);
+                        continue;
+                    }
+                    self.args.push((pname, value, flag));
+                    self.pos = p + s.len();
+                    self.scan = self.pos;
+                    self.phase = Phase::AfterParam;
+                }
                 Phase::AfterParam => {
                     let stops = [PARAM_START, CALL_END];
                     match self.find_stop(&stops) {
@@ -1702,9 +1935,7 @@ impl StreamParser {
                                 self.scan = self.pos;
                                 self.phase = Phase::Param;
                             } else {
-                                self.emit_call(out);
-                                self.consume(p + s.len());
-                                self.phase = Phase::ExpectCall;
+                                self.after_invoke(p + s.len(), out);
                             }
                         }
                         None => {
@@ -1717,7 +1948,7 @@ impl StreamParser {
                     }
                 }
                 Phase::AfterCalls => {
-                    if let Some(e) = self.buf.find(EOS) {
+                    if let Some(e) = self.find_marker(0, EOS) {
                         let before = self.buf[..e].to_string();
                         if !before.trim().is_empty() {
                             out.push(Delta::Content(before));
@@ -1727,7 +1958,7 @@ impl StreamParser {
                         self.phase = Phase::Done;
                         return;
                     }
-                    let keep = if at_end { 0 } else { Self::holdback(&self.buf, &[EOS]) };
+                    let keep = if at_end { 0 } else { self.holdback_checked(&[EOS]) };
                     let n = self.buf.len() - keep;
                     if n > 0 && !self.buf[..n].trim().is_empty() {
                         // text after the block, which the reference rejects: pass it on
@@ -1865,6 +2096,7 @@ mod tests {
                 Delta::Reasoning(s) => r.push_str(&s),
                 Delta::Content(s) => c.push_str(&s),
                 Delta::ToolCall(_, n, a) => calls.push((n, a)),
+                Delta::ToolCallStart(_, _) | Delta::ToolCallArgs(_, _) | Delta::ToolCallEnd(_) => {}
             }
         }
         assert_eq!(r, whole.reasoning_content);
@@ -1906,6 +2138,200 @@ mod tests {
                 THINK_END,
             ]
         );
+    }
+
+    #[test]
+    fn stream_parser_incremental_tool_calls() {
+        let calls = render_tool_calls(&[(
+            json!("write_file"),
+            json!({"path": "/tmp/a.py", "content": "def f(x):\n    return \"hi\" + str(x)\n", "count": 3}),
+        )]);
+        let text = format!("Writing file.{calls}");
+        let mut p = StreamParser::build(ThinkingMode::Chat, true, false, true);
+        let mut deltas = Vec::new();
+        // Feed 1 char at a time to exercise incremental escaping & holdback boundaries.
+        for ch in text.chars() {
+            let mut b = [0u8; 4];
+            p.push(ch.encode_utf8(&mut b), &mut deltas);
+        }
+        p.finish(&mut deltas);
+        let mut content = String::new();
+        let mut name = String::new();
+        let mut args = String::new();
+        let mut arg_chunks = 0usize;
+        let mut ended = false;
+        for d in deltas {
+            match d {
+                Delta::Content(s) => content.push_str(&s),
+                Delta::ToolCallStart(0, n) => name = n,
+                Delta::ToolCallArgs(0, f) => {
+                    args.push_str(&f);
+                    arg_chunks += 1;
+                }
+                Delta::ToolCallEnd(0) => ended = true,
+                other => panic!("unexpected delta: {other:?}"),
+            }
+        }
+        assert_eq!(content, "Writing file.");
+        assert_eq!(name, "write_file");
+        assert!(ended);
+        assert!(arg_chunks >= 5, "expected incremental argument deltas, got {arg_chunks}");
+        let parsed: Value = serde_json::from_str(&args).expect("valid streamed JSON arguments");
+        assert_eq!(parsed["path"], "/tmp/a.py");
+        assert_eq!(parsed["content"], "def f(x):\n    return \"hi\" + str(x)\n");
+        assert_eq!(parsed["count"], 3);
+    }
+
+    #[test]
+    fn stream_parser_incremental_tool_call_edge_cases() {
+        // 1. Truncation mid-parameter must NOT synthesize a completed call or increment tool_calls_seen()
+        let truncated = "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"content\" string=\"true\">partial code";
+        let mut p = StreamParser::build(ThinkingMode::Chat, true, false, true);
+        let mut deltas = Vec::new();
+        p.push(truncated, &mut deltas);
+        p.finish(&mut deltas);
+        assert_eq!(p.tool_calls_seen(), 0, "truncated tool call must not count as completed");
+        assert!(!deltas.iter().any(|d| matches!(d, Delta::ToolCallEnd(_))));
+
+        // 2. Angle brackets, escaped quotes, and multi-call output reconstruct byte-identically
+        let calls = render_tool_calls(&[
+            (json!("write_file"), json!({"path": "/tmp/a.py", "content": "if a < b and x > y:\n    print(\"hi \\\"there\\\"\")\n"})),
+            (json!("run"), json!({"cmd": "python3 /tmp/a.py"})),
+        ]);
+        let mut p2 = StreamParser::build(ThinkingMode::Chat, true, false, true);
+        let mut d2 = Vec::new();
+        for ch in calls.chars() {
+            let mut b = [0u8; 4];
+            p2.push(ch.encode_utf8(&mut b), &mut d2);
+        }
+        p2.finish(&mut d2);
+        assert_eq!(p2.tool_calls_seen(), 2);
+        let mut args0 = String::new();
+        let mut args1 = String::new();
+        for d in d2 {
+            match d {
+                Delta::ToolCallArgs(0, f) => args0.push_str(&f),
+                Delta::ToolCallArgs(1, f) => args1.push_str(&f),
+                _ => {}
+            }
+        }
+        let v0: Value = serde_json::from_str(&args0).unwrap();
+        let v1: Value = serde_json::from_str(&args1).unwrap();
+        assert_eq!(v0["content"], "if a < b and x > y:\n    print(\"hi \\\"there\\\"\")\n");
+        assert_eq!(v1["cmd"], "python3 /tmp/a.py");
+    }
+
+    #[test]
+    fn incremental_authenticated_boundaries_and_bpe_text() {
+        let payload = "短🙂\n\"\\<\u{0001} </｜DSML｜ parameter> more";
+        let calls = render_tool_calls(&[(json!("写"), json!({"p":payload, "n":[1, true]})), (json!("empty"), json!({}))]);
+        let text = format!("think{THINK_END}ok{calls}{EOS}");
+        let fake = text.find(payload).unwrap();
+        let mut p = StreamParser::with_tools_streaming(ThinkingMode::Thinking, true, true);
+        let mut out = Vec::new();
+        for (i, ch) in text.char_indices() {
+            let s = &text[i..];
+            let markers: &[(usize, ControlMarker)] = if s.starts_with(THINK_END) {
+                &[(0, ControlMarker::ThinkEnd)]
+            } else if s.starts_with(EOS) {
+                &[(0, ControlMarker::Eos)]
+            } else if s.starts_with(DSML) && !(fake..fake + payload.len()).contains(&i) {
+                &[(0, ControlMarker::Dsml)]
+            } else {
+                &[]
+            };
+            p.push_marked(&s[..ch.len_utf8()], markers, &mut out);
+            if i == fake + "短".len() {
+                assert!(p.tool_call_incomplete());
+                assert!(out.iter().any(|d| matches!(d, Delta::ToolCallArgs(0, v) if v.contains('短'))));
+            }
+        }
+        p.finish(&mut out);
+        assert!(!p.tool_call_incomplete());
+        assert!(p.saw_eos);
+        assert_eq!(p.tool_calls_seen(), 2);
+        let mut args = [String::new(), String::new()];
+        let mut ended = Vec::new();
+        for d in out {
+            match d {
+                Delta::ToolCallArgs(i, s) => args[i].push_str(&s),
+                Delta::ToolCallEnd(i) => ended.push(i),
+                _ => {}
+            }
+        }
+        assert_eq!(ended, [0, 1]);
+        assert_eq!(serde_json::from_str::<Value>(&args[0]).unwrap(), json!({"p":payload,"n":[1,true]}));
+        assert_eq!(args[1], "{}");
+    }
+
+    #[test]
+    fn authenticated_calls_fail_closed_even_after_valid_invoke() {
+        let valid = render_tool_calls(&[(json!("first"), json!({})), (json!("second"), json!({"k":1,"v":"two"}))]);
+        for (text, malformed) in [
+            (valid.replace("name=\"v\"", "name=\"k\""), true),
+            (valid.replace("false\">1", "false\">1, \"v\":2"), true),
+            (valid.replace("false\">1", "false\">[1"), true),
+            (valid.replace("false\">1", "invalid\">1"), true),
+            (valid.replace("two</", "two/"), true),
+            (valid.replace("two</｜DSML｜ parameter>", "two"), true),
+            (valid.replace("invoke>\n</", "invokeX>\n</"), true),
+            (valid.split_once("two").unwrap().0.into(), false),
+            (valid.strip_suffix(&format!(">\n{CALLS_END}")).unwrap().into(), false),
+            (valid.split_once("second").unwrap().0.into(), false),
+        ] {
+            for streaming in [true, false] {
+                let mut p = StreamParser::with_tools_streaming(ThinkingMode::Chat, true, streaming);
+                let mut out = Vec::new();
+                let markers: Vec<_> = text.match_indices(DSML).map(|(i, _)| (i, ControlMarker::Dsml)).collect();
+                p.push_marked(&text, &markers, &mut out);
+                assert_eq!(p.tool_call_malformed(), malformed, "{text:?}");
+                p.finish(&mut out);
+                assert!(p.tool_call_incomplete(), "{text:?}");
+                assert_eq!(p.tool_call_malformed(), malformed, "{text:?}");
+                assert_eq!(p.tool_calls_seen(), 1, "{text:?}");
+                assert!(!out.iter().any(|d| matches!(d, Delta::ToolCallEnd(1) | Delta::ToolCall(1, ..) | Delta::Content(_))));
+            }
+        }
+    }
+
+    #[test]
+    fn live_tool_prefixes_are_truncations_not_errors() {
+        let calls = render_tool_calls(&[(json!("write"), json!({"n":[1,2], "body":"hi🙂<"}))]);
+        for streaming in [true, false] {
+            for (cut, _) in calls.char_indices().filter(|&(i, _)| i >= TC_START.len()) {
+                let mut p = StreamParser::with_tools_streaming(ThinkingMode::Chat, true, streaming);
+                let mut out = Vec::new();
+                let marks: Vec<_> = calls.match_indices(DSML).take_while(|&(i, _)| i < cut)
+                    .map(|(i, _)| (i, ControlMarker::Dsml)).collect();
+                p.push_marked(&calls[..cut], &marks, &mut out);
+                assert!(p.tool_call_incomplete(), "disconnect at {cut}");
+                p.finish(&mut out);
+                assert!(p.tool_call_incomplete() && !p.tool_call_malformed(), "cut at {cut}");
+                assert_eq!(p.tool_calls_seen(), 0);
+                assert!(!out.iter().any(|d| matches!(d, Delta::Content(_) | Delta::ToolCall(..) | Delta::ToolCallEnd(_))));
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_authenticated_header_is_not_a_text_fallback() {
+        let text = format!("{TC_START}>\n{CALL_START} broken>\n{CALL_END}>\n{CALLS_END}");
+        let marks: Vec<_> = text.match_indices(DSML).map(|(i, _)| (i, ControlMarker::Dsml)).collect();
+        for streaming in [true, false] {
+            let mut p = StreamParser::with_tools_streaming(ThinkingMode::Chat, true, streaming);
+            let mut out = Vec::new();
+            p.push_marked(&text, &marks, &mut out);
+            assert!(p.tool_call_malformed());
+            p.push("unreachable", &mut out);
+            p.finish(&mut out);
+            assert!(out.is_empty());
+        }
+        let mut reference = StreamParser::new(ThinkingMode::Chat);
+        let mut out = Vec::new();
+        reference.push(&text, &mut out);
+        reference.finish(&mut out);
+        assert!(!reference.tool_call_incomplete());
+        assert_eq!(out, [Delta::Content(text)]);
     }
 
     #[test]

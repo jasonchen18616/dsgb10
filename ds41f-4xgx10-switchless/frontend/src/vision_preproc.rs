@@ -3,7 +3,7 @@
 //! This mirrors the reference pipeline in `ref/inference/image_processor.py` (called by
 //! `tools/vision/vision_encoder.py`):
 //!
-//! 1. decode the bytes and convert to RGB, *without* applying EXIF orientation;
+//! 1. decode the bytes, apply EXIF orientation losslessly, and convert to RGB;
 //! 2. enforce `vision_min_pixels` (295,936 = 544^2 for the current checkpoint), round the
 //!    dimensions up to whole 14-pixel patches, then shrink them with `solve_resize_ratio` if
 //!    the LLM token grid would exceed `vision_max_n_token` (1024);
@@ -24,15 +24,14 @@
 //! 16-bit variants), GIF, BMP and the tested lossless/lossy WebP inputs decode identically to
 //! Pillow; JPEG uses `zune-jpeg`, which is not libjpeg-turbo, so JPEG decoder output can differ
 //! by a few LSBs before resampling. [`prepare_rgb`] is the replacement seam: a caller that needs
-//! bit-exact JPEG decoding can supply RGB8 from libjpeg-turbo and reuse all sizing, BICUBIC and
-//! bf16 code unchanged. EXIF orientation is not applied, matching Pillow
-//! `source.convert("RGB")`.
+//! bit-exact JPEG decoding can supply oriented RGB8 from libjpeg-turbo and reuse all sizing,
+//! BICUBIC and bf16 code unchanged.
 //!
 //! Only this file needs `mod vision_preproc;` (or `pub mod vision_preproc;`) in `lib.rs`.
 
 use std::io::Cursor;
 
-use image::{DynamicImage, ImageReader};
+use image::{metadata::Orientation, DynamicImage, ImageDecoder, ImageReader};
 
 /// The values the current checkpoint puts in `ref/inference/config.json`.
 pub const DEFAULT_PATCH_SIZE: u32 = 14;
@@ -125,8 +124,8 @@ pub fn prepare_image_with_config(bytes: &[u8], cfg: &Config) -> Result<Prepared,
     prepare_source(source, cfg)
 }
 
-/// Preprocess RGB8 pixels that the caller already decoded and converted to Pillow's
-/// `convert("RGB")` representation (row-major, no EXIF orientation). This is the replacement
+/// Preprocess RGB8 pixels that the caller already oriented and converted to Pillow's
+/// `convert("RGB")` representation (row-major, in display order). This is the replacement
 /// seam for the decoder: an embedder that needs byte-exact JPEG decoding can feed pixels from
 /// libjpeg-turbo here while still using the exact Pillow sizing, BICUBIC and bf16 code.
 pub fn prepare_rgb(rgb: &[u8], width: u32, height: u32) -> Result<Prepared, String> {
@@ -236,17 +235,18 @@ struct RgbBuf {
     pixels: Vec<u8>,
 }
 
-fn dimensions(bytes: &[u8]) -> Result<(image::ImageFormat, u32, u32), String> {
-    // Read dimensions first to apply the reference's decompression-bomb bound before decode.
+/// Check stored dimensions before decoding any pixels. Orientation preserves the pixel count.
+fn checked_decoder(bytes: &[u8]) -> Result<(impl ImageDecoder + '_, Orientation), String> {
     let reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| format!("cannot read image: {e}"))?;
-    let format = reader
-        .format()
-        .ok_or_else(|| "cannot read image: unrecognized image format".to_string())?;
-    let (w, h) = reader
-        .into_dimensions()
+    if reader.format().is_none() {
+        return Err("cannot read image: unrecognized image format".into());
+    }
+    let mut decoder = reader
+        .into_decoder()
         .map_err(|e| format!("cannot read image: {e}"))?;
+    let (w, h) = decoder.dimensions();
     let pixels = w as u64 * h as u64;
     if w == 0 || h == 0 {
         return Err("cannot read image: image has zero width or height".into());
@@ -256,34 +256,47 @@ fn dimensions(bytes: &[u8]) -> Result<(image::ImageFormat, u32, u32), String> {
             "cannot read image: image has {pixels} pixels, more than the reference limit of {MAX_IMAGE_PIXELS}"
         ));
     }
-    Ok((format, w, h))
+    // Like the reference's _normalize_exif, ignore unreadable or missing orientation metadata.
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    Ok((decoder, orientation))
 }
 
-/// Same grid computation as prepare_image, but only parse the header. No pixel/patch allocation.
+/// Plan from metadata alone. Swap axes before sizing: row delimiters make the token budget
+/// asymmetric, so swapping an already planned grid would be incorrect.
 pub(crate) fn image_grid(bytes: &[u8]) -> Result<(u32, u32, u32), String> {
-    let (_, w, h) = dimensions(bytes)?;
+    let (decoder, orientation) = checked_decoder(bytes)?;
+    let (w, h) = decoder.dimensions();
+    let (w, h) = match orientation {
+        Orientation::Rotate90
+        | Orientation::Rotate270
+        | Orientation::Rotate90FlipH
+        | Orientation::Rotate270FlipH => (h, w),
+        _ => (w, h),
+    };
     let p = plan_image_grid(w, h, &DEFAULT_CONFIG)?;
-    Ok((p.vit_h, p.vit_w, num_image_tokens(p.llm_h as u64, p.llm_w as u64) as u32))
+    Ok((
+        p.vit_h,
+        p.vit_w,
+        num_image_tokens(p.llm_h as u64, p.llm_w as u64) as u32,
+    ))
 }
 
-/// No EXIF transposition; `convert("RGB")` drops alpha rather than compositing it.
+/// Transpose once in memory, without re-encoding or resampling the decoded pixels.
 fn decode_rgb(bytes: &[u8]) -> Result<RgbBuf, String> {
-    let (format, w, h) = dimensions(bytes)?;
-    // The pixel-count bound above is the reference's limit. Lift image's default 512 MiB
-    // allocation cap so e.g. a valid 16-bit RGBA image near that bound is not refused here.
-    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
-    reader.limits(image::Limits::no_limits());
-    let img: DynamicImage = reader
-        .decode()
-        .map_err(|e| format!("cannot read image: {e}"))?;
+    let (decoder, orientation) = checked_decoder(bytes)?;
+    let (w, h) = decoder.dimensions();
+    // Reuse the checked decoder. Unlike ImageReader::decode, from_decoder does not charge
+    // the output against the 512 MiB reader cap (valid 16-bit RGBA can exceed it).
+    let mut img =
+        DynamicImage::from_decoder(decoder).map_err(|e| format!("cannot read image: {e}"))?;
     if img.width() != w || img.height() != h {
         return Err("cannot read image: decoded dimensions changed unexpectedly".into());
     }
-    let pixels = dynamic_to_rgb8(img);
+    img.apply_orientation(orientation);
     Ok(RgbBuf {
-        width: w as usize,
-        height: h as usize,
-        pixels,
+        width: img.width() as usize,
+        height: img.height() as usize,
+        pixels: dynamic_to_rgb8(img),
     })
 }
 
@@ -1136,6 +1149,116 @@ mod tests {
         assert_eq!(from_png, from_rgb);
         let err = prepare_rgb(&raw[..raw.len() - 1], w, h).unwrap_err();
         assert!(err.starts_with("cannot read image:"), "{err}");
+    }
+
+    fn exif_orientation(tag: u8) -> Vec<u8> {
+        vec![
+            b'I', b'I', 42, 0, 8, 0, 0, 0, // Little-endian TIFF, IFD0 at byte 8.
+            1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, // Orientation (0x0112), one SHORT.
+            tag, 0, 0, 0, 0, 0, 0, 0, // Inline value, no next IFD.
+        ]
+    }
+
+    fn labeled_png(tag: u8) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+        encoder.set_exif_metadata(exif_orientation(tag)).unwrap();
+        encoder
+            .write_image(b"ABCDEF", 3, 2, image::ExtendedColorType::L8)
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn all_exif_orientations_match_display_order_and_grid() {
+        // Stored rows ABC / DEF. Check both reflections and the two diagonal transposes.
+        for (tag, order) in [
+            (1, b"ABCDEF"),
+            (2, b"CBAFED"),
+            (3, b"FEDCBA"),
+            (4, b"DEFABC"),
+            (5, b"ADBECF"),
+            (6, b"DAEBFC"),
+            (7, b"FCEBDA"),
+            (8, b"CFBEAD"),
+        ] {
+            let bytes = labeled_png(tag);
+            let decoded = decode_rgb(&bytes).unwrap();
+            let expected: Vec<u8> = order.iter().flat_map(|&label| [label; 3]).collect();
+            assert_eq!(decoded.pixels, expected, "EXIF {tag}");
+            let (size, grid) = if tag < 5 {
+                ((3, 2), (32, 48, 189))
+            } else {
+                ((2, 3), (48, 32, 194))
+            };
+            assert_eq!((decoded.width, decoded.height), size, "EXIF {tag}");
+            assert_eq!(image_grid(&bytes).unwrap(), grid, "EXIF {tag}");
+        }
+    }
+
+    fn jpeg_with_exif(exif: Vec<u8>) -> Vec<u8> {
+        let img = image::RgbImage::from_fn(37, 23, |x, y| {
+            image::Rgb([(x * 7) as u8, (y * 11) as u8, (x + y * 3) as u8])
+        });
+        let mut bytes = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut bytes);
+        encoder.set_exif_metadata(exif).unwrap();
+        encoder.encode_image(&img).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn jpeg_exif_matches_physical_rotation_before_resize_and_patchify() {
+        for tag in [6, 8] {
+            let bytes = jpeg_with_exif(exif_orientation(tag));
+            // Rotate the decoder's actual pixels, not the pre-compression source. Never
+            // recompress the expected image: even a second JPEG pass would change it.
+            let raw = image::load_from_memory(&bytes).unwrap().into_rgb8();
+            assert_eq!(raw.dimensions(), (37, 23));
+            let rotated = if tag == 6 {
+                image::imageops::rotate90(&raw)
+            } else {
+                image::imageops::rotate270(&raw)
+            };
+            let expected = prepare_rgb(&rotated, 23, 37).unwrap();
+            let actual = prepare_image(&bytes).unwrap();
+            assert!(
+                actual == expected,
+                "EXIF {tag}: RGB, patches or grid differ"
+            );
+            assert_eq!(
+                image_grid(&bytes).unwrap(),
+                (actual.vit_h, actual.vit_w, actual.rows)
+            );
+        }
+    }
+
+    #[test]
+    fn missing_or_malformed_exif_keeps_stored_pixels() {
+        for exif in [Vec::new(), b"II*\0".to_vec(), exif_orientation(9)] {
+            let bytes = jpeg_with_exif(exif);
+            let raw = image::load_from_memory(&bytes).unwrap().into_rgb8();
+            assert_eq!(decode_rgb(&bytes).unwrap().pixels, raw.into_raw());
+            assert_eq!(image_grid(&bytes).unwrap(), (31, 50, 200));
+        }
+    }
+
+    #[test]
+    fn oriented_grid_does_not_decode_pixels_or_bypass_pixel_limit() {
+        let mut png = labeled_png(6);
+        let idat = png.windows(4).position(|s| s == b"IDAT").unwrap();
+        png[idat + 4] = 0; // Invalid zlib header, but complete metadata.
+        assert_eq!(image_grid(&png).unwrap(), (48, 32, 194));
+        assert!(decode_rgb(&png).is_err());
+
+        // Advertise oversized dimensions in SOF0 without allocating a large image.
+        let mut jpeg = jpeg_with_exif(exif_orientation(8));
+        let sof = jpeg.windows(2).position(|s| s == [0xff, 0xc0]).unwrap();
+        jpeg[sof + 5..sof + 7].copy_from_slice(&8000u16.to_be_bytes());
+        jpeg[sof + 7..sof + 9].copy_from_slice(&10001u16.to_be_bytes());
+        let error = image_grid(&jpeg).unwrap_err();
+        assert!(error.contains("80008000 pixels"), "{error}");
+        assert_eq!(decode_rgb(&jpeg).unwrap_err(), error);
     }
 
     #[test]

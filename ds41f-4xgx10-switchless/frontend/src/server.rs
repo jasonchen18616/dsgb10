@@ -25,11 +25,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use serde_json::{json, Map, Value};
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
+use tokio::time::Instant as TokioInstant;
 
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -871,6 +873,8 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
 
 // ------------------------------------------------------------------ generation
 
+const MALFORMED_TOOL: &str = "Malformed DSML tool invocation";
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Finish {
     Stop,
@@ -879,6 +883,26 @@ pub(crate) enum Finish {
 }
 
 impl Finish {
+    fn from_output(parser: &StreamParser, stopped: Option<Finish>, reason: DoneReason) -> Result<Self, &'static str> {
+        // A final decoder/stop-matcher flush can expose a parse error even after engine DONE.
+        if parser.tool_call_malformed() {
+            return Err(MALFORMED_TOOL);
+        }
+        // A previous successful call must not make a cut-off second invocation executable.
+        Ok(if parser.tool_call_incomplete() {
+            Finish::Length
+        } else if parser.tool_calls_seen() > 0 {
+            Finish::ToolCalls
+        } else if let Some(f) = stopped {
+            f
+        } else {
+            match reason {
+                DoneReason::Stop | DoneReason::Cancelled => Finish::Stop,
+                _ => Finish::Length,
+            }
+        })
+    }
+
     fn as_str(self) -> &'static str {
         match self {
             Finish::Stop => "stop",
@@ -957,13 +981,29 @@ pub(crate) struct Gen {
 }
 
 impl Gen {
+    fn abandon_session(&self) {
+        self.app.sessions.lock().unwrap().abandon(self.session_id);
+        self.app.engine.release(self.session_id);
+    }
+
+    fn fail(&mut self, message: String) -> Option<Result<End, String>> {
+        if !self.done && !self.cancelled {
+            self.app.engine.cancel(self.req_id);
+        }
+        self.done = true;
+        self.context.take();
+        self.abandon_session();
+        Some(Err(message))
+    }
+
     /// Feed engine events until something can be sent. Returns the deltas and, at the end, the
     /// finish reason and usage.
     async fn next(&mut self, out: &mut Vec<Delta>) -> Option<Result<End, String>> {
         loop {
             let ev = match self.rx.recv().await {
                 Some(ev) => ev,
-                None => return Some(Err("engine stream ended".into())),
+                // No DONE: unknown engine state, not a normal cancelled text prefix.
+                None => return self.fail("engine stream ended".into()),
             };
             match ev {
                 EngineEvent::Tokens(t) => {
@@ -1026,6 +1066,9 @@ impl Gen {
                             None
                         };
                         let hit = self.push_stop_text(&text, marker, out);
+                        if self.parser.tool_call_malformed() {
+                            break;
+                        }
                         if hit {
                             self.stopped = Some(Finish::Stop);
                             self.cancelled = true;
@@ -1043,6 +1086,10 @@ impl Gen {
                             }
                         }
                     }
+                    // Do not keep decoding invisible tokens. Also check a stop ID's flush.
+                    if self.parser.tool_call_malformed() {
+                        return self.fail(MALFORMED_TOOL.into());
+                    }
                     if !out.is_empty() {
                         return None;
                     }
@@ -1052,23 +1099,15 @@ impl Gen {
                     // the engine is done with it: its tokens leave the in-flight context now
                     self.context.take();
                     if d.reason == DoneReason::Error {
-                        self.app.sessions.lock().unwrap().abandon(self.session_id);
-                        self.app.engine.release(self.session_id);
-                        return Some(Err(if d.error.is_empty() { "engine error".into() } else { d.error }));
+                        return self.fail(if d.error.is_empty() { "engine error".into() } else { d.error });
                     }
                     if self.stopped.is_none() {
                         self.flush(out);
                     }
                     self.parser.finish(out);
-                    let finish = if self.parser.tool_calls_seen() > 0 {
-                        Finish::ToolCalls
-                    } else if let Some(f) = self.stopped {
-                        f
-                    } else {
-                        match d.reason {
-                            DoneReason::Stop | DoneReason::Cancelled => Finish::Stop,
-                            _ => Finish::Length,
-                        }
+                    let finish = match Finish::from_output(&self.parser, self.stopped, d.reason) {
+                        Ok(finish) => finish,
+                        Err(e) => return self.fail(e.into()),
                     };
                     let kept = &self.ids[..self.kept];
                     let reasoning = match self.app.think_end_id {
@@ -1080,9 +1119,8 @@ impl Gen {
                     // guaranteed (queued/fed tokens the frontend never received); discard it.
                     let discard_image = self.image_history.is_some()
                         && (self.cancelled || d.reason == DoneReason::Cancelled);
-                    let evicted = if discard_image {
-                        self.app.sessions.lock().unwrap().abandon(self.session_id);
-                        self.app.engine.release(self.session_id);
+                    let evicted = if discard_image || self.parser.tool_call_incomplete() {
+                        self.abandon_session();
                         Vec::new()
                     } else {
                         self.app.sessions.lock().unwrap().finish(
@@ -1197,12 +1235,12 @@ impl Drop for Gen {
         if !self.done {
             // The client went away mid-request.
             self.app.engine.cancel(self.req_id);
-            if self.image_history.is_some() {
+            if self.image_history.is_some() || self.parser.tool_call_incomplete() {
                 // The engine may have fed more tokens than we received before the cancel took
                 // effect; a text session can tolerate that (ids define its KV), an image session
-                // cannot (image marks would not cover the engine-only suffix). Drop it.
-                self.app.sessions.lock().unwrap().abandon(self.session_id);
-                self.app.engine.release(self.session_id);
+                // cannot (image marks would not cover the engine-only suffix). Never commit a
+                // partially streamed tool invocation to either kind of session.
+                self.abandon_session();
             } else {
                 // A cancelled text session keeps what it processed, of which what we received is
                 // a prefix: still good for the conversation's next turn.
@@ -1246,7 +1284,7 @@ impl Drop for PlanGuard {
         if self.active {
             let evicted = {
                 let mut t = self.app.sessions.lock().unwrap();
-                t.abandon(self.session_id);
+                t.unplan(self.session_id);
                 t.unpin_fork(self.base_session_id)
             };
             for s in evicted {
@@ -1264,7 +1302,7 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
     if !p.images.is_empty() {
         return start_images(app, p, pass, info, received_at).await;
     }
-    let (plan, released, prediction, guard) = {
+    let (plan, prediction, guard) = {
         let app2 = app.clone();
         let text = p.prompt.clone();
         let special_spans = p.special_spans.clone();
@@ -1290,20 +1328,22 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
                 let mut t = app2.sessions.lock().unwrap();
                 t.plan(&text, &app2.tok, app2.cfg.tokenize_threads)
             };
+            // This job can outlive start(). Deliver every eviction after unlocking, even if
+            // the caller has already gone and the returned guard will be dropped immediately.
+            for s in released {
+                app2.engine.release(s);
+            }
             let guard = PlanGuard {
                 app: app2,
                 session_id: plan.session_id,
                 base_session_id: plan.base_session_id,
                 active: true,
             };
-            (plan, released, pred, guard)
+            (plan, pred, guard)
         })
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string()))?
     };
-    for s in released {
-        app.engine.release(s);
-    }
     let ctx = info.max_context as usize;
     if plan.ids.len() >= ctx {
         drop(guard);
@@ -1366,7 +1406,7 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
         stop_in_bytes: 0,
         stop_out_bytes: 0,
         pending_markers: Vec::new(),
-        parser: StreamParser::with_tools_provenance(p.mode, p.tools),
+        parser: StreamParser::with_tools_streaming(p.mode, p.tools, p.stream),
         dec: StreamDecoder::default(),
         ids: Vec::new(),
         kept: 0,
@@ -1511,7 +1551,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         stop_in_bytes: 0,
         stop_out_bytes: 0,
         pending_markers: Vec::new(),
-        parser: StreamParser::with_tools_provenance(p.mode, p.tools),
+        parser: StreamParser::with_tools_streaming(p.mode, p.tools, p.stream),
         dec: StreamDecoder::default(),
         ids: Vec::new(),
         kept: 0,
@@ -1647,6 +1687,8 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body:
             Delta::Reasoning(s) => reasoning.push_str(&s),
             Delta::Content(s) => content.push_str(&s),
             Delta::ToolCall(_, name, args) => calls.push(tool_call_json(app.cfg.encoding, None, app.random_hex(24), &name, args)),
+            // Non-stream parsers only produce complete ToolCall deltas.
+            Delta::ToolCallStart(_, _) | Delta::ToolCallArgs(_, _) | Delta::ToolCallEnd(_) => {}
         }
     }
     let mut message = json!({"role": "assistant",
@@ -1729,6 +1771,11 @@ impl Wire for OpenAiWire {
             Delta::ToolCall(i, name, args) => {
                 json!({"tool_calls": [tool_call_json(self.app.cfg.encoding, Some(i), self.app.random_hex(24), &name, args)]})
             }
+            Delta::ToolCallStart(i, name) => {
+                json!({"tool_calls": [tool_call_json(self.app.cfg.encoding, Some(i), self.app.random_hex(24), &name, String::new())]})
+            }
+            Delta::ToolCallArgs(i, frag) => json!({"tool_calls": [{"index": i, "function": {"arguments": frag}}]}),
+            Delta::ToolCallEnd(_) => return Vec::new(),
         };
         let lp_val = match lp {
             Some(v) if !v.is_empty() => json!({"content": v}),
@@ -1761,6 +1808,115 @@ async fn send_all(tx: &mpsc::Sender<Event>, events: Vec<Event>) -> bool {
     true
 }
 
+const MAX_SSE_HOLD_MS: u64 = 35;
+const MAX_PENDING_EVENTS: usize = 32;
+
+fn sse_pace_ms(interval_ms: f64, cap_ms: f64) -> f64 {
+    interval_ms.clamp(cap_ms.min(6.0), cap_ms)
+}
+
+/// Smooth bursts of verified tokens, not engine reads. The FIFO is bounded independently
+/// of the client-facing channel; a slow client still applies normal send backpressure.
+struct SsePacer {
+    cap_ms: f64,
+    pending: VecDeque<(Event, TokioInstant)>,
+    last_send: Option<TokioInstant>,
+    step_start: Option<TokioInstant>,
+    burst: usize,
+    step_ema_ms: f64,
+    burst_ema: f64,
+}
+
+impl SsePacer {
+    fn new(setting: Option<&str>) -> Self {
+        let cap_ms = setting.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0).min(MAX_SSE_HOLD_MS);
+        Self {
+            cap_ms: cap_ms as f64, pending: VecDeque::new(), last_send: None, step_start: None,
+            burst: 0, step_ema_ms: 38.0, burst_ema: 2.0,
+        }
+    }
+
+    fn observe(&mut self, now: TokioInstant, added: usize) {
+        if let Some(start) = self.step_start {
+            let ms = now.saturating_duration_since(start).as_secs_f64() * 1e3;
+            if ms <= 8.0 {
+                self.burst += added;
+                return;
+            }
+            // Estimate step duration and events per step together. Ignore long pauses.
+            if ms <= 120.0 {
+                self.step_ema_ms = 0.8 * self.step_ema_ms + 0.2 * ms;
+                self.burst_ema = 0.8 * self.burst_ema + 0.2 * self.burst as f64;
+            }
+        }
+        self.step_start = Some(now);
+        self.burst = added;
+    }
+
+    fn deadline(&self) -> TokioInstant {
+        let queued = self.pending[0].1;
+        let Some(prev) = self.last_send else { return queued };
+        let mut ms = sse_pace_ms(self.step_ema_ms / self.burst_ema.max(1.0), self.cap_ms);
+        if self.pending.len() > 8 {
+            ms = self.cap_ms.min(2.0); // catch up
+        } else if self.pending.len() == 1 && self.step_ema_ms > 28.0 {
+            ms = (ms * 1.15).min(self.cap_ms); // a small reserve for slow singleton steps
+        }
+        (prev + Duration::from_secs_f64(ms / 1e3)).min(queued + Duration::from_millis(MAX_SSE_HOLD_MS))
+    }
+
+    async fn wait_due(&self) {
+        let at = self.deadline();
+        if at > TokioInstant::now() {
+            tokio::time::sleep_until(at).await;
+        }
+    }
+
+    async fn send_front(&mut self, tx: &mpsc::Sender<Event>) -> bool {
+        let (event, _) = self.pending.pop_front().expect("a queued SSE event");
+        if tx.send(event).await.is_err() {
+            return false;
+        }
+        self.last_send = Some(TokioInstant::now());
+        true
+    }
+
+    async fn flush(&mut self, tx: &mpsc::Sender<Event>) -> bool {
+        while !self.pending.is_empty() {
+            if !self.send_front(tx).await {
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn push(&mut self, tx: &mpsc::Sender<Event>, events: Vec<Event>, urgent: bool) -> bool {
+        if self.cap_ms == 0.0 {
+            return send_all(tx, events).await;
+        }
+        let now = TokioInstant::now();
+        if !events.is_empty() {
+            self.observe(now, events.len());
+        }
+        // Send the entire first delta (including any block/item headers) without delay.
+        // Tool boundaries flush the preceding FIFO, even if the wire emits no end event.
+        if self.last_send.is_none() || urgent || self.pending.len() + events.len() > MAX_PENDING_EVENTS {
+            if !self.flush(tx).await {
+                return false;
+            }
+            if !events.is_empty() {
+                if !send_all(tx, events).await {
+                    return false;
+                }
+                self.last_send = Some(TokioInstant::now());
+            }
+        } else {
+            self.pending.extend(events.into_iter().map(|event| (event, now)));
+        }
+        true
+    }
+}
+
 /// A streamed answer, written by `wire`. Without a pass it waits at the gate first: the stream starts
 /// at once with a comment saying why, and a refusal (the hold limit, a shutdown) is its error event.
 /// Any stream gets the wire's keep-alive after KEEP_ALIVE without an event (waiting at the gate, or
@@ -1778,6 +1934,8 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
                     return;
                 }
                 tokio::select! {
+                    biased;
+                    _ = tx.closed() => return, // the client went away: counted out at the gate
                     r = app.gate.enter(&app.engine) => match r {
                         Ok(pass) => pass,
                         Err(r) => {
@@ -1785,13 +1943,13 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
                             return;
                         }
                     },
-                    _ = tx.closed() => return, // the client went away: counted out at the gate
                 }
             }
         };
         let started = tokio::select! {
-            // Only the image path defers all session mutations until after its last await.
-            _ = tx.closed(), if !p.images.is_empty() => return,
+            // PlanGuard rolls back abandoned planning jobs. Once submitted, Gen owns cancellation.
+            biased;
+            _ = tx.closed() => return,
             result = start(&app, &p, pass, received_at) => result,
         };
         let mut gen = match started {
@@ -1806,35 +1964,45 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
         if !send_all(&tx, wire.start(gen.prompt_ids.len())).await {
             return;
         }
+        let mut pacer = SsePacer::new(std::env::var("DSGB10_SSE_PACE_MS").ok().as_deref());
         let mut out = Vec::new();
         loop {
+            // Gen::next only suspends in rx.recv(), with all consumed tokens already in Gen
+            // and no pending output in `out`. A timer can safely interrupt that wait.
             let end = tokio::select! {
+                biased;
                 _ = tx.closed() => return,
+                _ = pacer.wait_due(), if !pacer.pending.is_empty() => {
+                    if !pacer.send_front(&tx).await {
+                        return;
+                    }
+                    continue;
+                }
                 result = gen.next(&mut out) => result,
             };
-            let lp_batch = if gen.want_logprobs && !gen.stream_logprobs.is_empty() {
+            let mut lp_once = if gen.want_logprobs && !gen.stream_logprobs.is_empty() {
                 Some(std::mem::take(&mut gen.stream_logprobs))
             } else {
                 None
             };
-            let mut lp_once = lp_batch;
             for d in out.drain(..) {
+                let urgent = matches!(d, Delta::ToolCallStart(..) | Delta::ToolCallEnd(_) | Delta::ToolCall(..));
                 let lp = if matches!(d, Delta::Content(_)) { lp_once.take() } else { None };
-                if !send_all(&tx, wire.delta_with_logprobs(d, lp)).await {
+                if !pacer.push(&tx, wire.delta_with_logprobs(d, lp), urgent).await {
                     return; // client gone; dropping gen cancels the request
                 }
             }
-            match end {
-                None => continue,
-                Some(Ok(end)) => {
-                    send_all(&tx, wire.finish(&end)).await;
-                    break;
-                }
-                Some(Err(e)) => {
-                    send_all(&tx, wire.error(&generation_error(e))).await;
-                    break;
-                }
+            let Some(end) = end else { continue };
+            // Include deltas emitted by parser.finish(), in order, before either terminal.
+            if !pacer.flush(&tx).await || tx.is_closed() {
+                return;
             }
+            let terminal = match end {
+                Ok(end) => wire.finish(&end),
+                Err(e) => wire.error(&generation_error(e)),
+            };
+            send_all(&tx, terminal).await;
+            break;
         }
     });
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
@@ -1845,6 +2013,99 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn sse_pacing_is_opt_in_and_respects_small_caps_and_queue_age() {
+        for setting in [None, Some(""), Some("0"), Some("-1"), Some("NaN")] {
+            assert_eq!(SsePacer::new(setting).cap_ms, 0.0);
+        }
+        for cap in [0.0, 1.0, 5.0, 6.0, 24.0, 35.0] {
+            assert_eq!(sse_pace_ms(2.0, cap), cap.min(6.0));
+            assert_eq!(sse_pace_ms(19.0, cap), cap.min(19.0));
+            assert_eq!(sse_pace_ms(50.0, cap), cap);
+        }
+        let mut p = SsePacer::new(Some("999"));
+        assert_eq!(p.cap_ms, 35.0);
+        let at = TokioInstant::now();
+        p.observe(at, 2);
+        p.observe(at + Duration::from_millis(4), 2);
+        p.observe(at + Duration::from_millis(20), 1);
+        assert!(p.step_ema_ms < 38.0 && p.burst_ema > 2.0);
+        p.pending.push_back((Event::default(), at));
+        p.last_send = Some(at + Duration::from_millis(34));
+        assert_eq!(p.deadline(), at + Duration::from_millis(35));
+        p.last_send = Some(at);
+        for _ in 0..8 {
+            p.pending.push_back((Event::default(), at));
+        }
+        assert_eq!(p.deadline(), at + Duration::from_millis(2));
+        p.cap_ms = 1.0;
+        assert_eq!(p.deadline(), at + Duration::from_millis(1));
+    }
+
+    #[tokio::test]
+    async fn sse_pacing_flushes_first_delta_and_tool_boundaries_in_order() {
+        let (tx, rx) = mpsc::channel(16);
+        let mut p = SsePacer::new(Some("24"));
+        let ev = |s: &str| Event::default().data(s);
+        assert!(p.push(&tx, vec![ev("header"), ev("first")], false).await);
+        assert_eq!(rx.len(), 2);
+        assert!(p.push(&tx, vec![ev("text")], false).await);
+        assert_eq!(rx.len(), 2);
+        assert!(p.push(&tx, vec![ev("tool")], true).await);
+        assert_eq!(rx.len(), 4);
+        assert!(p.push(&tx, vec![ev("arguments")], false).await);
+        assert!(p.push(&tx, Vec::new(), true).await); // Chat's ToolCallEnd is silent
+        assert_eq!(rx.len(), 5);
+        assert!(p.push(&tx, vec![ev("tail")], false).await);
+        assert!(p.flush(&tx).await);
+        drop(tx);
+        let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+        let stream = futures_util::StreamExt::map(stream, Ok::<_, Infallible>);
+        let body = Sse::new(stream).into_response().into_body();
+        let bytes = axum::body::to_bytes(body, 4096).await.unwrap();
+        let data: Vec<_> = std::str::from_utf8(&bytes).unwrap().lines().filter_map(|s| s.strip_prefix("data:")).map(str::trim).collect();
+        assert_eq!(data, ["header", "first", "text", "tool", "arguments", "tail"]);
+    }
+
+    #[tokio::test]
+    async fn sse_pacing_bounds_backlog_and_stops_on_disconnect() {
+        let (tx, rx) = mpsc::channel(MAX_PENDING_EVENTS + 4);
+        let mut p = SsePacer::new(Some("1"));
+        for _ in 0..MAX_PENDING_EVENTS + 2 {
+            assert!(p.push(&tx, vec![Event::default().data("x")], false).await);
+            assert!(p.pending.len() <= MAX_PENDING_EVENTS);
+        }
+        assert_eq!(rx.len() + p.pending.len(), MAX_PENDING_EVENTS + 2);
+        assert!(p.push(&tx, vec![Event::default().data("last")], false).await);
+        drop(rx);
+        assert!(!p.flush(&tx).await);
+    }
+
+    #[test]
+    fn unfinished_second_tool_overrides_previous_success() {
+        let calls = crate::encoding::render_tool_calls(&[
+            (json!("read"), json!({"path": "a"})), (json!("write"), json!({"text": "payload"})),
+        ]);
+        let parse = |s: &str, streaming| {
+            let mut parser = StreamParser::with_tools_streaming(ThinkingMode::Chat, true, streaming);
+            let marks: Vec<_> = s.match_indices(DSML).map(|(offset, _)| (offset, ControlMarker::Dsml)).collect();
+            let mut deltas = Vec::new();
+            parser.push_marked(s, &marks, &mut deltas);
+            parser.finish(&mut deltas);
+            parser
+        };
+        for streaming in [true, false] {
+            let cut = parse(&calls[..calls.find("payload").unwrap() + 3], streaming);
+            assert_eq!(cut.tool_calls_seen(), 1);
+            assert_eq!(Finish::from_output(&cut, None, DoneReason::Length), Ok(Finish::Length));
+            assert_eq!(Finish::from_output(&cut, Some(Finish::Stop), DoneReason::Cancelled), Ok(Finish::Length));
+            let malformed = parse(&calls.replace("true\">payload", "false\">payload"), streaming);
+            assert_eq!(malformed.tool_calls_seen(), 1);
+            assert_eq!(Finish::from_output(&malformed, None, DoneReason::Stop), Err(MALFORMED_TOOL));
+            assert_eq!(Finish::from_output(&parse(&calls, streaming), None, DoneReason::Stop), Ok(Finish::ToolCalls));
+        }
+    }
 
     #[test]
     fn context_share_holds_prompt_and_tokens_until_dropped() {

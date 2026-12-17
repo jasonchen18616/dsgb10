@@ -325,7 +325,7 @@ impl SessionTable {
     }
 
     /// Choose the session and the token ids for a prompt. The chosen session is busy until
-    /// `finish` or `abandon`. Returns the plan and the sessions to RELEASE on the engine.
+    /// `finish`, `abandon` or `unplan`. Returns the plan and the sessions to RELEASE on the engine.
     pub fn plan(&mut self, text: &str, tok: &Tokenizer, threads: usize) -> (Plan, Vec<u64>) {
         self.clock += 1;
         // Deterministic prefix match: longest shared prefix, then eligible idle in-place
@@ -611,6 +611,19 @@ impl SessionTable {
         self.sessions.remove(&session_id);
     }
 
+    /// Roll back a plan that never reached SUBMIT. In-place plans still hold the previous
+    /// completed ids and image history; new sessions (including forks) are empty reservations.
+    /// Remove the reservation *before* unpin_fork runs eviction against the table limits.
+    pub fn unplan(&mut self, session_id: u64) {
+        if let Some(s) = self.sessions.get_mut(&session_id) {
+            if s.ids.is_empty() {
+                self.sessions.remove(&session_id);
+            } else {
+                s.busy = false;
+            }
+        }
+    }
+
     /// Drop least recently used idle sessions over the limits; returns their ids.
     /// Protects `keep` (the newly planned session), `base` (its fork parent), and any pinned fork parents.
     fn evict(&mut self, keep: u64, base: u64) -> Vec<u64> {
@@ -690,6 +703,37 @@ mod tests {
         assert!(t.sessions.contains_key(&1));
         let released3 = t.unpin_fork(1);
         assert!(released3.is_empty());
+    }
+
+    #[test]
+    fn unplan_keeps_a_text_continuation_and_removes_empty_reservations() {
+        let mut t = SessionTable::new(1, 1000);
+        let ids: Vec<u32> = (0..100).collect();
+        t.sessions.insert(7, Session {
+            text: "x".repeat(100), ids: ids.clone(), ends: (1..=100).collect(), prompt_len: 90,
+            busy: false, last_used: 1, t_used: 0, kind: SessionKind::Text,
+        });
+        let (p, _) = t.plan_ids((0..120).collect());
+        assert_eq!((p.session_id, p.base_session_id, p.reused), (7, 0, 100));
+        // Two concurrent children pin the same parent; when the parent is rolled back it
+        // becomes idle, but cannot be evicted until both children release their pins.
+        let (a, _) = t.plan_ids(ids.clone());
+        let (b, _) = t.plan_ids(ids.clone());
+        assert_eq!((a.base_session_id, b.base_session_id, t.fork_pins[&7]), (7, 7, 2));
+        t.unplan(p.session_id);
+        assert!(t.unpin_fork(p.base_session_id).is_empty());
+        for fork in [a, b] {
+            t.unplan(fork.session_id);
+            assert!(t.unpin_fork(fork.base_session_id).is_empty());
+            assert!(!t.sessions.contains_key(&fork.session_id));
+        }
+        assert!(t.fork_pins.is_empty() && !t.sessions[&7].busy);
+        assert_eq!(t.sessions[&7].ids, ids);
+        let (retry, _) = t.plan_ids((0..120).collect());
+        assert_eq!((retry.session_id, retry.reused), (7, 100));
+        let (new, _) = t.plan_ids(vec![5000, 5001]);
+        t.unplan(new.session_id);
+        assert_eq!(t.len(), 1);
     }
 
     #[test]
@@ -834,6 +878,31 @@ mod tests {
             t_used: 0,
             kind: SessionKind::Image(ImageHistory { prompt_tokens: n, marks }),
         }
+    }
+
+    #[test]
+    fn unplan_keeps_image_history_and_unpins_after_removing_the_fork() {
+        let ids = vec![0u32, 7, 7, 100, 100, 100, 8];
+        let marks = vec![mark(3, 3, 1)];
+        let mut t = SessionTable::new(1, 1000);
+        t.sessions.insert(1, image_session(1, ids.clone(), marks.clone(), 3));
+        let (fork, released) = t.plan_images(ids.clone(), &[mark(3, 3, 9)]);
+        assert_eq!((fork.base_session_id, fork.reused), (1, 3));
+        assert!(released.is_empty());
+        t.unplan(fork.session_id);
+        assert!(t.unpin_fork(fork.base_session_id).is_empty());
+        assert!(t.fork_pins.is_empty() && t.len() == 1);
+
+        let mut next = ids.clone();
+        next.extend([9, 100, 100, 8]);
+        let (p, _) = t.plan_images(next, &[mark(3, 3, 1), mark(8, 2, 2)]);
+        assert_eq!((p.session_id, p.reused), (1, ids.len()));
+        t.unplan(p.session_id);
+        assert!(t.unpin_fork(p.base_session_id).is_empty());
+        let old = &t.sessions[&1];
+        assert!(!old.busy);
+        assert_eq!(old.ids, ids);
+        assert_eq!(old.kind, SessionKind::Image(ImageHistory { prompt_tokens: ids.len(), marks }));
     }
 
     #[test]
