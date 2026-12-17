@@ -1,17 +1,27 @@
-<h1 align="center">DeepSeek-V4.1-Flash-1214 for 4x DGX Sparks</h1>
+<h1 align="center">dsgb10 — DeepSeek-V4.1-Flash-1214 for 4x DGX Sparks</h1>
 
 <p align="center">
   <img src=".github/banner.webp" alt="DeepSeek-V4.1-Flash-1214 on 4x DGX Sparks" width="100%" />
 </p>
 
 <p align="center">
-  <sub><a href="CHANGELOG.md"><strong>v1.2</strong></a> · by <a href="https://x.com/MiaAI_lab">Mia's AI Lab</a></sub>
+  <sub><strong>dsgb10</strong> · native-vision fork based on <a href="https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks"><strong>Mia's AI Lab v1.2</strong></a> · original by <a href="https://x.com/MiaAI_lab">Mia's AI Lab</a></sub>
   <br><br>
   <a href="https://github.com/sponsors/MiaAI-Lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Sponsor%20me%20on%20GitHub-181717?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor me on GitHub" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
   <a href="https://x.com/MiaAI_lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Follow%20me%20on%20X-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow Mia on X" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
 </p>
 
-Serve [**DeepSeek-V4.1-Flash-1214**](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) at native FP8/FP4 precision with **16M total live KV** (16 × 1M context slots) on four NVIDIA DGX Sparks (GB10, 128 GB each) at tensor-parallel 4, over either a **200G ConnectX-7 RoCE switch** (`./start.sh`) or a **switchless 4-box ConnectX-7 ring** (`./start-switchless.sh`).
+> **Fork attribution.** This repository is **dsgb10**, a fork **based on Mia's AI Lab v1.2**
+> ([MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks))
+> and its engine lineage (`Picom-code/pico-dgx-ds4`, `blaesus/dsgx10`; see `CREDITS.md` and `NOTICE`).
+> The upstream v1.2 engine, benchmarks and recipes remain Mia's work. Our additions are **native
+> in-engine vision**: a CUDA ViT + aligner inside `dsgb10_rank`, Pillow-compatible Rust
+> pre-processing, lease-based image rows (no rows back on the wire), image/result caches,
+> Responses/Anthropic tool-image support, access logging, and the [native-vision
+> notes](ds41f-4xgx10-switchless/docs/native-vision.md). The upstream v1.2 is the baseline; where
+> this README states a fork-specific setting below it is marked as such.
+
+Serve [**DeepSeek-V4.1-Flash-1214**](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) at native FP8/FP4 precision on four NVIDIA DGX Sparks (GB10, 128 GB each) at tensor-parallel 4, over either a **200G ConnectX-7 RoCE switch** (`./start.sh`) or a **switchless 4-box ConnectX-7 ring** (`./start-switchless.sh`). Upstream v1.2 ships **16M total live KV** (16 × 1M context slots); the **dsgb10 deployment runs 12 × 1M slots (12M live KV)** with native vision to keep memory headroom.
 
 ```
 spark1  rank 0: OpenAI (/v1/chat/completions), Anthropic (/v1/messages), /metrics, supervisor
@@ -23,11 +33,11 @@ spark4  rank 3 ┘
 What you get with `./start.sh`:
 
 - **Native FP8/FP4 weights (`DERISKED=0|1`):** defaults to [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (`DERISKED=0`, `8108c1f4`, 510 GB, 96,085 tensors, nothing requantised) — or set `DERISKED=1` for [`Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8`](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8). Auto-downloaded, converted to four `72.38 GiB` rank files + `50.7 GB` Engram shard pairs, synced over ConnectX-7, and GPU CRC-verified on first run.
-- **16M total live KV (16 × 1M context window, `1,048,576` tokens/slot):** 16 simultaneous full-1M slots, prefix reuse, and kept sessions across planned restarts.
-- **Images & video (enabled by default, up to 50 images/frames per request):** Native DeepSeek-V4.1-Flash ViT + aligner side-encoder (`127.0.0.1:18950`) supporting OpenAI `image_url` / `video_url` and Anthropic `image` blocks, with PyAV (`av`) video frame extraction.
+- **16M total live KV (16 × 1M context window, `1,048,576` tokens/slot):** the v1.2 recipe's 16 simultaneous full-1M slots, prefix reuse and kept sessions across planned restarts (this fork's current .189 deployment configures 12 slots).
+- **Native in-engine images (fork; up to 100 images per request, 55,000 image rows per request and in flight):** the DeepSeek-V4.1-Flash ViT + aligner now run **inside `dsgb10_rank` on CUDA** (`engine/vision/`), with Pillow-compatible Rust pre-processing in `dsfront` — no PyTorch/Python/Docker sidecar for images. OpenAI `image_url`, Anthropic `image` and `tool_result` images, and OpenAI Responses `input_image` / `function_call_output` images all use this path. Rows stay inside the engine behind a one-use lease plus SHA-256 digest; engine rows and dsfront pre-processing have bounded LRUs. **Video is not native**: `video_url` still goes through the legacy `tools/vision/vision_encoder.py` + `--vision-addr` path (PyAV), so with no sidecar running, images work and `video_url` does not. See [docs/native-vision.md](ds41f-4xgx10-switchless/docs/native-vision.md).
 - **Strictly lossless by default (`OEA=off`):** DSpark speculative drafting, MXFP4 single-user draft head, learned confidence gate, certified LM head, Gumbel-max coupled drafting (`DSGB10_GSAMPLE=1`), and copy drafts (`--prediction`).
-- **Ready for Claude Code, OpenAI clients, and sparkDash on port `8888` (keyless LAN default):**
-  - OpenAI: `POST /v1/chat/completions`, `GET /v1/models` (`DeepSeek-V4.1-Flash-1214`)
+- **Ready for Claude Code, OpenAI clients, and sparkDash on port `8888` (keyless LAN default; the .189 deployment listens on `9527`):**
+  - OpenAI: `POST /v1/chat/completions`, `POST /v1/responses`, `GET /v1/models` (`DeepSeek-V4.1-Flash-1214`)
   - Anthropic: `POST /v1/messages`, `POST /v1/messages/count_tokens`
   - Monitoring: `GET /health`, `GET /metrics`
 
@@ -150,12 +160,13 @@ Every default is defined in [`scripts/config.sh`](scripts/config.sh). Exported e
 | `MODEL_NAME` | `DeepSeek-V4.1-Flash-1214` | Served model ID (`DeepSeek-V4.1-Flash-1214-DERISKED-FP8` when `DERISKED=1`) |
 | `CHECKPOINT_DIR` | `~/models/hf/DeepSeek-V4.1-Flash-1214` | Local HF checkpoint dir (`...-DERISKED-FP8` when `DERISKED=1`) |
 | `AUTO_DOWNLOAD` | `1` | `1`: auto-download, convert, and distribute weights if missing |
-| `MAX_CTX`, `SLOTS`, `BIG_SLOTS` | `1048576`, `16`, `16` | Context window and slot counts (16 × 1M = 16M live KV) |
+| `MAX_CTX`, `SLOTS`, `BIG_SLOTS` | `1048576`, `16`, `16` | Context window and slot counts (upstream v1.2 default 16 × 1M = 16M live KV; this fork's .189 deployment uses 12 slots) |
 | `ENCODING` | `1214` | `1214`: 1214 `tokenize_prompt` control-token boundaries (`1017` or `v4.1` legacy) |
-| `VISION` | `1` | `1`: enable native ViT + video side-encoder (`0` to disable) |
-| `VISION_MAX_IMAGES` | `50` | Max images or extracted video frames per request |
+| `VISION` | `1` | upstream recipe: enable the legacy video side-encoder (native image vision is loaded by `DSGB10_VISION_WEIGHTS`; see below) |
+| `VISION_MAX_IMAGES` | `100` | Max images or extracted video frames per request (this fork also enforces 100 in `dsfront`) |
 | `VISION_MAX_ROWS`, `VISION_MAX_ROWS_IN_FLIGHT` | `55000`, `55000` | Max vision token rows per request and in-flight on rank 0 |
-| `VISION_PYTHON` | `auto` | Python interpreter with PyTorch+CUDA, Pillow, safetensors, and PyAV (`av`) |
+| `VISION_PYTHON` | `auto` | legacy video side-encoder Python (PyTorch+CUDA, Pillow, safetensors, PyAV); native images do not need it |
+| `DSGB10_VISION_WEIGHTS` (fork) | unset in `config.sh` | rank-0 engine env: path to the native vision manifest (this deployment: `/home/jason/dsgb10/vision/vision_weights.manifest`). Weights are loaded before the session pool is sized; build with `tools/vision/pack_native.py`. |
 | `OEA` | `off` | `off` for strictly lossless multi-user MoE; `4,12,9` for opt-in +15–16% c16 tok/s |
 | `THINKING` | `0` | `0`: off unless requested; `1`: on by default |
 | `DRY_RUN` | `0` | `1`: print resolved configuration and exit |
@@ -164,6 +175,8 @@ Every default is defined in [`scripts/config.sh`](scripts/config.sh). Exported e
 
 See [`CREDITS.md`](CREDITS.md) and [`NOTICE`](NOTICE) for full authorship and licence notices.
 
+- **Base release:** Mia's AI Lab ([`@MiaAI-Lab`](https://github.com/MiaAI-Lab)) — [`DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks) **v1.2** (MIT); this fork is built on that release.
+- **dsgb10 native-vision fork additions:** in-engine CUDA ViT/aligner (`engine/vision`), Pillow-compatible Rust pre-processing, lease-based rows transfer, rows/pre-processing caches, tool-image adapter fixes, access logging and docs (MIT, same licence).
 - **Native GB10 engine, kernels, RoCE ring, drafter, and Rust frontend:** authored by Andy Shu ([`@blaesus`](https://github.com/blaesus)) in [`blaesus/dsgx10`](https://github.com/blaesus/dsgx10) (MIT).
 - **Multi-user serving, 1M context, wide-step batching, stack4, stack5, and copy drafts:** authored by Pico (Patrick Moorhead, [`@Picom-code`](https://github.com/Picom-code)) in [`Picom-code/pico-dgx-ds4`](https://github.com/Picom-code/pico-dgx-ds4) (MIT).
 - **Model weights, reference code, DSpark drafter, and chat encoding:** authored by DeepSeek ([`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214), MIT).

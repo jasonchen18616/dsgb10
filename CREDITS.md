@@ -2,6 +2,11 @@
 
 This repository builds on upstream open-source work and community pull requests. Every component's author and licence is listed below; see also [`NOTICE`](NOTICE) and [`LICENSE`](LICENSE).
 
+## Base release and this fork
+
+- **Mia's AI Lab ([`@MiaAI-Lab`](https://github.com/MiaAI-Lab)) — [`DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks) v1.2 (MIT):** authored the v1.2 release on which this fork is based: the DeepSeek-V4.1-Flash-1214 recipe harness, 16-slot 1M-context serving recipe and benchmarks.
+- **dsgb10 native-vision fork additions (MIT, same licence):** in-engine CUDA vision tower + aligner (`engine/vision`), Pillow-compatible image pre-processing in Rust, lease-based image rows transfer, image/pre-processing caches, Responses/Anthropic tool-image adapter fixes, access logging and the native-vision documentation (`docs/native-vision.md`).
+
 ## Core engine and fork
 
 - **Andy Shu ([`@blaesus`](https://github.com/blaesus)) — [`blaesus/dsgx10`](https://github.com/blaesus/dsgx10) (MIT):** authored the from-scratch C++/CUDA GB10 (`sm_121a`) inference engine, FP8/FP4 kernels, ConnectX-7 RoCE ring, Engram store, DSpark drafter integration, `service.sh` supervisor, and the `dsfront` Rust frontend.

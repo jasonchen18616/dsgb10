@@ -230,12 +230,14 @@ checkout is read-only there).
 
 ## Attribution and licence
 
-This repository is a fork of `blaesus/dsgx10` (MIT, Copyright (c) 2026 Andy Shu), via the
-`Picom-code/pico-dgx-ds4` fork, and keeps `LICENSE`, `NOTICE` and `CREDITS.md` intact. The native
-vision additions are covered by the same MIT licence. Publishing a separate GitHub repository or
-fork is allowed: keep the original copyright / licence / notices, do not redistribute model
-weights unless their own licence allows it (DeepSeek's checkpoint is MIT), and add a short credit
-for the native-vision work.
+This repository (`dsgb10`) is based on **Mia's AI Lab v1.2**
+([`MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks),
+MIT) and the engine lineage of `Picom-code/pico-dgx-ds4` and `blaesus/dsgx10` (MIT, Copyright
+(c) 2026 Andy Shu). `LICENSE`, `NOTICE` and `CREDITS.md` are kept intact. The native vision
+additions are covered by the same MIT licence. Publishing a separate GitHub repository or fork is
+allowed: keep the original copyright / licence / notices, do not redistribute model weights unless
+their own licence allows it (DeepSeek's checkpoint is MIT), and add a short credit for the
+native-vision work.
 
 Measurements above were taken on the test fleet (`192.168.1.189`, 4 x GB10, 12-slot service with
 1M context) on 2026-12-16 and the following morning; use them as observed data, not as a guarantee
