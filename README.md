@@ -13,6 +13,8 @@
 
 **dsgb10** serves [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) on four NVIDIA DGX Sparks. It's built for coding and computer-use agents that read large repositories, call tools and bring screenshots back into the same conversation.
 
+**New on `main` (after RC2): [DeepSeek Messages dynamic tools](#deepseek-messages-dynamic-tools).** Installing or disabling a plugin mid-session no longer requires rewriting the initial tool list. If you see `unsupported block type tool_addition`, rebuild the rank-0 frontend from `main`, not the RC2 tag.
+
 **An agent has already read 180,000 tokens. Should it read them all again when you add screenshots?** In our [RC2 test](#what-changed-in-rc2), dsgb10 reused that history, encoded two new screenshots and returned the first text in **0.487 seconds**. The previous build reread the entire conversation and took **13.116 seconds**.
 
 | Deployment | Native images | Client APIs |
@@ -31,6 +33,7 @@ Follow a screenshot from a tool result through the Rust frontend, the CUDA visio
 | Resends a long image history | Skips images already covered by KV. For the rest, stages only the current window and shares BF16 image rows over the GPU ring. A same-size replacement is checked by fingerprint, not dimensions alone. | [Pager](ds41f-4xgx10-switchless/engine/server/vision_pager.h) · [Transport](ds41f-4xgx10-switchless/engine/comm/collectives.cu) · [Disk cache](ds41f-4xgx10-switchless/engine/server/vision_disk.h) |
 | Starts another long conversation while one is generating | Chooses prefill work by **uncached** length and active streams. Decoders run between layer slices, and an eligible solo request can carry its copy matcher across pauses. | [Scheduler](ds41f-4xgx10-switchless/engine/server/weave.h) · [Copy resume](ds41f-4xgx10-switchless/engine/server/copy.h) |
 | Continues a tool loop with `previous_response_id` | Shares earlier turns and inline image sources across branches. Clients can send just the next input instead of a growing archive. | [Responses](ds41f-4xgx10-switchless/frontend/src/responses.rs) · [Image history](ds41f-4xgx10-switchless/frontend/src/history_images.rs) |
+| Changes tools during a Messages conversation | Defers schemas until activation, replays additions and removals in order, and checks new calls against the active names before streaming them. | [Tool replay](ds41f-4xgx10-switchless/frontend/src/anthropic/tool_updates.rs) · [Protocol](ds41f-4xgx10-switchless/docs/anthropic.md#dynamic-tools-in-deepseek-messages) |
 
 [Project lineage and credits](#credits) · [Native vision design](ds41f-4xgx10-switchless/docs/native-vision.md) · [Serving protocol](ds41f-4xgx10-switchless/docs/protocol.md)
 
@@ -169,8 +172,22 @@ Custom launchers must install the rebuilt `frontend/target/release/dsfront`. A f
 |---|---|
 | OpenAI Responses | `POST /v1/responses` · `GET /v1/responses/{id}` · `POST /v1/responses/{id}/cancel` |
 | OpenAI Chat | `POST /v1/chat/completions` · `GET /v1/models` |
-| Anthropic Messages | `POST /v1/messages` · `POST /v1/messages/count_tokens` |
+| Anthropic / DeepSeek Messages | `POST /v1/messages` · `POST /v1/messages/count_tokens` |
 | Operations | `GET /health` · `GET /metrics` |
+
+### DeepSeek Messages dynamic tools
+
+**DeepSeek Harness 用户：** 如果在对话中安装插件后遇到 `unsupported block type tool_addition`，请使用 `main` 上的新前端。升级后可以在原会话继续，不需要删除历史或重装插件。客户端需要保留工具声明及更新记录；重启后首次请求可能需要重新预填充。
+
+On an RC2 fleet, build only `dsfront` on rank 0. From a clean checkout with your site configuration backed up, run `git fetch origin main`, `git switch --detach origin/main` and `(cd ds41f-4xgx10-switchless/frontend && cargo build --locked --release)`. Then preview, drain and restart as [above](#upgrade-from-rc1). Keep the tokenizer, rank binaries and weights. No new launch flags are required.
+
+Declare a tool once in `tools` with `defer_loading: true`. After a user or tool-result turn, append an update **inside `messages`**:
+
+```json
+{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_reference","name":"lookup"}}]}
+```
+
+Use `tool_removal` with the same reference to deactivate it. Keep the declaration and previous updates when replaying history. A changed schema or a client that rebuilds the initial catalog can still cause a cache miss. [Complete example, validation and limits](ds41f-4xgx10-switchless/docs/anthropic.md#dynamic-tools-in-deepseek-messages) · [Loopback regression test](ds41f-4xgx10-switchless/frontend/tools/dynamic_tools_test.py)
 
 ### Send only the next screenshot
 

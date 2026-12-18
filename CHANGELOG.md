@@ -2,6 +2,12 @@
 
 Detailed upstream engine history is preserved in [`CHANGES.md`](CHANGES.md).
 
+## Unreleased — 2026-12-19 — DeepSeek Messages dynamic tools
+
+- **Frontend only, after RC2.** Fix the HTTP 400 `unsupported block type tool_addition` when a client changes tools mid-conversation. Rebuild `dsfront` on rank 0 from `main`; no worker, weight or launcher changes.
+- Replay `defer_loading`, `tool_addition`, `tool_removal` and named `tool_reference` blocks per request for generation and token counting. Retain old calls and schemas in their historical positions; prevent inactive names from becoming new executable tool calls, including over SSE.
+- Advertise `api_capabilities.anthropic_messages.tool_update: in-history` through `/v1/models`. See [protocol and upgrade notes](README.md#deepseek-messages-dynamic-tools) and [regression tests](ds41f-4xgx10-switchless/docs/anthropic.md#dynamic-tools-in-deepseek-messages).
+
 ## v1.6.0-rc.2 — 2026-12-18 — recommended release candidate
 
 [Upgrade from RC1](README.md#upgrade-from-rc1) · [First-image test](ds41f-4xgx10-switchless/docs/native-vision.md#first-image-prefix-regression-2026-12-18)

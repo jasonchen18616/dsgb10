@@ -20,7 +20,7 @@
 //! and renders those, as the model wrote them, when the call comes back.
 
 use crate::encoding::Delta;
-use crate::server::{admit, check_auth, collect, dump, prepare, start, stream, ApiError, App, End, Finish, Flavor, Wire};
+use crate::server::{admit_with_tools, check_auth, collect, dump, prepare_with_tools, start, stream, ApiError, App, End, Finish, Flavor, Wire};
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -32,6 +32,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
+
+mod tool_updates;
+use tool_updates::ToolReplay;
 
 /// A prefix of the system prompt parts that are dropped: Claude Code's `x-anthropic-billing-header: …`
 /// part changes with every request, and kept, it would end the reusable prefix at the first tokens.
@@ -105,26 +108,24 @@ impl ToolMemory {
 /// if the server still knows them (by id and name), else the input the client sent.
 pub type Recall<'a> = &'a dyn Fn(&str, &str) -> Option<String>;
 
+fn system_part(i: usize, b: &Value) -> Result<&str, String> {
+    match b {
+        Value::String(s) => Ok(s),
+        Value::Object(o) => match (o.get("type").and_then(Value::as_str), o.get("text")) {
+            (None | Some("text"), Some(Value::String(t))) => Ok(t),
+            (Some("text"), _) => Err(format!("system[{i}].text must be a string")),
+            (t, _) => Err(format!("system[{i}]: unsupported block type {}", t.unwrap_or("(none)"))),
+        },
+        _ => Err(format!("system[{i}] must be a text block")),
+    }
+}
+
 /// The text of a system prompt: a string, or a list of text blocks (or strings), joined by blank lines.
 fn system_text(v: Option<&Value>) -> Result<Option<String>, String> {
     let parts: Vec<String> = match v {
         None | Some(Value::Null) => return Ok(None),
         Some(Value::String(s)) => vec![s.clone()],
-        Some(Value::Array(items)) => {
-            let mut parts = Vec::new();
-            for (i, b) in items.iter().enumerate() {
-                match b {
-                    Value::String(s) => parts.push(s.clone()),
-                    Value::Object(o) => match (o.get("type").and_then(Value::as_str), o.get("text")) {
-                        (None | Some("text"), Some(Value::String(t))) => parts.push(t.clone()),
-                        (Some("text"), _) => return Err(format!("system[{i}].text must be a string")),
-                        (t, _) => return Err(format!("system[{i}]: unsupported block type {}", t.unwrap_or("(none)"))),
-                    },
-                    _ => return Err(format!("system[{i}] must be a text block")),
-                }
-            }
-            parts
-        }
+        Some(Value::Array(items)) => items.iter().enumerate().map(|(i, b)| system_part(i, b).map(str::to_owned)).collect::<Result<_, _>>()?,
         Some(_) => return Err("system must be a string or a list of text blocks".into()),
     };
     let kept: Vec<String> = parts.into_iter().filter(|p| !p.trim_start().starts_with(DROPPED_SYSTEM_PREFIX)).collect();
@@ -259,11 +260,14 @@ fn tool_result_content(b: &Value, at: &str) -> Result<Value, String> {
 /// message per tool result (first, the order the encoding merges them in) and then one user message
 /// with the rest, and a system message within the conversation (Claude Code sends its environment
 /// that way) as a system message, which the encoding renders where it stands.
-fn convert_message(i: usize, m: &Value, out: &mut Vec<Value>, recall: Recall) -> Result<(), String> {
+fn convert_message(i: usize, m: &Value, out: &mut Vec<Value>, recall: Recall, tools: &mut ToolReplay) -> Result<(), String> {
     let o = m.as_object().ok_or(format!("messages[{i}] is not an object"))?;
     let role = match o.get("role").and_then(Value::as_str) {
         Some(r @ ("user" | "assistant")) => r,
         Some("system") => {
+            if let Some(blocks) = o.get("content").and_then(Value::as_array).filter(|bs| bs.iter().any(tool_updates::is_update)) {
+                return tools.system(i, blocks, out);
+            }
             let text = system_text(o.get("content")).map_err(|e| format!("messages[{i}]: {e}"))?;
             out.push(json!({"role": "system", "content": text.unwrap_or_default()}));
             return Ok(());
@@ -283,6 +287,9 @@ fn convert_message(i: usize, m: &Value, out: &mut Vec<Value>, recall: Recall) ->
         Some(Value::Array(blocks)) => blocks,
         Some(_) => return Err(format!("messages[{i}].content must be a string or a list of content blocks")),
     };
+    if let Some(j) = blocks.iter().position(tool_updates::is_update) {
+        return Err(format!("messages[{i}].content[{j}]: tool updates require role system"));
+    }
     let kind_of = |b: &Value| b.get("type").and_then(Value::as_str).map(str::to_string);
     if role == "assistant" {
         let (mut reasoning, mut has_thinking, mut text, mut calls) = (String::new(), false, String::new(), Vec::new());
@@ -379,6 +386,13 @@ fn effort_for_budget(budget: i64) -> &'static str {
     }
 }
 
+/// A translated Messages request. Only this adapter can supply in-history declarations
+/// and an independently computed set of names allowed in the next answer.
+pub struct Translated {
+    pub chat: Value,
+    pub active_tools: Option<HashSet<String>>,
+}
+
 /// The OpenAI-shaped request (the chat route's) that an Anthropic Messages request asks for.
 ///
 /// - thinking: `enabled` and `adaptive` switch thinking on (the model has no adaptive mode), `disabled`
@@ -388,7 +402,7 @@ fn effort_for_budget(budget: i64) -> &'static str {
 ///   `thinking.budget_tokens`; it says how much only, so on its own it does not switch thinking on.
 /// - tool_choice `none` offers no tools; `auto`, `any` and `tool` offer them all (the model cannot be
 ///   made to call one).
-pub fn to_chat_request(req: &Value, recall: Recall) -> Result<Value, String> {
+pub fn to_chat_request(req: &Value, recall: Recall) -> Result<Translated, String> {
     let r = req.as_object().ok_or("the request body must be a JSON object")?;
     let mut messages = Vec::new();
     if let Some(sys) = system_text(r.get("system"))? {
@@ -398,21 +412,13 @@ pub fn to_chat_request(req: &Value, recall: Recall) -> Result<Value, String> {
     if msgs.is_empty() {
         return Err("messages must not be empty".into());
     }
+    let mut tools = ToolReplay::new(req)?;
     for (i, m) in msgs.iter().enumerate() {
-        convert_message(i, m, &mut messages, recall)?;
+        convert_message(i, m, &mut messages, recall, &mut tools)?;
     }
     let mut out = Map::new();
     out.insert("messages".into(), Value::Array(messages));
-    match r.get("tools") {
-        None | Some(Value::Null) => {}
-        Some(Value::Array(ts)) => {
-            let tools: Vec<Value> = ts.iter().enumerate().map(|(i, t)| convert_tool(i, t)).collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect();
-            if !tools.is_empty() {
-                out.insert("tools".into(), Value::Array(tools));
-            }
-        }
-        Some(_) => return Err("tools must be a list".into()),
-    }
+    let active_tools = tools.finish(req, &mut out)?;
     if let Some(tc) = r.get("tool_choice").filter(|v| !v.is_null()) {
         match tc.get("type").and_then(Value::as_str) {
             Some("none") => {
@@ -453,7 +459,7 @@ pub fn to_chat_request(req: &Value, recall: Recall) -> Result<Value, String> {
     if let Some(e) = effort {
         out.insert("chat_template_kwargs".into(), json!({"reasoning_effort": e}));
     }
-    Ok(Value::Object(out))
+    Ok(Translated { chat: Value::Object(out), active_tools })
 }
 
 // ------------------------------------------------------------------ the answer
@@ -694,11 +700,10 @@ impl Wire for AnthropicWire {
 }
 
 /// The request's JSON and its translation, or the error to answer with.
-fn read_request(app: &App, peer: IpAddr, headers: &HeaderMap, body: &[u8]) -> Result<(Value, Value), ApiError> {
+fn read_request(app: &App, peer: IpAddr, headers: &HeaderMap, body: &[u8]) -> Result<Translated, ApiError> {
     check_auth(app, headers)?;
     let req: Value = serde_json::from_slice(body).map_err(|e| ApiError::bad_request(format!("invalid JSON: {e}")))?;
-    let chat = to_chat_request(&req, &app.tool_memory.request_recall(peer)).map_err(ApiError::bad_request)?;
-    Ok((req, chat))
+    to_chat_request(&req, &app.tool_memory.request_recall(peer)).map_err(ApiError::bad_request)
 }
 
 // A returned tool ID now grants access to remembered arguments. Message IDs
@@ -733,7 +738,7 @@ pub async fn messages(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInf
         Err(e) => return fail(e),
     };
     drop(permit);
-    let chat = match to_chat_request(&req, &app.tool_memory.request_recall(peer)) {
+    let Translated { chat, active_tools } = match to_chat_request(&req, &app.tool_memory.request_recall(peer)) {
         Ok(x) => x,
         Err(e) => return fail(ApiError::bad_request(e)),
     };
@@ -748,7 +753,7 @@ pub async fn messages(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInf
             return fail(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "could not allocate message ID"));
         }
     };
-    let mut a = match admit(&app, chat, Some(req), received_at).await {
+    let mut a = match admit_with_tools(&app, chat, Some(req), received_at, active_tools).await {
         Ok(a) => a,
         Err(e) => return fail(e),
     };
@@ -780,13 +785,13 @@ pub async fn messages(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInf
 /// count as their placeholders). The engine is not involved.
 pub async fn count_tokens(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, body: Bytes) -> Response {
     let fail = |e: ApiError| e.response_as(Flavor::Anthropic);
-    let (_, mut chat) = match read_request(&app, peer.ip().to_canonical(), &headers, &body) {
+    let Translated { mut chat, active_tools } = match read_request(&app, peer.ip().to_canonical(), &headers, &body) {
         Ok(x) => x,
         Err(e) => return fail(e),
     };
     drop(body);
     chat.as_object_mut().unwrap().remove("stream");
-    let p = match prepare(&app.cfg, &chat) {
+    let p = match prepare_with_tools(&app.cfg, &chat, active_tools) {
         Ok(p) => p,
         Err(e) => return fail(ApiError::bad_request(e)),
     };
@@ -803,11 +808,11 @@ pub async fn count_tokens(State(app): State<Arc<App>>, ConnectInfo(peer): Connec
 mod tests {
     use super::*;
     use crate::encoding::{Encoding, ThinkingMode};
-    use crate::server::{tests::cfg, ServerConfig, Usage};
+    use crate::server::{prepare, tests::cfg, ServerConfig, Usage};
     const PEER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
 
     fn chat(req: Value) -> Value {
-        to_chat_request(&req, &|_, _| None).unwrap_or_else(|e| panic!("{req}: {e}"))
+        to_chat_request(&req, &|_, _| None).unwrap_or_else(|e| panic!("{req}: {e}")).chat
     }
 
     fn prompt(cfg: &ServerConfig, req: &Value) -> String {
@@ -1056,7 +1061,7 @@ mod tests {
                 {"type": "tool_result", "tool_use_id": ids[1], "content": "edited"}]}));
             let first = format!("{turn1}{generated}");
             let recalled = to_chat_request(&req(&messages), &memory.request_recall(PEER)).unwrap();
-            let turn2 = prompt(&cfg, &recalled);
+            let turn2 = prompt(&cfg, &recalled.chat);
             assert!(turn2.starts_with(&first), "{encoding:?}\nturn 1 + output:\n{first:?}\nturn 2:\n{turn2:?}");
             // as sent, the prompt leaves the previous turn's inside the model's output
             assert!(!prompt(&cfg, &chat(req(&messages))).starts_with(&first));

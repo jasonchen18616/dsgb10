@@ -183,6 +183,12 @@ impl EngineClient {
         self.inner.info.borrow().clone()
     }
 
+    /// Advertise image input only when the connected rank reports native vision.
+    pub(crate) fn has_vision(&self) -> bool {
+        let c = self.inner.conn.lock().unwrap();
+        c.tx.is_some() && (c.hints.is_some() || c.paged_epoch.is_some())
+    }
+
     pub(crate) fn generation_tokens(&self) -> u64 {
         self.inner.generation_tokens.load(Ordering::Relaxed)
     }
@@ -428,6 +434,7 @@ mod tests {
         hello[6..8].copy_from_slice(&caps.to_le_bytes());
         peer.write_all(&hello).await.unwrap();
         assert!(client.wait_connected(Duration::from_secs(2)).await.is_some());
+        assert_eq!(client.has_vision(), caps & (CAP_VISION_LOOKUP | crate::protocol::CAP_VISION_PAGED) != 0);
         (client, peer)
     }
 

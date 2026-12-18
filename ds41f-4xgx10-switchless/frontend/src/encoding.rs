@@ -1324,6 +1324,7 @@ enum ToolBlock {
     Idle,
     Pending,
     Malformed,
+    Unavailable,
 }
 
 const CALLS_END: &str = "</｜DSML｜ calls>";
@@ -1358,6 +1359,7 @@ pub struct StreamParser {
     name: String,
     args: Vec<(String, String, String)>,
     tools: bool,
+    pub(crate) active_tools: Option<std::sync::Arc<std::collections::HashSet<String>>>,
     /// When true, structural markers (</think>, EOS, ｜DSML｜) only match at byte offsets that
     /// originated from their actual special-token IDs (ordinary BPE spellings remain content).
     provenance: bool,
@@ -1396,6 +1398,7 @@ impl StreamParser {
     fn build(mode: ThinkingMode, tools: bool, provenance: bool, stream_tools: bool) -> Self {
         StreamParser {
             tools,
+            active_tools: None,
             phase: if mode == ThinkingMode::Thinking {
                 Phase::Reasoning
             } else if tools {
@@ -1434,6 +1437,14 @@ impl StreamParser {
     /// Unlike an interrupted but still valid prefix, this cannot be fixed by more tokens.
     pub fn tool_call_malformed(&self) -> bool {
         self.block == ToolBlock::Malformed
+    }
+
+    pub(crate) fn tool_error(&self) -> Option<&'static str> {
+        match self.block {
+            ToolBlock::Malformed => Some("Malformed DSML tool invocation"),
+            ToolBlock::Unavailable => Some("Model requested a tool not active in this Messages request"),
+            _ => None,
+        }
     }
 
     pub fn push(&mut self, text: &str, out: &mut Vec<Delta>) {
@@ -1825,6 +1836,13 @@ impl StreamParser {
                         if (self.provenance || self.stream_tools) && (name.trim().is_empty() || self.stray_control(p)) {
                             self.fail(out);
                             continue;
+                        }
+                        // Never announce a tool_use (even a provisional SSE start) for an inactive name.
+                        if self.active_tools.as_ref().is_some_and(|names| !names.contains(&name)) {
+                            self.block = ToolBlock::Unavailable;
+                            self.phase = Phase::Done;
+                            self.buf.clear();
+                            return;
                         }
                         if self.stream_tools {
                             out.push(Delta::ToolCallStart(self.calls, name));

@@ -25,7 +25,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use serde_json::{json, Map, Value};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -482,9 +482,13 @@ async fn models(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     // OpenAI's list, with the fields of Anthropic's beside them (type, display_name, created_at; has_more,
     // first_id, last_id), so that either kind of client reads it
     let name = &app.cfg.model_name;
+    let inputs = if app.engine.has_vision() { json!(["text", "image"]) } else { json!(["text"]) };
     let body = json!({"object": "list", "data": [{
         "id": name, "object": "model", "created": 0, "owned_by": "dsgb10",
         "root": name, "max_model_len": max_len,
+        "api_capabilities": {"anthropic_messages": {"tool_update": "in-history", "system_prompt_update": "in-history"}},
+        "context_window": max_len, "max_output_tokens": app.cfg.max_tokens_cap,
+        "input_modalities": inputs, "output_modalities": ["text"],
         "type": "model", "display_name": name, "created_at": "1970-01-01T00:00:00Z"}],
         "has_more": false, "first_id": name, "last_id": name});
     (StatusCode::OK, [("content-type", "application/json")], body.to_string()).into_response()
@@ -498,6 +502,8 @@ pub struct Prepared {
     pub special_spans: Option<Vec<(usize, usize)>>,
     pub mode: ThinkingMode,
     pub tools: bool,
+    /// Only dynamic Messages requests constrain generated names by their final tool set.
+    active_tools: Option<Arc<HashSet<String>>>,
     pub stream: bool,
     pub include_usage: bool,
     pub max_tokens: u32,
@@ -517,6 +523,16 @@ pub struct Prepared {
     /// copy drafts: the texts of the request's `prediction` (OpenAI's predicted outputs), in order; empty
     /// for none or for a shape this server does not know
     pub prediction: Vec<String>,
+}
+
+impl Prepared {
+    fn parser(&self) -> StreamParser {
+        // Even after the last removal, an authenticated call must be checked, not
+        // returned as raw DSML. Static requests keep their usual no-tools mode.
+        let mut parser = StreamParser::with_tools_streaming(self.mode, self.tools || self.active_tools.is_some(), self.stream);
+        parser.active_tools = self.active_tools.clone();
+        parser
+    }
 }
 
 /// The request's `prediction` as texts: `{"type": "content", "content": "text"}` or `"content": [{"type":
@@ -721,6 +737,10 @@ fn convert_messages(msgs: &[Value], vision: bool) -> Result<Vec<Value>, String> 
 }
 
 pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
+    prepare_with_tools(cfg, req, None)
+}
+
+pub(crate) fn prepare_with_tools(cfg: &ServerConfig, req: &Value, active_tools: Option<HashSet<String>>) -> Result<Prepared, String> {
     let r = req.as_object().ok_or("the request body must be a JSON object")?;
     let msgs = r.get("messages").and_then(Value::as_array).ok_or("messages must be a list")?;
     if msgs.is_empty() {
@@ -733,6 +753,15 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     }
     let mut messages = convert_messages(msgs, true)?;
     messages.iter_mut().for_each(crate::encoding::neutralize_image_placeholder);
+    // Only the Messages adapter produces trusted, in-history tool declarations.
+    // Never let Chat or Responses bypass their top-level tool settings this way.
+    if active_tools.is_some() {
+        for (src, dst) in msgs.iter().zip(&mut messages) {
+            if let Some(ts) = src.get("tools").and_then(Value::as_array).filter(|_| src["role"] == "system") {
+                dst["tools"] = Value::Array(ts.iter().map(tool_payload).collect::<Result<_, _>>()?);
+            }
+        }
+    }
     // OpenAI chat's response_format is rendered by the encoder as a schema instruction on the
     // first system message. The Responses route synthesizes it from text.format; accepting the
     // top-level field here also lets chat clients use the same encoder support.
@@ -749,11 +778,12 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
         Some(Value::Array(ts)) if !ts.is_empty() && !tool_choice_none => ts.iter().map(tool_payload).collect::<Result<_, _>>()?,
         _ => Vec::new(),
     };
+    let has_tools = active_tools.as_ref().map_or(!tools.is_empty(), |names| !names.is_empty());
     if !tools.is_empty() {
         if messages[0]["role"] != "system" {
             messages.insert(0, json!({"role": "system", "content": ""}));
         }
-        messages[0].as_object_mut().unwrap().insert("tools".into(), Value::Array(tools.clone()));
+        messages[0].as_object_mut().unwrap().insert("tools".into(), Value::Array(tools));
     }
 
     // Thinking and effort. A request that sends what it sent before is answered as before:
@@ -852,7 +882,8 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
         prompt,
         special_spans,
         mode,
-        tools: !tools.is_empty(),
+        tools: has_tools,
+        active_tools: active_tools.map(Arc::new),
         stream,
         include_usage,
         max_tokens,
@@ -873,8 +904,6 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
 
 // ------------------------------------------------------------------ generation
 
-const MALFORMED_TOOL: &str = "Malformed DSML tool invocation";
-
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Finish {
     Stop,
@@ -885,8 +914,8 @@ pub(crate) enum Finish {
 impl Finish {
     fn from_output(parser: &StreamParser, stopped: Option<Finish>, reason: DoneReason) -> Result<Self, &'static str> {
         // A final decoder/stop-matcher flush can expose a parse error even after engine DONE.
-        if parser.tool_call_malformed() {
-            return Err(MALFORMED_TOOL);
+        if let Some(error) = parser.tool_error() {
+            return Err(error);
         }
         // A previous successful call must not make a cut-off second invocation executable.
         Ok(if parser.tool_call_incomplete() {
@@ -1066,7 +1095,7 @@ impl Gen {
                             None
                         };
                         let hit = self.push_stop_text(&text, marker, out);
-                        if self.parser.tool_call_malformed() {
+                        if self.parser.tool_error().is_some() {
                             break;
                         }
                         if hit {
@@ -1087,8 +1116,8 @@ impl Gen {
                         }
                     }
                     // Do not keep decoding invisible tokens. Also check a stop ID's flush.
-                    if self.parser.tool_call_malformed() {
-                        return self.fail(MALFORMED_TOOL.into());
+                    if let Some(error) = self.parser.tool_error() {
+                        return self.fail(error.into());
                     }
                     if !out.is_empty() {
                         return None;
@@ -1409,7 +1438,7 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
         stop_in_bytes: 0,
         stop_out_bytes: 0,
         pending_markers: Vec::new(),
-        parser: StreamParser::with_tools_streaming(p.mode, p.tools, p.stream),
+        parser: p.parser(),
         dec: StreamDecoder::default(),
         ids: Vec::new(),
         kept: 0,
@@ -1554,7 +1583,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         stop_in_bytes: 0,
         stop_out_bytes: 0,
         pending_markers: Vec::new(),
-        parser: StreamParser::with_tools_streaming(p.mode, p.tools, p.stream),
+        parser: p.parser(),
         dec: StreamDecoder::default(),
         ids: Vec::new(),
         kept: 0,
@@ -1585,7 +1614,12 @@ pub(crate) struct Admitted {
 /// What every generating route does with an OpenAI-shaped request before it answers: video expanded,
 /// the prompt rendered, and the gate. `record` is what --dump-dir writes as the
 /// request (the client's own body when the route translated it), by default `req` itself.
-pub(crate) async fn admit(app: &Arc<App>, mut req: Value, record: Option<Value>, received_at: Instant) -> Result<Admitted, ApiError> {
+pub(crate) async fn admit(app: &Arc<App>, req: Value, record: Option<Value>, received_at: Instant) -> Result<Admitted, ApiError> {
+    admit_with_tools(app, req, record, received_at, None).await
+}
+
+pub(crate) async fn admit_with_tools(app: &Arc<App>, mut req: Value, record: Option<Value>, received_at: Instant,
+                                    active_tools: Option<HashSet<String>>) -> Result<Admitted, ApiError> {
     let has_media = req.get("messages").and_then(Value::as_array).map_or(false, |ms| {
         ms.iter().any(|m| {
             m.get("content").and_then(Value::as_array).map_or(false, |parts| {
@@ -1603,7 +1637,7 @@ pub(crate) async fn admit(app: &Arc<App>, mut req: Value, record: Option<Value>,
     if let Err(e) = crate::video::expand(&mut req, app.cfg.vision_addr.as_deref()).await {
         return Err(if e.starts_with("cannot read") { ApiError::bad_request(e) } else { ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", e) });
     }
-    let p = prepare(&app.cfg, &req).map_err(ApiError::bad_request)?;
+    let p = prepare_with_tools(&app.cfg, &req, active_tools).map_err(ApiError::bad_request)?;
     // The parsed request is only read again by --dump-dir's record.
     let req = if app.cfg.dump_dir.is_some() { record.unwrap_or(req) } else { Value::Null };
     // While the engine is down (the ring lent to a job, or a restart) a request waits at the gate. A
@@ -2105,8 +2139,53 @@ pub(crate) mod tests {
             assert_eq!(Finish::from_output(&cut, Some(Finish::Stop), DoneReason::Cancelled), Ok(Finish::Length));
             let malformed = parse(&calls.replace("true\">payload", "false\">payload"), streaming);
             assert_eq!(malformed.tool_calls_seen(), 1);
-            assert_eq!(Finish::from_output(&malformed, None, DoneReason::Stop), Err(MALFORMED_TOOL));
+            assert_eq!(Finish::from_output(&malformed, None, DoneReason::Stop), Err("Malformed DSML tool invocation"));
             assert_eq!(Finish::from_output(&parse(&calls, streaming), None, DoneReason::Stop), Ok(Finish::ToolCalls));
+        }
+    }
+
+    #[test]
+    fn dynamic_messages_check_names_before_streaming_or_emitting_calls() {
+        use crate::anthropic::to_chat_request;
+        for streaming in [true, false] {
+            let req = json!({"tools":[{"name":"old"},{"name":"new","defer_loading":true},{"name":"later","defer_loading":true}],
+                "stream":streaming,"messages":[{"role":"user","content":"go"},{"role":"system","content":[
+                    {"type":"tool_removal","tool":{"type":"tool_reference","name":"old"}},
+                    {"type":"tool_addition","tool":{"type":"tool_reference","name":"new"}}]}]});
+            let t = to_chat_request(&req, &|_, _| None).unwrap();
+            let prepared = prepare_with_tools(&cfg(), &t.chat, t.active_tools).unwrap();
+            for name in ["new", "old", "later", "invented"] {
+                let mut parser = prepared.parser();
+                let mut deltas = vec![];
+                let text = crate::encoding::render_tool_calls(&[(json!(name), json!({"x":42}))]);
+                for (i, c) in text.char_indices() {
+                    let marks: &[(usize, ControlMarker)] = if text[i..].starts_with(DSML) { &[(0, ControlMarker::Dsml)] } else { &[] };
+                    parser.push_marked(&text[i..i + c.len_utf8()], marks, &mut deltas);
+                }
+                parser.finish(&mut deltas);
+                let result = Finish::from_output(&parser, None, DoneReason::Stop);
+                if name == "new" {
+                    assert_eq!(result, Ok(Finish::ToolCalls));
+                    assert_eq!(parser.tool_calls_seen(), 1);
+                } else {
+                    assert!(result.unwrap_err().contains("not active"));
+                    assert!(deltas.is_empty(), "{name}: {deltas:?}");
+                }
+            }
+            let all_removed = json!({"stream":streaming,"tools":[{"name":"old"}],"messages":[
+                {"role":"user","content":"go"},{"role":"system","content":[
+                    {"type":"tool_removal","tool":{"type":"tool_reference","name":"old"}}]}]});
+            let empty = to_chat_request(&all_removed, &|_, _| None).unwrap();
+            let mut parser = prepare_with_tools(&cfg(), &empty.chat, empty.active_tools).unwrap().parser();
+            let text = crate::encoding::render_tool_calls(&[(json!("old"), json!({}))]);
+            let marks: Vec<_> = text.match_indices(DSML).map(|(offset, _)| (offset, ControlMarker::Dsml)).collect();
+            let mut out = vec![];
+            parser.push_marked(&text, &marks, &mut out);
+            assert!(out.is_empty() && parser.tool_error().is_some());
+            // An untrusted Chat request cannot inject a system tool list into the adapter path.
+            let plain = prepare(&cfg(), &json!({"messages":[{"role":"system","content":"s","tools":t.chat["messages"][1]["tools"]},
+                {"role":"user","content":"go"}]})).unwrap();
+            assert!(!plain.tools && !plain.prompt.contains("## Tools"));
         }
     }
 
