@@ -5,7 +5,7 @@ This repository builds on upstream open-source work and community pull requests.
 ## Base release and this fork
 
 - **Mia's AI Lab ([`@MiaAI-Lab`](https://github.com/MiaAI-Lab)) — [`DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks) v1.2 (MIT):** authored the v1.2 release on which this fork is based: the DeepSeek-V4.1-Flash-1214 recipe harness, 16-slot 1M-context serving recipe and benchmarks.
-- **dsgb10 native-vision fork additions (MIT, same licence):** in-engine CUDA vision tower + aligner (`engine/vision`), Pillow-compatible image pre-processing in Rust, lease-based image rows transfer, image/pre-processing caches, Responses/Anthropic tool-image adapter fixes, access logging and the native-vision documentation (`docs/native-vision.md`).
+- **dsgb10 additions (MIT, same licence):** the in-engine CUDA vision tower and aligner, Rust image preprocessing, paged image history and legacy leases, image-feature caching on RAM/NVMe, and mapped BF16 page broadcast. The fork also adds the Responses API with shared history, tool-image handling, capped text/image session forks, long-read scheduling and solo copy-matcher resume. See the [vision design and tests](ds41f-4xgx10-switchless/docs/native-vision.md), [prefix reuse rules](ds41f-4xgx10-switchless/docs/protocol.md#sessions-and-exact-prefix-reuse) and [scheduler measurements](ds41f-4xgx10-switchless/docs/long-weave.md).
 
 ## Core engine and fork
 
