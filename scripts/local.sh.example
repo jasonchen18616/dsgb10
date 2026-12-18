@@ -17,11 +17,15 @@ LISTEN_ADDRS=auto                   # auto binds loopback + LAN + ConnectX-7 + T
 # --- Checkpoint & fleet -----------------------------------------------------------------------------------------------
 # DERISKED=1                        # 0 (default) = deepseek-ai/DeepSeek-V4.1-Flash-1214; 1 = Blackfrost-Research DERISKED-FP8
 # CHECKPOINT_DIR="$HOME/models/hf/DeepSeek-V4.1-Flash-1214"  # derived automatically from DERISKED when unset
-# FLEET_FILE="$HOME/fleet.conf"     # generated automatically if absent; set explicitly for custom ring IPs
+# FLEET_FILE="$HOME/fleet.conf"     # required; adapt ds41f-4xgx10-switchless/fleet/homelab.conf
+
+# --- Native screenshots (pack the matching checkpoint first; see README Quick start) ---------------------------------
+# VISION=0                          # disable the legacy Python video service, not native images
+# DSGB10_VISION_WEIGHTS="$HOME/dsgb10/vision/vision_weights.manifest"
 
 # --- Serving options --------------------------------------------------------------------------------------------------
 MAX_CTX=1048576
-SLOTS=16
-BIG_SLOTS=16
+SLOTS=12
+BIG_SLOTS=12
 # OEA=4,12,9                        # uncomment for opt-in lossy multi-user MoE (+15-16% c16 tok/s)
 # THINKING=1                        # uncomment to enable thinking by default when requests omit it

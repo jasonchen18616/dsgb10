@@ -2,6 +2,22 @@
 
 Detailed upstream engine history is preserved in [`CHANGES.md`](CHANGES.md).
 
+## v1.6.0-rc.2 — 2026-12-18 — recommended release candidate
+
+[Upgrade from RC1](README.md#upgrade-from-rc1) · [First-image test](ds41f-4xgx10-switchless/docs/native-vision.md#first-image-prefix-regression-2026-12-18)
+
+- **Rebuild and deploy `dsfront` on rank 0.** The rank source and model weights are unchanged
+  from RC1. `733c069` lets a warm text conversation fork into an image request and back using
+  only the verified text prefix. Near-tied restored histories no longer automatically outrank a
+  hot branch just because they match a few more tokens.
+- On one four-GB10 replay with two new images, the frontend reused 180,012 of 181,042 input
+  tokens. First text took 0.487 s versus 13.116 s on `8c7361f`. All nine output hashes matched.
+- `8c7361f` changed the default memory guard: Warn, Protect and Drain share 1,536 MiB, Critical
+  is 1,024 MiB. This removes the earlier media-only refusal band; the separate large-upload
+  check and recovery hysteresis remain in effect.
+- The example configuration now matches the tested 12 × 1M profile. Existing local overrides
+  are not replaced. Check for `SLOTS=16` and `BIG_SLOTS=16` if upgrading an older example.
+
 ## v1.6.0-rc.1 — 2026-12-17 — release candidate
 
 First tagged RC of this fork, combining native vision, selected upstream v1.5 integration and

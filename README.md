@@ -4,6 +4,15 @@
   <img src=".github/banner.webp" alt="DeepSeek-V4.1-Flash-1214 on 4x DGX Sparks" width="100%" />
 </p>
 
+> [!IMPORTANT]
+> **Recommended deployment: [v1.6.0-rc.2](https://github.com/jasonchen18616/dsgb10/tree/v1.6.0-rc.2) · 2026-12-18** (release candidate)
+>
+> Choose **RC2, not RC1**, for agents that add screenshots to long text conversations.
+> In a four-GB10 replay, adding two new images to a warm 180K-token conversation took
+> **0.487 s to first text instead of 13.116 s**. Both images were freshly encoded.
+>
+> [New install](#quick-start) · [Upgrade from RC1](#upgrade-from-rc1) · [Verify a cache hit](#verify-first-image-reuse) · [Changelog](CHANGELOG.md)
+
 <p align="center">
   <sub><strong>dsgb10</strong> · native-vision fork based on <a href="https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks"><strong>Mia's AI Lab v1.2</strong></a> · original by <a href="https://x.com/MiaAI_lab">Mia's AI Lab</a></sub>
   <br><br>
@@ -21,14 +30,7 @@
 > notes](ds41f-4xgx10-switchless/docs/native-vision.md). This fork now also incorporates selected
 > [v1.5 changes](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks/tree/2e1ff66c5d92eb34c5d37463d8ae83af40535ae2).
 > See the [integration and validation notes](ds41f-4xgx10-switchless/docs/agent-serving.md) for
-> the differences from upstream and reproducible tests. The performance tables below are historical.
-
-> **Release candidate — dsgb10 `v1.6.0-rc.1` (2026-12-17).** This fork is ready for four-GB10
-> evaluation across its native-vision and agent-serving paths. It includes the v1.5 integration
-> and the new [mixed-workload serving profile](ds41f-4xgx10-switchless/docs/long-weave.md).
-> “RC” means the build, exactness checks and live rollout below passed on our test fleet; it is
-> not a claim of exhaustive hardware or workload coverage. See [validation and known limits](#rc-validation-and-known-limits)
-> before upgrading.
+> the differences from upstream and reproducible tests.
 
 Serve [**DeepSeek-V4.1-Flash-1214**](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) at native FP8/FP4 precision on four NVIDIA DGX Sparks (GB10, 128 GB each) at tensor-parallel 4, over either a **200G ConnectX-7 RoCE switch** (`./start.sh`) or a **switchless 4-box ConnectX-7 ring** (`./start-switchless.sh`). Upstream v1.2 ships **16M total live KV** (16 × 1M context slots); the **dsgb10 deployment runs 12 × 1M slots (12M live KV)** with native vision to keep memory headroom.
 
@@ -45,13 +47,73 @@ What you get with `./start.sh`:
 - **12 × 1M context slots** by default with prefix reuse, kept KV on compatible planned restarts, and headroom for vision. A new rank binary invalidates saved KV. Responses history handles are process-local.
 - **Native images (fork):** CUDA ViT and aligner run inside `dsgb10_rank`; Rust `dsfront` prepares images for Chat, Responses and Anthropic Messages, including tool results. Set the native vision manifest as described in [the setup guide](ds41f-4xgx10-switchless/docs/native-vision.md#build-and-run). Video still requires the legacy PyAV sidecar.
 - **Paged image history (fork):** rank 0 selects the real KV restart point, skips covered images and stages the rest by prefill window. A 1,000-image synthetic tool history was tested on four GB10s, including a cold KV rebuild from NVMe, a 1,001st image and same-size replacement. Paged requests are bounded by context and resources, not the legacy 100 images / 55,000 rows. [Limits, measured results and client examples](ds41f-4xgx10-switchless/docs/native-vision.md#paged-image-history).
-- **Strictly lossless by default (`OEA=off`):** DSpark speculative drafting, MXFP4 single-user draft head, learned confidence gate, certified LM head, Gumbel-max coupled drafting (`DSGB10_GSAMPLE=1`), and copy drafts (`--prediction`).
-- **Ready for Claude Code, OpenAI clients, and sparkDash on port `8888` (keyless LAN default; the .189 deployment listens on `9527`):**
+- **Strictly lossless by default (`OEA=off`):** DSpark speculative drafting, MXFP4 single-user draft head, learned confidence gate, certified LM head, Gumbel-max sampling (`GSAMPLE=2` in the launcher), and copy drafts (`--prediction`).
+- **Ready for Claude Code, OpenAI clients, and sparkDash on port `8888`** (default; restrict access to trusted clients):
   - OpenAI: `POST /v1/chat/completions`, `POST /v1/responses`, `GET /v1/models` (`DeepSeek-V4.1-Flash-1214`)
   - Anthropic: `POST /v1/messages`, `POST /v1/messages/count_tokens`
   - Monitoring: `GET /health`, `GET /metrics`
 
-## RC focus: long histories beside live generation
+## What changed in RC2
+
+The first screenshot used to make the frontend ignore an otherwise reusable text session.
+RC2 can fork the matching text prefix **before the first image**. It also handles removing the
+last image, keeps the original branch available, and favors a recently used session over a
+nearly identical saved entry whose KV may no longer exist. The fix is in **`dsfront`**, not the
+model weights. It requires no new client fields or feature flag.
+
+| Warm conversation + two new images | Before the fix (`8c7361f`) | RC2 (`733c069` code) |
+|---|---:|---:|
+| Input tokens | 181,042 | 181,042 |
+| Tokens reused | 0 | **180,012** |
+| Tokens computed | 181,042 | **1,030** |
+| Time to first text | 13.116 s | **0.487 s** |
+
+One synthetic run per build on the same four-GB10 fleet, with a competing 608K-token image
+history. All nine output hashes matched, including replacement and removal. This measures a
+**cache hit**, not a faster cold prefill or an image-accuracy guarantee. A missing parent,
+edited prefix or unavailable snapshot can still cause a cold read.
+[Reproduce the test](ds41f-4xgx10-switchless/docs/native-vision.md#first-image-prefix-regression-2026-12-18).
+
+**Memory policy change from RC1:** ordinary text and media generation now both stop accepting
+new requests below 1,536 MiB of rank-0 `MemAvailable` (Critical below 1,024 MiB). This leaves
+less headroom, not more free memory. [Large uploads retain their separate check](ds41f-4xgx10-switchless/docs/native-vision.md#limits-current-deployment).
+
+### Upgrade from RC1
+
+On rank 0, start from a clean checkout and back up your binaries and site settings.
+Keep your existing `scripts/local.sh` and fleet file. Older examples set 16 slots; check both
+`SLOTS` and `BIG_SLOTS` against the tested value of 12. Frontend restarts invalidate old
+`previous_response_id` handles. If you are already running the frontend built from `733c069`,
+you already have the fix.
+
+```bash
+# Assuming origin points to this fork. Fetch and build before stopping the service.
+git fetch origin tag v1.6.0-rc.2
+git switch --detach v1.6.0-rc.2
+(cd ds41f-4xgx10-switchless/frontend && cargo build --locked --release)
+DRY_RUN=1 ./start.sh
+# After verifying the plan and draining requests:
+./stop.sh
+./start.sh
+./status.sh
+```
+
+For a direct cable ring, use `./start-switchless.sh` for **both** the preview and start.
+RC1 and RC2 use the same rank source. Custom launchers must actually install the rebuilt
+`frontend/target/release/dsfront` on rank 0; pulling source alone does not update the running
+process. For versions older than RC1, build the matching frontend and all four ranks together.
+
+### Verify first-image reuse
+
+After restarting, warm a long text conversation, then **append** a screenshot without editing
+earlier turns. In `front.log`, `text-only prefix across modalities` identifies the selected
+branch. Confirm the actual hit in `rank.0.log` (`reused N`) or the Responses result
+(`usage.input_tokens_details.cached_tokens`). A large nonzero count is expected when that
+prefix is still available. The two logs are under the fleet's `SERVICE_DIR/logs` on rank 0.
+
+## RC1 benchmarks: long histories beside live generation
+
+The following measurements are from **RC1**, not a rerun of the RC2 first-image test.
 
 Opening an old conversation is not necessarily a cache hit: text similarity does not fill an
 engine slot whose KV has been evicted or belongs to another model build. The RC targets that
@@ -200,35 +262,60 @@ Measured with [**sparkDash**](https://github.com/MiaAI-Lab/sparkDash) on four DG
 ### 2. Configure your four Sparks
 
 ```bash
+git clone --branch v1.6.0-rc.2 https://github.com/jasonchen18616/dsgb10.git
+cd dsgb10
 cp scripts/local.sh.example scripts/local.sh
-# Set WORKER, WORKER2, WORKER3, PORT, FLEET_FILE if needed
+# Edit scripts/local.sh for your workers, network, and checkpoint.
 ```
 
-Place your fleet topology at `~/fleet.conf` (see [`ds41f-4xgx10-switchless/fleet/homelab.conf`](ds41f-4xgx10-switchless/fleet/homelab.conf); on a 200G RoCE switch, `NEXT_DEV0`/`PREV_DEV0` share `rocep1s0f1` and `NEXT_DEV1`/`PREV_DEV1` share `roceP2p1s0f1`).
+Place your fleet topology at `~/fleet.conf` (see [the example](ds41f-4xgx10-switchless/fleet/homelab.conf)).
+Set `RANK1_SSH` through `RANK3_SSH` to match `WORKER`, `WORKER2`, `WORKER3` exactly. Adapt the
+RDMA interfaces, IPs and storage paths to your machines. The example enables keyless LAN access;
+set `LISTEN_ADDRS=127.0.0.1` for local testing or configure `API_KEY_FILE` and trusted interfaces.
 
-### 3. Start, check, and stop
+**For native screenshots**, prepare the checkpoint first. For a fresh install using the default
+checkpoint path, run the following from the repository root. Skip the first command if the
+weights and checkpoint are already prepared. Use your actual checkpoint path if it differs.
 
 ```bash
-./start.sh              # 200G RoCE switch (DERISKED=0 default; auto-builds & auto-downloads/converts 1214 if missing)
-./start.sh restart      # restart with updated settings (keeps sessions)
-DERISKED=1 ./start.sh   # auto-downloads/converts & serves Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8
-./status.sh             # supervisor status, /health, and live /metrics
-./stop.sh               # graceful stop, archive logs, verify all 4 Sparks clean
-./stop.sh --forget      # stop and clear kept sessions on every rank
+./scripts/prepare-weights.sh
+python3 ds41f-4xgx10-switchless/tools/vision/pack_native.py \
+  --model-dir "$HOME/models/hf/DeepSeek-V4.1-Flash-1214" \
+  --out "$HOME/dsgb10/vision/vision_weights"
 ```
 
-Preview resolved settings without changing anything:
+Then set these in `scripts/local.sh` for still images without the Python video service:
 
 ```bash
-DRY_RUN=1 ./start.sh
+VISION=0
+DSGB10_VISION_WEIGHTS="$HOME/dsgb10/vision/vision_weights.manifest"
 ```
+
+`VISION` controls the legacy video sidecar, **not** the native image encoder. Confirm
+`DSGB10_VISION_WEIGHTS` appears in the dry run and `native vision loaded` in the rank-0 log.
+
+### 3. Preview and start
+
+Choose **one** launcher for your network. For a 200G RoCE switch:
+
+```bash
+DRY_RUN=1 ./start.sh    # review fleet, addresses, model, vision manifest and slots
+./start.sh
+./status.sh
+```
+
+For later maintenance, `./stop.sh` stops all ranks gracefully and archives logs. Only use
+`./stop.sh --forget` if you intend to **discard kept sessions**. To use the alternate
+checkpoint, set `DERISKED=1` before weight preparation and use its matching vision manifest.
 
 ### Four Sparks cabled as a ring (no switch)
 
 For four Sparks cabled directly in a ConnectX-7 ring (`rank 0 -> rank 1 -> rank 2 -> rank 3 -> rank 0`, one subnet per cable):
 
 ```bash
+DRY_RUN=1 ./start-switchless.sh
 ./start-switchless.sh
+./status.sh
 ```
 
 `./start-switchless.sh` runs `./start.sh` with `FABRIC_MODE=ring`, keeping `DSGB10_RING_DIRECT` and `DSGB10_RING_RSBAL` off so neighbours relay to the opposite rank.
@@ -288,7 +375,7 @@ Every default is defined in [`scripts/config.sh`](scripts/config.sh). Exported e
 | `DSGB10_VISION_CACHE_DIR` | unset | Optional private absolute local directory outside Git. `DSGB10_VISION_CACHE_MIB` defaults to 32768, `DSGB10_VISION_CACHE_TTL_S` to 86400. Contains sensitive derived image data. |
 | `--max-inline-mb` (frontend) | `0` (no extension) | Optional larger total HTTP allowance for inline images only, at most 512 MiB. Ordinary bodies still default to 64 MiB. |
 | `VISION_PYTHON` | `auto` | legacy video side-encoder Python (PyTorch+CUDA, Pillow, safetensors, PyAV); native images do not need it |
-| `DSGB10_VISION_WEIGHTS` (fork) | unset in `config.sh` | rank-0 engine env: path to the native vision manifest (this deployment: `/home/jason/dsgb10/vision/vision_weights.manifest`). Weights are loaded before the session pool is sized; build with `tools/vision/pack_native.py`. |
+| `DSGB10_VISION_WEIGHTS` (fork) | unset in `config.sh` | Absolute path to the rank-0 native vision manifest. Weights load before session pool sizing; follow [Quick start](#quick-start) to pack them. |
 | `DSGB10_VISION_ROW_BUDGET` (fork) | `110000` | rank-0 engine env: hard ceiling on unique resident shared vision rows across cache, outstanding leases and requests; a shared block counts once. |
 | `OEA` | `off` | `off` for strictly lossless multi-user MoE; `4,12,9` for opt-in +15–16% c16 tok/s |
 | `THINKING` | `0` | `0`: off unless requested; `1`: on by default |
