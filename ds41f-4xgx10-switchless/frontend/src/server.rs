@@ -1368,6 +1368,9 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
         top_k: p.top_k,
         max_new_tokens: max_new,
         flags: FLAG_KEEP
+            // An image -> text fork has no image payload, but must still hard-cap KV
+            // before the first removed span. A normal byte planner's hint is advisory.
+            | if plan.cross_kind { crate::protocol::FLAG_REUSE_CAP } else { 0 }
             | if p.seed.is_some() { FLAG_SEED } else { 0 }
             | if p.logprobs { FLAG_LOGPROBS } else { 0 }
             | if prediction.is_empty() { 0 } else { crate::protocol::FLAG_PREDICTION },

@@ -150,8 +150,9 @@ DESIGN decision 6: a new turn continues from the state its conversation left beh
   evicted session with `--disk-gib 0`, comes back cold. The encoder-side SWA bounded replay first planned here is not
   built ([correctness review](review/correctness.md)).
 - The front-end never has two requests in flight on one `session_id`, and it only sends `RELEASE`
-  for sessions it will not name again. `prefix_hint` is what the front-end believes is reusable; it
-  is for logging and need not be trusted.
+  for sessions it will not name again. `prefix_hint` is advisory **unless** bit 32
+  (`FLAG_REUSE_CAP`) is set. Then both disk preflight and the initial restart must cap their
+  own ID comparison at that value. This applies even to text without an image payload.
 
 How the front-end picks the session and the token ids (frontend/src/session.rs):
 
@@ -168,7 +169,18 @@ How the front-end picks the session and the token ids (frontend/src/session.rs):
    last reasoning was dropped by the encoding), the request continues that session. If it shares
    less (another conversation with the same system prompt, or an edited earlier turn) the request
    gets a new session id with `base_session_id` set, so the old conversation keeps its state.
-4. A request that finds its best session busy gets a new session with that one as base.
+4. Ordinary text may fork from busy text. Requests involving image KV only consider idle
+   candidates. Image-to-image reuse checks every intersecting span's position, length and
+   fingerprint; an incompatible image ends the reusable prefix, even if its token IDs agree.
+   Changing kind always forks under a new ID. Only the identical text before the first added
+   or removed image can be reused. Never continue a text session in place as an image session,
+   or vice versa: the original kind must remain unambiguous for outstanding forks and cancels.
+5. The 1214 path compares final token IDs directly. On legacy encodings the byte cut above is
+   computed first, independently of KV selection. The saved frontend table can contain more
+   histories than rank 0 restored; when comparing ID prefixes we discount unconfirmed saved
+   candidates by `min(prefix / 16, 128)` tokens, preferring a current candidate on a score tie.
+   The discount affects ranking only, not the submitted IDs or actual verified reuse cap. It
+   cannot guarantee residency. Only `DONE.cached_tokens` reports the actual hit.
 
 With tools present the encoding keeps every turn's reasoning, so an agent loop (assistant tool
 call → tool result → assistant ...) re-sends exactly the history that is in the KV state, and each

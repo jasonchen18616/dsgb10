@@ -156,7 +156,8 @@ async fn generate(s: Submit, cancel: Arc<AtomicBool>, tx: &mpsc::UnboundedSender
     let cached = {
         let ss = sessions.lock().unwrap();
         let hist = ss.get(&s.session_id).or_else(|| if s.base_session_id != 0 { ss.get(&s.base_session_id) } else { None });
-        hist.map_or(0, |h| lcp(h, &s.prompt)).min(s.prompt.len() - 1)
+        let common = hist.map_or(0, |h| lcp(h, &s.prompt)).min(s.prompt.len() - 1);
+        if s.flags & crate::protocol::FLAG_REUSE_CAP != 0 { common.min(s.prefix_hint as usize) } else { common }
     };
     done.cached_tokens = cached as u32;
     let todo = s.prompt.len() - cached;

@@ -92,9 +92,12 @@ This is neither compression of the model's input nor a claim of perfect recall.
    mark includes that digest, the grid and an engine connection epoch. Different byte encodings
    may conservatively miss even if visually identical. HTTP(S) sources are checked and fetched
    again on a new request (same SSRF defenses); a single request never refetches during replay.
-2. The session planner compares token IDs **and** ordered image marks. `prefix_hint` caps reuse at
-   the first difference. Actual restart `q` depends on live state, snapshots and what the disk tier
-   can restore. It may be zero. Paged image histories are not saved as text sessions across restarts.
+2. The session planner compares token IDs **and** ordered image marks. When adding the first
+   image or removing the last, it also checks idle sessions of the opposite kind. A better match
+   forks a new session with a hard `prefix_hint` cap **before** the first image on either side.
+   No image KV is treated as plain text. Actual restart `q` depends on live state, snapshots and
+   what the disk tier can restore. It may be zero. Paged image histories are not saved as text
+   sessions across restarts. See [prefix reuse](protocol.md#sessions-and-exact-prefix-reuse).
 3. Starting at `q`, rank 0 resolves only images intersecting the current window: shared RAM LRU,
    verified NVMe cache, then an indexed pull for patches from the submitted source. Pixel decode
    and GPU encoding happen only on miss. A complete page is staged before starting a collective.
@@ -268,6 +271,27 @@ Debug dumps and unknown-length bodies use the ordinary limit. Requests over a by
 bytes have separate 512 MiB pools. These are not caps on total process memory. An 8,192-position
 window holds up to 80 MiB of row values per staging copy, in addition to cache, prefetch, model
 and transport buffers. Prefer incremental Responses calls to avoid repeated large uploads.
+
+## First-image prefix regression (2026-12-18)
+
+Run on isolated four-GB10 instances with identical rank binaries, configuration, empty KV and
+fresh vision caches. From the project directory, run the same driver against each frontend:
+
+```sh
+python3 tools/vision/modal_reuse_test.py --tokens 180010 --panels --deep-decoy --baseline --out old.json
+# Switch from the old frontend to the new frontend on a fresh test instance.
+python3 tools/vision/modal_reuse_test.py --tokens 180010 --panels --deep-decoy --compare old.json --out new.json
+```
+
+One synthetic run per version: a 608,098-token image session shared 129,692 tokens, below its
+first retained restart at 131,072. A different hot text conversation then received two new
+panels (646 image rows, 5,348 patches). On the resulting 181,042-token request the old
+frontend (`8c7361f`) selected the image session, reused zero and returned first content in
+13.116 s. The new one selected the text parent, reused 180,012 and returned first content in
+0.487 s. Both encoded both panels. All nine output digests and prompt lengths matched,
+including replacing and removing a panel. This is not an upper bound on latency or proof
+that an arbitrary edited prefix is reusable. Check the frontend's `text-only prefix across
+modalities` marker and the engine's actual `reused` count separately.
 
 ## Paged verification on four GB10s
 
