@@ -193,9 +193,9 @@ Custom launchers must install the rebuilt `frontend/target/release/dsfront`. A f
 
 ### Stop and continue
 
-**中途停止再继续（[1ef51a5](https://github.com/jasonchen18616/dsgb10/commit/1ef51a5da8d9786d1973e1683c3646906211ac5c)，RC2 之后）：** 含截图的会话已经开始生成，或工具参数只生成了一半时，可以点「停止」，在原会话直接发「继续」或改指令。客户端仍需重发原历史，不必带回半截回答。若首个 Token 尚未生成就停止、改写了早期内容、服务重启或缓存被淘汰，仍可能冷读。RC2 用户只需[更新 rank 0 前端](#deepseek-messages-dynamic-tools)。
+**Available on `main` since [1ef51a5](https://github.com/jasonchen18616/dsgb10/commit/1ef51a5da8d9786d1973e1683c3646906211ac5c), after RC2.** If you stop a reply in a conversation with screenshots or interrupt a tool call while its arguments are streaming, you can immediately ask the agent to continue or change direction. On RC2, [update only the rank-0 frontend](#deepseek-messages-dynamic-tools).
 
-Cancel a streaming turn, then send the conversation again with your next instruction. You may omit the partial assistant answer. This is **prefix reuse**, not resuming a running tool or recovering a lost conversation. The frontend waits for evidence that prefill finished, then indexes the input only. A changed image, even one of the same size, still ends reuse at or before that image.
+The client must resend the conversation with the next instruction, but can omit the partial answer. The frontend verifies that prefill finished and indexes only the input. This **reuses the prompt prefix**; it does not resume a tool or recover lost history. Editing earlier turns, restarting the service or evicting the cache can still force a cold read. Replacing an image, even with one of the same size, ends reuse at or before that image.
 
 **How to verify:** interrupt **after generation starts**. Look for `indexed input only` in the frontend log, then check `reused … (snapshot)` or `reused … (live)` in the next rank-0 `restart:` line. For streaming Messages, read `usage.cache_read_input_tokens` from the retry's final `message_delta`, not `message_start`. `vit=0` alone only means no new vision encoding. A cancellation with zero generated tokens does not establish a new input checkpoint.
 
@@ -212,7 +212,7 @@ Synthetic Messages replays on four GB10s (1214, greedy, thinking off), closing t
 
 ### DeepSeek Messages dynamic tools
 
-**DeepSeek Harness 用户：** 如果在对话中安装插件后遇到 `unsupported block type tool_addition`，请使用 `main` 上的新前端。升级后可以在原会话继续，不需要删除历史或重装插件。客户端需要保留工具声明及更新记录；重启后首次请求可能需要重新预填充。
+**DeepSeek Harness:** If installing a plugin mid-conversation triggers `unsupported block type tool_addition`, upgrade the frontend from `main` and continue in the same conversation. There's no need to clear the history or reinstall the plugin. The client must preserve tool declarations and updates. The first request after a restart may need a fresh prefill.
 
 On an RC2 fleet, build only `dsfront` on rank 0. From a clean checkout with your site configuration backed up, run `git fetch origin main`, `git switch --detach origin/main` and `(cd ds41f-4xgx10-switchless/frontend && cargo build --locked --release)`. Then preview, drain and restart as [above](#upgrade-from-rc1). Keep the tokenizer, rank binaries and weights. No new launch flags are required.
 
