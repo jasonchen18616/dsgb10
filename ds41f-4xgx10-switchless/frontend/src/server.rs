@@ -33,6 +33,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio::time::Instant as TokioInstant;
 
+mod recovery;
+
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     pub model_name: String,
@@ -972,14 +974,13 @@ pub(crate) struct Gen {
     req_id: u64,
     session_id: u64,
     prompt_text: String,
-    /// The prompt text the session table stores. For image requests this is the canonical decoding
-    /// of the expanded prompt ids (the placeholder repeated once per image row).
+    /// The prompt text the session table stores. Images use IDs + marks instead.
     finish_text: String,
     /// For an image request: the image history to commit atomically in `finish` (never at plan
     /// time, so a concurrent fork of the idle session still sees its completed old snapshot).
     image_history: Option<ImageHistory>,
     pub(crate) prompt_ids: Vec<u32>,
-    rx: mpsc::UnboundedReceiver<EngineEvent>,
+    rx: Option<mpsc::UnboundedReceiver<EngineEvent>>, // transferred to cleanup on disconnect
     stop_ids: Vec<u32>,
     stopper: StopMatcher,
     stop_in_bytes: usize,
@@ -1000,7 +1001,7 @@ pub(crate) struct Gen {
     stopped: Option<Finish>,
     done: bool,
     /// We called engine.cancel ourselves (stop string or loop guard); the engine may have fed
-    /// tokens the frontend never received, so an image session must not be committed from this.
+    /// tokens the frontend never received, so only the verified image prompt can be retained.
     cancelled: bool,
     received_at: Instant,
     t0: Instant,
@@ -1029,7 +1030,7 @@ impl Gen {
     /// finish reason and usage.
     async fn next(&mut self, out: &mut Vec<Delta>) -> Option<Result<End, String>> {
         loop {
-            let ev = match self.rx.recv().await {
+            let ev = match self.rx.as_mut().unwrap().recv().await {
                 Some(ev) => ev,
                 // No DONE: unknown engine state, not a normal cancelled text prefix.
                 None => return self.fail("engine stream ended".into()),
@@ -1143,28 +1144,25 @@ impl Gen {
                         Some(te) if self.parser_was_thinking() => kept.iter().position(|&x| x == te).unwrap_or(kept.len()),
                         _ => 0,
                     };
-                    // An image session is only safe to reuse when its stored ids cover everything
-                    // the engine kept. After our own cancel, or an engine-side cancel, that is not
-                    // guaranteed (queued/fed tokens the frontend never received); discard it.
-                    let discard_image = self.image_history.is_some()
+                    let usage = Usage { prompt: self.prompt_ids.len(), cached: d.cached_tokens, completion: self.kept, reasoning };
+                    // Do not index unconfirmed generation, including a truncated DSML block.
+                    let interrupted_image = self.image_history.is_some()
                         && (self.cancelled || d.reason == DoneReason::Cancelled);
-                    let evicted = if discard_image || self.parser.tool_call_incomplete() {
-                        self.abandon_session();
-                        Vec::new()
+                    if interrupted_image || self.parser.tool_call_incomplete() {
+                        self.commit_input_only(&d);
                     } else {
-                        self.app.sessions.lock().unwrap().finish(
+                        let evicted = self.app.sessions.lock().unwrap().finish(
                             self.session_id,
                             &self.finish_text,
                             &self.prompt_ids,
                             &self.ids,
                             &self.app.tok,
                             self.image_history.as_ref(),
-                        )
-                    };
-                    for s in evicted {
-                        self.app.engine.release(s);
+                        );
+                        for s in evicted {
+                            self.app.engine.release(s);
+                        }
                     }
-                    let usage = Usage { prompt: self.prompt_ids.len(), cached: d.cached_tokens, completion: self.kept, reasoning };
                     let total = self.t0.elapsed().as_secs_f64();
                     let ttft = self.first_token.map_or(total, |t| (t - self.t0).as_secs_f64());
                     if let Some(first_token) = self.first_token {
@@ -1263,14 +1261,10 @@ impl Drop for Gen {
     fn drop(&mut self) {
         if !self.done {
             // The client went away mid-request.
-            self.app.engine.cancel(self.req_id);
             if self.image_history.is_some() || self.parser.tool_call_incomplete() {
-                // The engine may have fed more tokens than we received before the cancel took
-                // effect; a text session can tolerate that (ids define its KV), an image session
-                // cannot (image marks would not cover the engine-only suffix). Never commit a
-                // partially streamed tool invocation to either kind of session.
-                self.abandon_session();
+                self.cancel_to_prompt();
             } else {
+                self.app.engine.cancel(self.req_id);
                 // A cancelled text session keeps what it processed, of which what we received is
                 // a prefix: still good for the conversation's next turn.
                 let evicted = self.app.sessions.lock().unwrap().finish(
@@ -1324,6 +1318,12 @@ impl Drop for PlanGuard {
 }
 
 pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at: Instant) -> Result<Gen, ApiError> {
+    // Never hold the session mutex across an await. A slow or missing DONE must
+    // not stall unrelated requests or prevent ordinary cold fallback.
+    let retry = app.sessions.lock().unwrap().pending_retry(&p.prompt);
+    if let Some(mut retry) = retry {
+        let _ = tokio::time::timeout(Duration::from_millis(500), retry.changed()).await;
+    }
     let unavailable = |msg: String| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", msg);
     let Some(info) = app.engine.info() else {
         return Err(unavailable("engine not connected".into()));
@@ -1398,8 +1398,8 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
         max_new_tokens: max_new,
         flags: FLAG_KEEP
             // An image -> text fork has no image payload, but must still hard-cap KV
-            // before the first removed span. A normal byte planner's hint is advisory.
-            | if plan.cross_kind { crate::protocol::FLAG_REUSE_CAP } else { 0 }
+            // before the first removed span. Interrupted tools also need a hard cap.
+            | if plan.cross_kind || plan.prompt_only { crate::protocol::FLAG_REUSE_CAP } else { 0 }
             | if p.seed.is_some() { FLAG_SEED } else { 0 }
             | if p.logprobs { FLAG_LOGPROBS } else { 0 }
             | if prediction.is_empty() { 0 } else { crate::protocol::FLAG_PREDICTION },
@@ -1432,7 +1432,7 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
         image_history: None,
         context: Some(ContextShare::new(&app.context_tokens, plan.ids.len())),
         prompt_ids: plan.ids,
-        rx,
+        rx: Some(rx),
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
         stop_in_bytes: 0,
@@ -1577,7 +1577,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         image_history: Some(history),
         context: Some(ContextShare::new(&app.context_tokens, ids.len())),
         prompt_ids: ids,
-        rx,
+        rx: Some(rx),
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
         stop_in_bytes: 0,

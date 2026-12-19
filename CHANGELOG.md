@@ -2,6 +2,11 @@
 
 Detailed upstream engine history is preserved in [`CHANGES.md`](CHANGES.md).
 
+## Unreleased — 2026-12-20 — Stop and continue
+
+- **Rank-0 frontend fix.** A disconnect during image-history generation or an unfinished tool call no longer unconditionally releases the entire KV session. Keep only the confirmed input, with image fingerprints and a hard prefix limit. No worker, weight or wire-format changes.
+- Added [cancellation checks](ds41f-4xgx10-switchless/docs/protocol.md#interrupted-turns) and [four-Spark results](README.md#stop-and-continue) for immediate retries with and without partial assistant text. This does not recover previously released state.
+
 ## Unreleased — 2026-12-19 — DeepSeek Messages dynamic tools
 
 - **Frontend only, after RC2.** Fix the HTTP 400 `unsupported block type tool_addition` when a client changes tools mid-conversation. Rebuild `dsfront` on rank 0 from `main`; no worker, weight or launcher changes.

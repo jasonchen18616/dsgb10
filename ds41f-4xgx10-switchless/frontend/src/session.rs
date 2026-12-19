@@ -15,6 +15,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::watch;
 
 /// Bytes of shared text below which a match is not worth a session (a BOS and a few tokens).
 const MIN_SHARED: usize = 64;
@@ -83,6 +84,8 @@ pub struct Plan {
     pub reused: usize,
     /// A change of kind always uses a fresh child and a capped SUBMIT, even without new images.
     pub cross_kind: bool,
+    /// The engine may hold a generated suffix not committed to this text index.
+    pub prompt_only: bool,
     pub ids: Vec<u32>,
     /// For the log, counts only: the session whose text shares the most with the prompt (0: none
     /// shares any), the bytes it shares, and the ids its history has in common with `ids`.
@@ -111,6 +114,9 @@ impl Plan {
 
 pub struct SessionTable {
     sessions: HashMap<u64, Session>,
+    /// Awaiting engine DONE after a disconnect. Never plan from the previous, possibly
+    /// superseded history. Removing the sender wakes retries *after* commit or abandonment.
+    cancelling: HashMap<u64, (String, watch::Sender<()>)>,
     /// Refcounted reservations for fork parents that have been planned but not yet submitted.
     fork_pins: HashMap<u64, usize>,
     next_id: u64,
@@ -206,6 +212,7 @@ impl SessionTable {
     pub fn new(max_sessions: usize, max_tokens: usize) -> Self {
         SessionTable {
             sessions: HashMap::new(),
+            cancelling: HashMap::new(),
             fork_pins: HashMap::new(),
             next_id: (unix_now() << 20).max(1),
             clock: 0,
@@ -341,6 +348,25 @@ impl SessionTable {
         id
     }
 
+    /// Bound detached cleanups even if a peer stops responding to CANCEL.
+    pub(crate) fn begin_cancel(&mut self, id: u64, prompt: String) -> bool {
+        if self.cancelling.len() >= 16 || !self.sessions.get(&id).is_some_and(|s| s.busy) {
+            return false;
+        }
+        self.cancelling.insert(id, (prompt, watch::channel(()).0));
+        true
+    }
+
+    /// Give an immediate continuation a chance to see the checkpoint. The rendered
+    /// stem (allow a rewritten assistant marker) is a wait hint ONLY: all reuse still
+    /// requires the ordinary ID, image fingerprint and engine restart checks.
+    pub(crate) fn pending_retry(&self, prompt: &str) -> Option<watch::Receiver<()>> {
+        self.cancelling.values().filter(|(old, _)| {
+            let stem = old.len() - (old.len() / 4).min(128);
+            stem != 0 && prompt.as_bytes().starts_with(&old.as_bytes()[..stem])
+        }).max_by_key(|(old, _)| old.len()).map(|(_, tx)| tx.subscribe())
+    }
+
     /// Choose the session and the token ids for a prompt. The chosen session is busy until
     /// `finish`, `abandon` or `unplan`. Returns the plan and the sessions to RELEASE on the engine.
     pub fn plan(&mut self, text: &str, tok: &Tokenizer, threads: usize) -> (Plan, Vec<u64>) {
@@ -349,7 +375,7 @@ impl SessionTable {
         // alternative KV sources only *after* the new prompt IDs have been assembled.
         let mut top: Option<(u64, usize, bool, u64)> = None;
         for (&id, s) in &self.sessions {
-            if !matches!(s.kind, SessionKind::Text) {
+            if !matches!(s.kind, SessionKind::Text) || self.cancelling.contains_key(&id) {
                 continue;
             }
             let n = common_prefix(text.as_bytes(), s.text.as_bytes());
@@ -422,7 +448,7 @@ impl SessionTable {
     fn plan_tokenized_text(&mut self, ids: Vec<u32>) -> (Plan, Vec<u64>) {
         let mut top: Option<(u64, usize, usize, bool, u64)> = None;
         for (&id, s) in &self.sessions {
-            if !matches!(s.kind, SessionKind::Text) {
+            if !matches!(s.kind, SessionKind::Text) || self.cancelling.contains_key(&id) {
                 continue;
             }
             let common = s.ids.iter().zip(&ids).take_while(|(a, b)| a == b).count();
@@ -546,6 +572,16 @@ impl SessionTable {
                 plan.cross_kind = true;
             }
         }
+        // A prompt-only text entry (also recognizable after save/load) must not
+        // authorize a longer engine-only tool tail. Use the actual common ID count,
+        // not the byte planner's potentially much earlier tokenizer cut.
+        if images.is_none() && !plan.cross_kind && (plan.session_id != 0 || plan.base_session_id != 0) {
+            let s = &self.sessions[&plan.matched];
+            if s.prompt_len == s.text.len() {
+                plan.prompt_only = true;
+                plan.reused = plan.common.min(limit);
+            }
+        }
         if plan.session_id == 0 {
             plan.session_id = self.new_id();
         }
@@ -599,6 +635,7 @@ impl SessionTable {
         tok: &Tokenizer,
         image: Option<&ImageHistory>,
     ) -> Vec<u64> {
+        self.cancelling.remove(&session_id);
         let Some(s) = self.sessions.get_mut(&session_id) else { return Vec::new() };
         let gen_bytes = tok.decode_bytes(generated);
         if image.is_some() && std::str::from_utf8(&gen_bytes).is_err() {
@@ -640,6 +677,7 @@ impl SessionTable {
     /// The request failed: forget the session (the engine's copy is in an unknown state; the
     /// caller releases it).
     pub fn abandon(&mut self, session_id: u64) {
+        self.cancelling.remove(&session_id);
         self.sessions.remove(&session_id);
     }
 
@@ -920,6 +958,65 @@ mod tests {
             t_used: 0,
             kind: SessionKind::Image(ImageHistory { prompt_tokens: n, marks }),
         }
+    }
+
+    #[test]
+    fn recovering_tool_is_not_a_fork_parent_until_ack_and_stays_capped_after_restore() {
+        let Some(tok) = test_tokenizer() else { return };
+        let mut t = SessionTable::new(8, 10000);
+        let text = "remember this input. ".repeat(60);
+        let ids = tok.encode(&text);
+        let (first, _) = t.plan_ids(ids.clone());
+        let id = first.session_id;
+        t.finish(id, &text, &ids, &tok.encode("old response"), &tok, None);
+        let (next, _) = t.plan_ids(ids.clone());
+        assert_eq!(next.session_id, id);
+        assert!(t.begin_cancel(id, text.clone()));
+        assert!(t.pending_retry("another request").is_none());
+        let waiting = t.pending_retry(&format!("{text}continue")).unwrap();
+        let (other, _) = t.plan_ids(ids.clone());
+        assert_eq!((other.base_session_id, other.reused), (0, 0));
+        t.unplan(other.session_id);
+        assert!(!waiting.has_changed().unwrap());
+        t.finish(id, &text, &ids, &[], &tok, None);
+        assert!(waiting.has_changed().is_err());
+        assert!(t.pending_retry(&text).is_none());
+        let mut longer = ids.clone();
+        longer.extend(tok.encode("unconfirmed"));
+        let (p, _) = t.plan_ids(longer.clone());
+        assert!(p.prompt_only && p.session_id == id && p.reused == ids.len());
+        t.unplan(id);
+        let dir = std::env::temp_dir().join(format!("dsfront-cancel-{}-{id}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("front.table");
+        assert_eq!(t.save(&path, 3600), Ok(1));
+        let mut loaded = SessionTable::new(8, 10000);
+        assert_eq!(loaded.load(&path, &tok, 3600), Ok(1));
+        std::fs::remove_dir(dir).unwrap();
+        let (p, _) = loaded.plan_ids(longer);
+        assert!(p.prompt_only && p.session_id == id && p.reused == ids.len());
+    }
+
+    #[test]
+    fn image_checkpoint_caps_replay_and_retains_original_fingerprints() {
+        let Some(tok) = test_tokenizer() else { return };
+        let mut t = SessionTable::new(8, 10000);
+        let mut ids = tok.encode(&"image prompt ".repeat(100));
+        let start = ids.len();
+        ids.extend([crate::vision::IMAGE_TOKEN_ID; 3]);
+        ids.extend(tok.encode("what color?"));
+        let history = ImageHistory { prompt_tokens: ids.len(), marks: vec![mark(start, 3, 1)] };
+        let (p, _) = t.plan_images(ids.clone(), &history.marks);
+        let id = p.session_id;
+        assert!(t.begin_cancel(id, "read image".into()));
+        t.finish(id, "", &ids, &[], &tok, Some(&history));
+        let mut next = ids.clone();
+        next.extend(tok.encode("partial answer"));
+        let (p, _) = t.plan_images(next.clone(), &history.marks);
+        assert_eq!((p.session_id, p.reused), (id, ids.len()));
+        t.unplan(id);
+        let (p, _) = t.plan_images(next, &[mark(start, 3, 2)]);
+        assert_eq!((p.base_session_id, p.reused), (id, start));
     }
 
     #[test]

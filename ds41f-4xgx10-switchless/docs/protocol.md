@@ -119,8 +119,8 @@ struct DoneHeader {              // 56 bytes
   several at once). A sampled stop id is sent as the last token and ends the request with `STOP`.
   `LENGTH` means `max_new_tokens` ids were sent, `CONTEXT` that the context window is full.
 - `CANCEL` for a finished or unknown `req_id` is ignored. Cancelling is how the front-end ends a
-  request on a stop string, on a repetition loop, or when the HTTP client goes away; ids that
-  rank 0 sends after it are dropped by the front-end.
+  request on a stop string, on a repetition loop, or when the HTTP client goes away. Late ids
+  are not streamed to the client; cleanup can count them to verify `DONE`.
 - Rank 0 may reject a `SUBMIT` (prompt longer than the context, bad arguments, out of memory) with
   `DONE{reason = ERROR}` and a message, and no `TOKENS`.
 - Sampling: `temperature` scales logits; then `top_k`, then `top_p` filter; the seed makes a request
@@ -186,6 +186,40 @@ With tools present the encoding keeps every turn's reasoning, so an agent loop (
 call → tool result → assistant ...) re-sends exactly the history that is in the KV state, and each
 turn prefills only the new tool results. Without tools, thinking-mode history drops the previous
 reasoning, so a turn reuses the prefix up to the previous assistant message.
+
+### Interrupted turns
+
+`CANCEL` stops a request. `RELEASE` frees the session, including valid input snapshots. For a
+disconnect during an image-history turn or an open tool block, the frontend now sends `CANCEL`
+without immediately sending `RELEASE`. Ordinary interrupted plain text keeps its existing path.
+
+- The HTTP request lets go of its gate pass and image sources. A bounded cleanup task counts late
+  `TOKENS` without parsing or emitting them. The session is unavailable, even as a fork parent,
+  until confirmation. A matching rendered prompt stem can wait up to 500 ms before planning;
+  it is **not** evidence of a KV match. After that the ordinary planner may choose another source.
+- A queued cancellation also reports the full input length. Require at least one sampled ID,
+  matching request, input and sent counts, a valid cached count and a non-error `DONE`. A normal
+  end can race the disconnect. Fail closed on missing or inconsistent confirmation, connection
+  loss, timeout (3 s) or cleanup saturation (16 pending). Do not promote late events after timeout.
+- On success, store only the input IDs and original image marks (text for text-only tools), not
+  the interrupted answer. An incomplete tool block or cancelled image turn ending with the HTTP
+  client still attached uses the same checkpoint rule. Parser and engine errors still discard
+  the session. Text-only prompt checkpoints also set `FLAG_REUSE_CAP` on reuse or fork, including
+  after restoring the text index. Rank 0 remains responsible for choosing a valid restart point.
+- Look for `interrupted: ... indexed input only`, then the next request's `restart:` and actual
+  usage. A retry may fork from a slightly earlier snapshot if the client omits the partial answer
+  and changes the prompt ending. Image indexes are not persisted across frontend restarts. There
+  is no automatic replay of a cancelled tool or modification of Responses history semantics.
+
+From the project directory on a **test** host, use the matching 1214 tokenizer. The first check
+starts a scripted local peer. The others require an isolated loopback service with native vision:
+
+```sh
+python3 frontend/tools/cancel_protocol_test.py frontend/target/release/dsfront "$DSGB10_TEST_TOKENIZER"
+python3 tools/vision/cancel_resume_test.py --base http://127.0.0.1:19528/v1 --api both
+python3 tools/vision/cancel_resume_test.py --base http://127.0.0.1:19528/v1 --api both --drop-partial
+python3 tools/vision/cancel_resume_test.py --base http://127.0.0.1:19528/v1 --tokens 580000
+```
 
 ## Front-end behaviour that rank 0 can rely on
 

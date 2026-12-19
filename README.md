@@ -13,6 +13,8 @@
 
 **dsgb10** serves [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) on four NVIDIA DGX Sparks. It's built for coding and computer-use agents that read large repositories, call tools and bring screenshots back into the same conversation.
 
+**Stop a long screenshot turn and continue on `main`.** The frontend can now retain the verified input even when the client disconnects during generation. In a [four-Spark replay](#stop-and-continue), the next turn reused 582,578 of 583,041 tokens. No new launch flags.
+
 **New on `main` (after RC2): [DeepSeek Messages dynamic tools](#deepseek-messages-dynamic-tools).** Installing or disabling a plugin mid-session no longer requires rewriting the initial tool list. If you see `unsupported block type tool_addition`, rebuild the rank-0 frontend from `main`, not the RC2 tag.
 
 **An agent has already read 180,000 tokens. Should it read them all again when you add screenshots?** In our [RC2 test](#what-changed-in-rc2), dsgb10 reused that history, encoded two new screenshots and returned the first text in **0.487 seconds**. The previous build reread the entire conversation and took **13.116 seconds**.
@@ -174,6 +176,23 @@ Custom launchers must install the rebuilt `frontend/target/release/dsfront`. A f
 | OpenAI Chat | `POST /v1/chat/completions` · `GET /v1/models` |
 | Anthropic / DeepSeek Messages | `POST /v1/messages` · `POST /v1/messages/count_tokens` |
 | Operations | `GET /health` · `GET /metrics` |
+
+### Stop and continue
+
+**中途停止再继续：** 在包含截图的长对话或工具调用还没生成完时，停止后可在原会话继续。新版只保留这次中断前已确认的输入，不把半截工具参数当作历史。客户端仍需重发原历史；改写早期内容、清除历史、重启或缓存被淘汰仍可能导致冷读。RC2 用户只需[更新 rank 0 前端](#deepseek-messages-dynamic-tools)。
+
+Cancel a streaming turn, then send the conversation again with your next instruction. You may omit the partial assistant answer. This is **prefix reuse**, not resuming a running tool or recovering a lost conversation. The frontend waits for evidence that prefill finished, then indexes the input only. A changed image, even one of the same size, still ends reuse at or before that image.
+
+Synthetic Messages replays on four GB10s (1214, greedy, thinking off), closing the stream during generation and immediately resubmitting. One run per row; independent prefixes prevent accidental reuse. Times are client time to first text on the **retry**.
+
+| Replay | Input | Cached | Recomputed | First text |
+|---|---:|---:|---:|---:|
+| Before (`a09129a`), 32K padding | 35,805 | 0 | 35,805 | 2.721 s |
+| After, 32K padding | 35,807 | 35,344 | 463 | 0.270 s |
+| After, 580K padding | 583,041 | 582,578 | 463 | 0.316 s |
+| After, 49 synthetic images + a tool schema, partial answer omitted | 589,392 | 588,800 | 592 | 0.350 s |
+
+[Recovery rules and test commands](ds41f-4xgx10-switchless/docs/protocol.md#interrupted-turns) · [Single-image Messages / Responses replay](ds41f-4xgx10-switchless/tools/vision/cancel_resume_test.py)
 
 ### DeepSeek Messages dynamic tools
 
