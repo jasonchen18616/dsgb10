@@ -2,20 +2,29 @@
 
 Detailed upstream engine history is preserved in [`CHANGES.md`](CHANGES.md).
 
-## Unreleased — 2026-12-20 — Stop and continue
+## v1.6.0-rc.3 — 2026-12-20 — recommended release candidate
+
+**We strongly recommend cloning the RC3 tag for new deployments and benchmarks.** [Tested engine: 953b558](https://github.com/jasonchen18616/dsgb10/commit/953b558c650a2a7a783cfd5c54cc8a34cb63d6a5) · [Upgrade to RC3](README.md#upgrade-to-rc3)
+
+### Native single-image SP4
+
+- Four GB10s can encode **one** image together using native CUDA and the existing GPU ring. Full-image attention is preserved. In an idle four-Spark test, median time to first text for a fresh 1568×980 PNG fell from 652 to 447 ms.
+- SP4 is opt-in. Deploy matching rank binaries and packed vision weights on **all four nodes** before setting `DSGB10_VISION_SP4=1`. A frontend-only rebuild is not enough. [Eligibility, memory and verification](ds41f-4xgx10-switchless/docs/native-vision.md#single-image-sequence-parallelism)
+
+### Stop and continue
 
 - **Rank-0 frontend fix.** A disconnect during image-history generation or an unfinished tool call no longer unconditionally releases the entire KV session. Keep only the confirmed input, with image fingerprints and a hard prefix limit. No worker, weight or wire-format changes.
 - Added [cancellation checks](ds41f-4xgx10-switchless/docs/protocol.md#interrupted-turns) and [four-Spark results](README.md#stop-and-continue) for immediate retries with and without partial assistant text. This does not recover previously released state.
 
-## Unreleased — 2026-12-19 — DeepSeek Messages dynamic tools
+### DeepSeek Messages dynamic tools
 
-- **Frontend only, after RC2.** Fix the HTTP 400 `unsupported block type tool_addition` when a client changes tools mid-conversation. Rebuild `dsfront` on rank 0 from `main`; no worker, weight or launcher changes.
+- **Frontend fix.** RC3 resolves HTTP 400 `unsupported block type tool_addition` when a client changes tools mid-conversation. This feature is independent of SP4.
 - Replay `defer_loading`, `tool_addition`, `tool_removal` and named `tool_reference` blocks per request for generation and token counting. Retain old calls and schemas in their historical positions; prevent inactive names from becoming new executable tool calls, including over SSE.
 - Advertise `api_capabilities.anthropic_messages.tool_update: in-history` through `/v1/models`. See [protocol and upgrade notes](README.md#deepseek-messages-dynamic-tools) and [regression tests](ds41f-4xgx10-switchless/docs/anthropic.md#dynamic-tools-in-deepseek-messages).
 
-## v1.6.0-rc.2 — 2026-12-18 — recommended release candidate
+## v1.6.0-rc.2 — 2026-12-18 — first-image prefix reuse
 
-[Upgrade from RC1](README.md#upgrade-from-rc1) · [First-image test](ds41f-4xgx10-switchless/docs/native-vision.md#first-image-prefix-regression-2026-12-18)
+[Upgrade to RC3](README.md#upgrade-to-rc3) · [First-image test](ds41f-4xgx10-switchless/docs/native-vision.md#first-image-prefix-regression-2026-12-18)
 
 - **Rebuild and deploy `dsfront` on rank 0.** The rank source and model weights are unchanged
   from RC1. `733c069` lets a warm text conversation fork into an image request and back using

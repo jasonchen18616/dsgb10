@@ -21,7 +21,8 @@ Output rows are bf16 `[n_llm_h * (n_llm_w + 1) + 2][5120]`, with
 - `vision_weights.h/.cpp`: host mmap weight-container loader (written separately;
   linked into `dsv` and used by the test and the `VisionWeights` init overload).
 - `test_vision.cu`: optional self-test / golden checker.
-- `CMakeLists.txt`: static library `dsv` (+ `test_vision` when sources exist).
+- `bench_sp4.cu`: four-rank bitwise comparison against the local native path and paired latency measurements.
+- `CMakeLists.txt`: static library `dsv` (uses `dsgb10_comm`), `bench_sp4` and `test_vision`.
 
 ## API
 
@@ -53,6 +54,14 @@ Required names are the checkpoint's own: `vision.patch_embed.proj.{weight,bias}`
 Linear weights are bf16 `[out][in]` row-major; RMSNorm weights are f32 `[1024]`
 in the native container (the generic loader also accepts bf16 and widens it
 exactly to f32). Shapes are validated when `TensorView::ndim != 0`.
+
+For [single-image sequence parallelism](../../docs/native-vision.md#single-image-sequence-parallelism),
+call `enc.encode_sp4(d_patches, h, w, d_rows, ring.dev(), stream, &err)` on **all four ranks**
+with the same grid, encoder and weights. Allocate the full patch buffer (round bytes up to 16)
+and output on every rank. Only rank 0 supplies patches. The supported patch count is 16–16,384;
+serving also checks the 1,100-row limit. Give the operation exclusive ring access through stream
+completion. All ranks get the full output. A collective failure is fatal to the group, not a
+rank-local fallback opportunity.
 
 The encoder owns its GPU weights (~971 MB on the current CUDA device) and a
 reusable workspace (~145 MB at 8100 patches, ~100 MB typical; grows on demand and

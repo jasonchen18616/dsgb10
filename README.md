@@ -3,19 +3,26 @@
 </h1>
 
 <p align="center">
-  <strong><a href="https://github.com/jasonchen18616/dsgb10/tree/v1.6.0-rc.2">Deploy v1.6.0-rc.2</a></strong> &nbsp;·&nbsp;
+  <strong><a href="https://github.com/jasonchen18616/dsgb10/tree/v1.6.0-rc.3">Recommended: v1.6.0-rc.3</a></strong> &nbsp;·&nbsp;
   <a href="#quick-start">Quick start</a> &nbsp;·&nbsp;
-  <a href="#upgrade-from-rc1">Upgrade</a> &nbsp;·&nbsp;
+  <a href="#upgrade-to-rc3">Upgrade to RC3</a> &nbsp;·&nbsp;
   <a href="#benchmarks">Benchmarks</a> &nbsp;·&nbsp;
   <a href="#configuration">Configuration</a> &nbsp;·&nbsp;
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
+> [!IMPORTANT]
+> **We strongly recommend `v1.6.0-rc.3` (RC3) for all new deployments, upgrades and benchmarks.** [Clone the RC3 tag](#quick-start) to reproduce the tested build. RC2 and earlier tags do not include single-image SP4, interrupted-turn KV recovery or dynamic Messages tools.
+>
+> **Already cloned the repo?** [Switch to RC3 and rebuild](#upgrade-to-rc3) before testing. A frontend-only update cannot enable SP4. Never mix rank binaries from different builds.
+
 **dsgb10** serves [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) on four NVIDIA DGX Sparks. It's built for coding and computer-use agents that read large repositories, call tools and bring screenshots back into the same conversation.
 
-**Stop a long screenshot turn and continue on `main`.** The frontend can now retain the verified input even when the client disconnects during generation. In a [four-Spark replay](#stop-and-continue), the next turn reused 582,578 of 583,041 tokens. No new launch flags.
+**One screenshot, four GPUs.** [Native vision SP4](ds41f-4xgx10-switchless/docs/native-vision.md#single-image-sequence-parallelism) splits one image's patch sequence across four ranks while keeping full-image attention. On an idle four-Spark test fleet, median time to first text for a fresh 1568×980 PNG fell from 652 to 447 ms. Opt-in; requires a matching rank build and vision weights on all four nodes. No Python vision service.
 
-**New on `main` (after RC2): [DeepSeek Messages dynamic tools](#deepseek-messages-dynamic-tools).** Installing or disabling a plugin mid-session no longer requires rewriting the initial tool list. If you see `unsupported block type tool_addition`, rebuild the rank-0 frontend from `main`, not the RC2 tag.
+**Stop and continue.** RC3 can retain the verified input when the client disconnects during generation. In a [four-Spark replay](#stop-and-continue), the next turn reused 582,578 of 583,041 tokens. No new launch flags.
+
+**[DeepSeek Messages dynamic tools](#deepseek-messages-dynamic-tools).** Installing or disabling a plugin mid-session no longer requires rewriting the initial tool list. RC3 fixes `unsupported block type tool_addition`.
 
 **An agent has already read 180,000 tokens. Should it read them all again when you add screenshots?** In our [RC2 test](#what-changed-in-rc2), dsgb10 reused that history, encoded two new screenshots and returned the first text in **0.487 seconds**. The previous build reread the entire conversation and took **13.116 seconds**.
 
@@ -102,7 +109,7 @@ Muwahhidun's [later four-encoder experiment](https://github.com/jasonchen18616/d
 
 ## Quick start
 
-**Recommended release candidate: [v1.6.0-rc.2](https://github.com/jasonchen18616/dsgb10/tree/v1.6.0-rc.2).** Start on rank 0. The other three machines run tensor-parallel workers. Already on RC1? [Upgrade the frontend](#upgrade-from-rc1).
+**Use the RC3 tag for a reproducible installation.** Start on rank 0. The other three machines run tensor-parallel workers. For an existing checkout, follow the [upgrade steps](#upgrade-to-rc3).
 
 ### 1. Prepare the fleet
 
@@ -111,8 +118,9 @@ Muwahhidun's [later four-encoder experiment](https://github.com/jasonchen18616/d
 - Allow about 650 GB of free NVMe on rank 0 for the default checkpoint and rank files, and about 200 GB on each worker. Reserve extra space for optional caches.
 
 ```bash
-git clone --branch v1.6.0-rc.2 https://github.com/jasonchen18616/dsgb10.git
+git clone --branch v1.6.0-rc.3 https://github.com/jasonchen18616/dsgb10.git
 cd dsgb10
+git describe --tags --exact-match  # v1.6.0-rc.3
 cp scripts/local.sh.example scripts/local.sh
 ```
 
@@ -141,6 +149,14 @@ DSGB10_VISION_WEIGHTS="$HOME/dsgb10/vision/vision_weights.manifest"
 
 For text only, omit the manifest and set `VISION=0`. Video needs the separate Python/PyAV service. [Vision setup and limits](ds41f-4xgx10-switchless/docs/native-vision.md#build-and-run)
 
+**To use single-image SP4**, first place the same `vision_weights.manifest` and `vision_weights.bin` at the configured paths on **all four machines**. The launcher distributes the rank executable, **not** these weights. Then add this line to `scripts/local.sh`:
+
+```bash
+DSGB10_VISION_SP4=1  # default 0: local encoder; 2: also check against rank 0
+```
+
+With the fleet idle, send one new large screenshot and look for `vision SP4: grid=` in the rank-0 log. A cache hit skips encoding; small images and busy streams can use the local path. [Deployment, memory, verification and benchmarks](ds41f-4xgx10-switchless/docs/native-vision.md#single-image-sequence-parallelism)
+
 ### 3. Preview and start
 
 For a **RoCE switch**:
@@ -163,24 +179,24 @@ DRY_RUN=1 ./start-switchless.sh
 
 Check the preview for the intended addresses, 12 slots and `DSGB10_VISION_WEIGHTS`. Look for `native vision loaded` in the rank-0 log. For a graceful shutdown use `./stop.sh`; `./stop.sh --forget` also discards kept sessions.
 
-## Upgrade from RC1
+## Upgrade to RC3
 
-The first-image fix runs in `dsfront` on rank 0. RC1 and RC2 use the same rank source and weights. If your frontend was built from `733c069`, you already have this fix.
+**For SP4, rebuild both the CUDA engine and the Rust frontend from the same checkout.** These steps also work from a detached RC1 or RC2 tag. Start with a clean working tree and back up site configuration and binaries. The engine build and execution profile affect saved KV compatibility: use a separate spill directory if you need the old snapshots for rollback. Expect a cold first turn and new `previous_response_id` handles after restarting.
 
-Start from a clean checkout. Back up binaries and site configuration, and check older overrides for `SLOTS=16` or `BIG_SLOTS=16`. Fetch and build before draining clients. Use `./start-switchless.sh` for both preview and start on a cable ring.
+Run on rank 0. Check older slot overrides, [prepare the SP4 weights](#2-enable-native-screenshots) and enable the option before previewing. On a cable ring use `./start-switchless.sh` for both preview and start.
 
 ```bash
-git fetch origin tag v1.6.0-rc.2
-git switch --detach v1.6.0-rc.2
-(cd ds41f-4xgx10-switchless/frontend && cargo build --locked --release)
+git fetch origin tag v1.6.0-rc.3
+git switch --detach v1.6.0-rc.3
+git describe --tags --exact-match  # v1.6.0-rc.3
 DRY_RUN=1 ./start.sh
-# Check the plan and drain requests before continuing.
+# Verify the fleet and SP4 settings, then drain clients before stopping.
 ./stop.sh
-./start.sh
+REBUILD=1 ./start.sh
 ./status.sh
 ```
 
-Custom launchers must install the rebuilt `frontend/target/release/dsfront`. A frontend restart invalidates `previous_response_id` handles. For versions older than RC1, build and deploy matching frontend and rank binaries across the fleet.
+Custom launchers must install the rebuilt `dsfront` on rank 0 and the same `dsgb10_rank` on all four nodes. Check for `packed weights and layouts agree` on each rank when SP4 is enabled.
 
 ## Connect an agent
 
@@ -193,7 +209,7 @@ Custom launchers must install the rebuilt `frontend/target/release/dsfront`. A f
 
 ### Stop and continue
 
-**Available on `main` since [1ef51a5](https://github.com/jasonchen18616/dsgb10/commit/1ef51a5da8d9786d1973e1683c3646906211ac5c), after RC2.** If you stop a reply in a conversation with screenshots or interrupt a tool call while its arguments are streaming, you can immediately ask the agent to continue or change direction. On RC2, [update only the rank-0 frontend](#deepseek-messages-dynamic-tools).
+**New in RC3.** If you stop a reply in a conversation with screenshots or interrupt a tool call while its arguments are streaming, you can immediately ask the agent to continue or change direction.
 
 The client must resend the conversation with the next instruction, but can omit the partial answer. The frontend verifies that prefill finished and indexes only the input. This **reuses the prompt prefix**; it does not resume a tool or recover lost history. Editing earlier turns, restarting the service or evicting the cache can still force a cold read. Replacing an image, even with one of the same size, ends reuse at or before that image.
 
@@ -212,9 +228,9 @@ Synthetic Messages replays on four GB10s (1214, greedy, thinking off), closing t
 
 ### DeepSeek Messages dynamic tools
 
-**DeepSeek Harness:** If installing a plugin mid-conversation triggers `unsupported block type tool_addition`, upgrade the frontend from `main` and continue in the same conversation. There's no need to clear the history or reinstall the plugin. The client must preserve tool declarations and updates. The first request after a restart may need a fresh prefill.
+**DeepSeek Harness:** If installing a plugin mid-conversation triggers `unsupported block type tool_addition`, upgrade to RC3 and continue in the same conversation. There's no need to clear the history or reinstall the plugin. The client must preserve tool declarations and updates. The first request after a restart may need a fresh prefill.
 
-On an RC2 fleet, build only `dsfront` on rank 0. From a clean checkout with your site configuration backed up, run `git fetch origin main`, `git switch --detach origin/main` and `(cd ds41f-4xgx10-switchless/frontend && cargo build --locked --release)`. Then preview, drain and restart as [above](#upgrade-from-rc1). Keep the tokenizer, rank binaries and weights. No new launch flags are required.
+Dynamic tools and interrupted-turn recovery are frontend features. They do not require SP4. For the full RC3 build, [upgrade the fleet](#upgrade-to-rc3).
 
 Declare a tool once in `tools` with `defer_loading: true`. After a user or tool-result turn, append an update **inside `messages`**:
 
@@ -273,7 +289,7 @@ claude
 
 ## RC validation and known limits
 
-- **Coverage:** our RC2 tests used four GB10s with direct opposite-rank transport. [Muwahhidun independently tested RC2 on a switchless ring](#independent-rc2-evaluation-on-a-switchless-ring). Neither test validates legacy video. [Validation notes](ds41f-4xgx10-switchless/docs/agent-serving.md)
+- **Coverage:** we tested [RC3 single-image SP4](ds41f-4xgx10-switchless/docs/native-vision.md#single-image-sequence-parallelism) on four GB10s with direct opposite-rank transport. [Muwahhidun's switchless-ring evaluation](#independent-rc2-evaluation-on-a-switchless-ring) covers RC2, not RC3 SP4. Neither test validates legacy video.
 - **Memory:** the RC2 default guard rejects new text and media generation below 1,536 MiB of rank-0 `MemAvailable`. Critical starts below 1,024 MiB. This leaves less headroom than RC1. Large uploads have an [independent memory check](ds41f-4xgx10-switchless/docs/native-vision.md#limits-current-deployment).
 - **History:** context, HTTP body limits, image budgets and the 16,384-descriptor safety bound still apply. Identical image features do not guarantee matching conversation KV. Missing snapshots or changed prefixes can force a cold read.
 - **Concurrency:** the 12 × 1M profile describes capacity, not a test of twelve simultaneous million-token conversations. Cold reads and live decoders compete for compute.
@@ -336,7 +352,8 @@ Start with [the local example](scripts/local.sh.example). Exported variables ove
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `DSGB10_VISION_WEIGHTS` | unset | Absolute path to the rank-0 native vision manifest. |
+| `DSGB10_VISION_WEIGHTS` | unset | Absolute path to the native vision manifest on rank 0, or on all four ranks for SP4. |
+| `DSGB10_VISION_SP4` | `0` | `1`: shard an eligible single-image miss across the idle fleet. `2`: also compare the result against rank 0's local encoder. |
 | `DSGB10_VISION_PAGED` | `1` with native weights | Set `0` in the rank-0 environment for legacy leases. |
 | `DSGB10_VISION_RING`, `DSGB10_VISION_QUEUE_LAYERS` | `1`, `4` | Mapped BF16 transport and bounded ViT enqueue depth. |
 | `DSGB10_VISION_ROW_BUDGET` | `110000` | Engine budget for unique resident rows, not total history length. |

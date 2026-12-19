@@ -100,7 +100,8 @@ This is neither compression of the model's input nor a claim of perfect recall.
    sessions across restarts. See [prefix reuse](protocol.md#sessions-and-exact-prefix-reuse).
 3. Starting at `q`, rank 0 resolves only images intersecting the current window: shared RAM LRU,
    verified NVMe cache, then an indexed pull for patches from the submitted source. Pixel decode
-   and GPU encoding happen only on miss. A complete page is staged before starting a collective.
+   and GPU encoding happen only on miss. The scheduler installs only complete pages. Optional
+   SP4 uses the ring to encode one cold image before the page is installed.
    Absolute span bounds are clipped to the window, including images split across chunks. The
    last CED window includes the 128-token decoder replay so VL routing still sees earlier positions.
    The full span table remains available for Engram masking. Never alter GPU chunk shape to fit a page.
@@ -120,7 +121,79 @@ compares SHA-256 of every installed page across ranks for diagnostics. Mode 0 us
 socket transport. Never mix old and new rank builds. Worker-side supply, ViT and disk times can
 overlap prefill or decode; do not sum them with scheduler wait and page installation wall time.
 
-### Client usage
+## Single-image sequence parallelism
+
+`DSGB10_VISION_SP4=1` is an opt-in **single-image** fast path, not whole-image data parallelism.
+Rank 0 broadcasts the BF16 patches of one image. Each GPU computes a contiguous range of patch
+positions through all 32 transformer blocks. RoPE uses global 2D coordinates. Each block gathers
+rotated K and unmodified V in raster order, so local queries attend to every real patch. Padding
+never enters the softmax. A final gather restores the normalized sequence before the original
+3×3 aligner and learned delimiters run on each rank. No independent crops, reduced resolution,
+floating-point cross-rank sums or new inference processes. [CUDA implementation](../engine/vision/vision.cu)
+
+**Enable it.** Build the updated `dsgb10_rank` and deploy that exact binary everywhere. Install
+the same packed `vision_weights.manifest` and its referenced binary at the configured absolute
+path on all four hosts. Set `VISION=0` for stills without the legacy video service. In the public
+launcher set `DSGB10_VISION_SP4=1`; a custom launcher must pass `--setenv DSGB10_VISION_SP4=1`
+to every rank, along with `DSGB10_VISION_WEIGHTS`. Mode `2` also re-encodes on rank 0 and checks
+all BF16 rows before caching; **do not time that mode**. Mode `0` (default) needs weights only
+on rank 0. Use a fresh spill location when changing binaries or profiles if you need the old
+snapshots for rollback. The first request can be cold. Keep the memory guard enabled.
+
+All ranks compare execution profiles and the identity of actual packed bytes and tensor layouts
+at startup. Each additional worker reserves its own ~971 MB of weights plus CUDA workspace and
+I/O buffers **before** session pool sizing. SP4 reuses existing workspace for the gathers. Only
+rank 0 owns the feature caches. Check each rank's `vision SP4 mode` log and the resulting pool
+size; the selected pool is limited by the smallest offer.
+
+**When it runs.** KV, RAM and disk hits bypass encoding. A demand page with just one intersecting
+image and at least 2,048 patches can return its checked patch payload from the staging worker to
+the scheduler. Only the scheduler issues the ring command, and only with a single read, no active
+decoders, no pending submissions and no layer or replay owner. Prefetch, small images, multi-span
+pages, busy traffic, resumed slices and legacy leases keep the local path. A new arrival during
+patch supply can turn the job back into an asynchronous local encode. After dispatch, every rank
+must complete the command before serving a cancellation or new arrival. Check `vision SP4: grid=`
+in the rank-0 log; `vit=1` alone does not identify which path ran. `DSGB10_VISION_RING` controls
+the subsequent row installation, not the encoder collectives.
+
+### Four-GB10 measurements (2026-12-20)
+
+1214 weights, CUDA 13, direct opposite-rank transport, 16 MiB per-rank ring capacity. The native
+benchmark alternates local/SP4 order, regenerates BF16 inputs and compares all output bits on
+every rank, including the warmups. Medians over five measured iterations after two warmups,
+including the SP4 input broadcast and gathers, excluding host copies and verification:
+
+| Patch grid | Patches | Local ms | SP4 ms | Speedup |
+|---|---:|---:|---:|---:|
+| 39×39 | 1,521 | 41.42 | 24.39 | 1.70× |
+| 52×92 | 4,784 | 184.53 | 78.77 | 2.34× |
+| 65×120 | 7,800 | 348.47 | 147.10 | 2.37× |
+| 70×112 | 7,840 | 353.99 | 149.93 | 2.36× |
+| 78×120 | 9,360 | 491.61 | 192.94 | 2.54× |
+
+All five grids matched the local native result byte for byte on every rank. A second run with a
+1 MiB cap tested eight more grids including odd patch counts, portrait, wide and tiny shapes.
+All matched; 4×4 was slower in SP4. This is not a claim of bitwise parity with PyTorch.
+
+In separate loopback Messages runs (previous rank build first, then SP4; 11 distinct synthetic
+1568×980 PNGs per build, short color answers, same fleet, NVMe caching on), median service ViT
+time went from **357.1 to 154.0 ms** and median client first text from **652.09 to 447.46 ms**.
+Both runs retained a 12 GiB session pool per rank. Warm replay skipped encoding, a same-size
+red-to-blue change returned blue, and a fresh image arriving during a 768-token text stream
+used the local encoder. These are latency probes, not OCR, sustained throughput, or switchless
+fabric measurements. New traffic arriving *after* an SP4 command starts may wait for that image.
+
+```bash
+# From the project directory. Use an idle test ring, not a running service.
+cmake --build engine/build --target bench_sp4 dsgb10_rank -j 6
+# Run once on each rank concurrently, using the same fleet, topology and arguments except RANK.
+engine/build/vision/bench_sp4 --rank "$RANK" --fleet "$FLEET" --manifest "$DSGB10_VISION_WEIGHTS" \
+  --cap 16777216 --warmup 2 --iters 5 --grid 39 39 --grid 52 92 --grid 65 120 --grid 70 112 --grid 78 120
+# Separately, against an isolated running service. Python is only the external HTTP test client.
+python3 tools/vision/sp4_test.py --base http://127.0.0.1:19528/v1 --iters 11 --mixed
+```
+
+## Client usage
 
 No new client fields are required for full resends. For a long tool loop, POST to `/v1/responses`
 with `store: true` and keep the returned `id`. Then POST only the new input, for example:
@@ -137,7 +210,7 @@ references. Response IDs are bearer capabilities: do not share or log them. A mi
 TTL one hour, lazy GC). Retain originals outside the service if restart recovery is needed. Disk
 rows do not restore a `previous_response_id`. This feature does not change third-party clients.
 
-### NVMe and privacy
+## NVMe and privacy
 
 Disk caching is off unless `DSGB10_VISION_CACHE_DIR` names a private absolute local directory
 outside Git. The parent must exist; the leaf is created with mode 0700. The rank-0 cache requires
@@ -221,7 +294,7 @@ is started with `DSGB10_VISION_PAGED=0`. Both client and engine must support pag
   restart does.
 * **dsfront preprocessing cache**: 512 MiB / 4,096 entries LRU keyed by SHA-256 of raw image bytes,
   holding prepared BF16 patches + grid/rows. Only a paged pull or legacy prepare needs patches.
-* **Startup ordering**: `init_vision(getenv("DSGB10_VISION_WEIGHTS"))` runs in `main.cpp` before
+* **Startup ordering**: `init_vision` runs on rank 0 (all ranks for SP4) in `main.cpp` before
   `state_reserve`/pool sizing, so the ~971 MB of weights and the encoder workspace reduce the
   observed free memory before the 12 GiB session pool is offered. Native serving reserves ViT and
   aligner workspaces, one nonblocking stream and reusable I/O buffers up to the per-image limits.
