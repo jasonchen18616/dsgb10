@@ -86,6 +86,20 @@ With **no interleaved decode**, five zero-KV production reads of 256K–747K tok
 
 [Mixed-workload method and results](ds41f-4xgx10-switchless/docs/long-weave.md) · [Single-stream and multi-stream tests](ds41f-4xgx10-switchless/docs/agent-serving.md) · [Historical upstream tables](https://github.com/jasonchen18616/dsgb10/blob/v1.6.0-rc.2/README.md#historical-performance-upstream-v12-reference)
 
+### Independent RC2 evaluation on a switchless ring
+
+[Muwahhidun's four-Spark test in Issue #1](https://github.com/jasonchen18616/dsgb10/issues/1#issuecomment-7854266390) paired 43 new 1280×720 PNGs (24,912 input tokens) with a 209,503-token text request. The image request reached first text in roughly half the time on RC2 at all three launch offsets. Median time to finish **both** requests fell from 34.81 to 30.07 s (13.6%).
+
+| Text started 3 s before images | Muwahhidun's Mia v1.6 build | dsgb10 RC2 |
+|---|---:|---:|
+| Image request: first text | 32.009 s | 14.510 s |
+| Text request: first text | 27.603 s | 29.863 s (slower) |
+| Both requests complete | 35.058 s | 29.918 s |
+
+One pair per offset per build, short “OK” replies, same hardware and checkpoint. This compares **complete configurations**, not encoders alone: patched Mia with PyTorch Vision and 16 slots ran first, then RC2 with rank-0 native paged Vision, 12 slots and no disk vision cache. Schedulers differed. In a separate control, changing text before the same images yielded **zero prompt KV hits** on both builds but RC2 did no new ViT work.
+
+Muwahhidun's [later four-encoder experiment](https://github.com/jasonchen18616/dsgb10/issues/1#issuecomment-7868487050) used a modified Mia build, **not** stock RC2. It targets fresh images, not [KV reuse after stopping a turn](#stop-and-continue).
+
 ## Quick start
 
 **Recommended release candidate: [v1.6.0-rc.2](https://github.com/jasonchen18616/dsgb10/tree/v1.6.0-rc.2).** Start on rank 0. The other three machines run tensor-parallel workers. Already on RC1? [Upgrade the frontend](#upgrade-from-rc1).
@@ -179,9 +193,11 @@ Custom launchers must install the rebuilt `frontend/target/release/dsfront`. A f
 
 ### Stop and continue
 
-**中途停止再继续：** 在包含截图的长对话或工具调用还没生成完时，停止后可在原会话继续。新版只保留这次中断前已确认的输入，不把半截工具参数当作历史。客户端仍需重发原历史；改写早期内容、清除历史、重启或缓存被淘汰仍可能导致冷读。RC2 用户只需[更新 rank 0 前端](#deepseek-messages-dynamic-tools)。
+**中途停止再继续（[1ef51a5](https://github.com/jasonchen18616/dsgb10/commit/1ef51a5da8d9786d1973e1683c3646906211ac5c)，RC2 之后）：** 含截图的会话已经开始生成，或工具参数只生成了一半时，可以点「停止」，在原会话直接发「继续」或改指令。客户端仍需重发原历史，不必带回半截回答。若首个 Token 尚未生成就停止、改写了早期内容、服务重启或缓存被淘汰，仍可能冷读。RC2 用户只需[更新 rank 0 前端](#deepseek-messages-dynamic-tools)。
 
 Cancel a streaming turn, then send the conversation again with your next instruction. You may omit the partial assistant answer. This is **prefix reuse**, not resuming a running tool or recovering a lost conversation. The frontend waits for evidence that prefill finished, then indexes the input only. A changed image, even one of the same size, still ends reuse at or before that image.
+
+**How to verify:** interrupt **after generation starts**. Look for `indexed input only` in the frontend log, then check `reused … (snapshot)` or `reused … (live)` in the next rank-0 `restart:` line. For streaming Messages, read `usage.cache_read_input_tokens` from the retry's final `message_delta`, not `message_start`. `vit=0` alone only means no new vision encoding. A cancellation with zero generated tokens does not establish a new input checkpoint.
 
 Synthetic Messages replays on four GB10s (1214, greedy, thinking off), closing the stream during generation and immediately resubmitting. One run per row; independent prefixes prevent accidental reuse. Times are client time to first text on the **retry**.
 
@@ -257,7 +273,7 @@ claude
 
 ## RC validation and known limits
 
-- **Coverage:** tested on one four-GB10 fleet with direct opposite-rank transport. The switchless launcher is available; the RC2 test did not independently validate a physical cable ring or legacy video. [Validation notes](ds41f-4xgx10-switchless/docs/agent-serving.md)
+- **Coverage:** our RC2 tests used four GB10s with direct opposite-rank transport. [Muwahhidun independently tested RC2 on a switchless ring](#independent-rc2-evaluation-on-a-switchless-ring). Neither test validates legacy video. [Validation notes](ds41f-4xgx10-switchless/docs/agent-serving.md)
 - **Memory:** the RC2 default guard rejects new text and media generation below 1,536 MiB of rank-0 `MemAvailable`. Critical starts below 1,024 MiB. This leaves less headroom than RC1. Large uploads have an [independent memory check](ds41f-4xgx10-switchless/docs/native-vision.md#limits-current-deployment).
 - **History:** context, HTTP body limits, image budgets and the 16,384-descriptor safety bound still apply. Identical image features do not guarantee matching conversation KV. Missing snapshots or changed prefixes can force a cold read.
 - **Concurrency:** the 12 × 1M profile describes capacity, not a test of twelve simultaneous million-token conversations. Cold reads and live decoders compete for compute.
