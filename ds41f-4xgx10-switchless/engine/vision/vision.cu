@@ -11,6 +11,7 @@
 
 #include <cuda_runtime.h>
 
+#include "comm/collectives.h"
 #include "kernels/dsk.h"
 #include "vision/vision_weights.h"
 #include "vision_kernels.cuh"
@@ -409,15 +410,41 @@ EncoderLayout VisionEncoder::layout(int n_vit_h, int n_vit_w) {
 
 bool VisionEncoder::encode_patches(const __nv_bfloat16* patches, int n_vit_h, int n_vit_w,
                                    __nv_bfloat16* rows, cudaStream_t stream, std::string* err, int queued_layers) {
+  return encode_impl(patches, n_vit_h, n_vit_w, rows, stream, err, queued_layers, nullptr);
+}
+
+bool VisionEncoder::encode_sp4(__nv_bfloat16* patches, int h, int w, __nv_bfloat16* rows,
+                               const comm::DevChannel& ch, cudaStream_t stream, std::string* err) {
+  static_assert(comm::kRanks == 4);
+  const int64_t count = int64_t(h) * w;
+  if (!loaded() || !patches || !rows || h <= 0 || w <= 0 || count < 16 || count > 16384 ||
+      ch.rank < 0 || ch.rank >= comm::kRanks || uintptr_t(patches) % 16)
+    return set_error(err, "vision: invalid SP4 buffers, rank or grid (%dx%d)", h, w);
+  const size_t bytes = size_t(count) * kPatchDim * sizeof(*patches);
+  const size_t padded = (bytes + 15) & ~size_t(15);
+  if (ch.rank == 0 && padded > bytes &&
+      !cuda_ok(cudaMemsetAsync(reinterpret_cast<char*>(patches) + bytes, 0, padded - bytes, stream),
+               "SP4 patch padding", err)) return false;
+  comm::broadcast_from_zero(ch, patches, padded, stream);
+  return encode_impl(patches, h, w, rows, stream, err, 0, &ch);
+}
+
+bool VisionEncoder::encode_impl(const __nv_bfloat16* patches, int n_vit_h, int n_vit_w,
+                                __nv_bfloat16* rows, cudaStream_t stream, std::string* err, int queued_layers,
+                                const comm::DevChannel* group) {
   if (!impl_ || !impl_->loaded) return set_error(err, "vision: encoder is not initialized");
   if (!patches || !rows) return set_error(err, "vision: null patches or rows pointer");
   if (n_vit_h <= 0 || n_vit_w <= 0) return set_error(err, "vision: invalid patch grid %dx%d", n_vit_h, n_vit_w);
   const EncoderLayout l = layout(n_vit_h, n_vit_w);
   const long long n64 = (long long)n_vit_h * (long long)n_vit_w;
   if (n64 > 0x7fffffffLL) return set_error(err, "vision: patch count overflow");
-  const size_t N = (size_t)n64;
+  const size_t total = size_t(n64);
+  const size_t shard = group ? (total + 3) / 4 : total;
+  const size_t first = group ? group->rank * shard : 0;
+  const size_t N = std::min(shard, total - first);
+  patches += first * kPatchDim;
   const size_t Mllm = (size_t)l.n_llm_h * (size_t)l.n_llm_w;
-  if (!impl_->ensure_workspace((int)N, (int)Mllm, err)) return false;
+  if (!impl_->ensure_workspace(int(group ? 4 * shard : total), (int)Mllm, err)) return false;
 
   __nv_bfloat16* const X = impl_->x;
   __nv_bfloat16* const H = impl_->h;
@@ -467,13 +494,23 @@ bool VisionEncoder::encode_patches(const __nv_bfloat16* patches, int n_vit_h, in
     {
       const size_t work = N * (size_t)kHeads * kRopeDim;
       const int blocks = (int)std::min<size_t>((work + 255) / 256, 8192);
-      detail::k_rope_qk<<<blocks, 256, 0, stream>>>(QKV, (int)N, n_vit_w, impl_->inv_freq);
+      detail::k_rope_qk<<<blocks, 256, 0, stream>>>(QKV, (int)N, n_vit_w, impl_->inv_freq, int(first));
       if (!launch_error("rope")) return false;
     }
 
     {
       const dim3 grid((unsigned)((N + detail::kAttnBM - 1) / detail::kAttnBM), (unsigned)kHeads);
-      detail::k_flash_attn<<<grid, detail::kAttnThreads, 0, stream>>>(QKV, (int)N, H);
+      if (group) {
+        // H is dead after projection. Reuse it for the send tile and place global
+        // KV behind local QKV: (3 + 4*2) shard rows fit the existing 4*3 workspace.
+        auto* kv = QKV + shard * 3 * kDim;
+        detail::k_pack_kv<<<unsigned(shard), 256, 0, stream>>>(QKV, H, int(N));
+        if (!launch_error("SP4 pack KV")) return false;
+        comm::allgather(*group, H, kv, shard * 2 * kDim * sizeof(*H), stream);
+        detail::k_flash_attn<true><<<grid, detail::kAttnThreads, 0, stream>>>(QKV, int(N), H, kv, int(total));
+      } else {
+        detail::k_flash_attn<false><<<grid, detail::kAttnThreads, 0, stream>>>(QKV, int(N), H, nullptr, int(N));
+      }
       if (!launch_error("flash attention")) return false;
     }
 
@@ -515,10 +552,18 @@ bool VisionEncoder::encode_patches(const __nv_bfloat16* patches, int n_vit_h, in
   detail::k_rmsnorm_f32w<<<(unsigned)N, 256, 0, stream>>>(X, impl_->final_norm, (int)N, kRmsEps, H);
   if (!launch_error("final norm")) return false;
 
+  // Reassemble in raster order before grouping 3x3 neighborhoods (including
+  // those across shard boundaries). The aligner ignores the final padding.
+  if (group) {
+    if (N < shard && !cuda_ok(cudaMemsetAsync(H + N * kDim, 0, (shard - N) * kDim * sizeof(*H), stream),
+                              "SP4 final padding", err)) return false;
+    comm::allgather(*group, H, X, shard * kDim * sizeof(*H), stream);
+  }
+
   // 4. 3x3 aligner: unfold into [Mllm][9216], w1 + GELU, w2 into the mapped span rows.
   {
     const dim3 grid((kAlignerInDim + 255) / 256, (unsigned)std::min<size_t>(Mllm, 512));
-    detail::k_aligner_gather<<<grid, 256, 0, stream>>>(H, A1, n_vit_h, n_vit_w, l.n_llm_h, l.n_llm_w);
+    detail::k_aligner_gather<<<grid, 256, 0, stream>>>(group ? X : H, A1, n_vit_h, n_vit_w, l.n_llm_h, l.n_llm_w);
     if (!launch_error("aligner gather")) return false;
   }
   for (size_t r0 = 0; r0 < Mllm; r0 += kRowChunk) {

@@ -569,7 +569,7 @@ uint64_t execution_id(const Args& a) {
                         "DSGB10_COPY_MINTOK", "DSGB10_COPY_MATCH", "DSGB10_COPY_N0", "DSGB10_COPY_MODE", "DSGB10_COPY_RESET",
                         "DSGB10_SOLO_LAMBDA_SCALE", "DSGB10_BATCH_MAX_STEP_US", "DSGB10_BATCH_LAM_SCALE",
                         "DSGB10_BATCH_DC", "DSGB10_RELAX", "DSGB10_RELAX_P", "DSGB10_RELAX_THRESH",
-                        "DSGB10_PF_LONG_ROWS", "DSGB10_PF_LONG_STEPS",
+                        "DSGB10_PF_LONG_ROWS", "DSGB10_PF_LONG_STEPS", "DSGB10_VISION_SP4",
                         "DSGB10_PF_LONG_TARGET_US", "DSGB10_PF_TARGET_US", "DSGB10_PF_GUARD_US",
                         "DSGB10_WIDE", "DSGB10_WIDE_S", "DSGB10_WIDE_AR", "DSGB10_CF_ALPHA", "DSGB10_TOP2",
                         "DSGB10_CERT", "DSGB10_BATCH_EXACT", "DSGB10_OEA", "DSGB10_WIDE_OEA", "DSGB10_NORM_EXACT",
@@ -761,9 +761,8 @@ int main(int argc, char** argv) {
   const std::string disk_base = disk_dir + "/rank" + std::to_string(a.rank) + disk_tag;
   if (a.mode == "serve") {
     if (a.spec) m.spec_graphs();
-    // Rank 0's native vision encoder: its weights + workspace are allocated before the session pool is
-    // offered, so the pool sizing sees the lower free/available memory (never allocate after ready).
-    if (a.rank == 0) srv::init_vision(getenv("DSGB10_VISION_WEIGHTS"));
+    // Preallocate the native vision tower on rank 0 (all ranks with SP4) before pool sizing.
+    srv::init_vision(getenv("DSGB10_VISION_WEIGHTS"), ring);
     const double gib = 1073741824.0;
     // the store's disk tier first, as its staging is pinned host memory: each rank offers its directory's
     // free space less 32 GiB (its own file counted as free), at most --disk-gib; every rank takes the

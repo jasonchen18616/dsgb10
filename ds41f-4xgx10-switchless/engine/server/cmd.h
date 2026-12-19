@@ -80,6 +80,7 @@ enum : int32_t {
   // vision (docs/vision.md): n image spans for the prefill chunks that follow (Model::set_images; n = 0 clears
   // them); their bounds (int32 lo[n], hi[n]) and rows (bf16 [rows][5120]) follow as payloads
   kCmdImages = 21,
+  kCmdVisionSp4 = 22,  // one cold image: rows = patch-grid height, n = width; no model slot change
 };
 // kPfCed: a CED chunk (Model::prefill's ced, docs/ced.md). kPfFresh: the chunk does not go on from the prefill
 // chunk issued before it (Model::prefill_fresh): the first chunk of a read, or one after another read's chunk
@@ -146,6 +147,7 @@ void bcast_payload(comm::Ring& ring, void* data, size_t nbytes, int rank);
 // kCmdImages: bounds use the control socket; bulk BF16 pages can use the GPU channel.
 enum : uint32_t { kImgRing = 1, kImgCheck = 2 };
 void install_images(comm::Ring& ring, model::Model& m, const Cmd& c, int32_t* bounds, const uint16_t* root_rows);
+void run_vision_sp4(comm::Ring& ring, model::Model& m, const Cmd& c);
 model::Ctl to_ctl(const Cmd& c);
 
 // A prefill chunk on this rank (every rank alike): positions [pos0, pos0 + rows) of the tokens set

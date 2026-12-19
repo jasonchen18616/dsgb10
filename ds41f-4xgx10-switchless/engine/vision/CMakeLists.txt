@@ -6,7 +6,10 @@ add_library(dsv STATIC
   vision_weights.cpp
 )
 target_include_directories(dsv PUBLIC ${CMAKE_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(dsv PUBLIC dsk_kernels)
+target_link_libraries(dsv PUBLIC dsk_kernels dsgb10_comm)
+
+add_executable(bench_sp4 bench_sp4.cu)
+target_link_libraries(bench_sp4 PRIVATE dsv)
 
 # Optional self-contained test:
 #   test_vision selftest [--layers 1] [--grid 6 6]

@@ -72,6 +72,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <future>
 #include <iterator>
 #include <list>
@@ -115,6 +116,7 @@ size_t vision_row_budget() {
 std::atomic<bool> g_stop{false};
 bool g_prof = false;  // rank 0 opened nsys's capture range (--profile-from-req)
 std::unique_ptr<dsv::VisionEncoder> g_vision;
+int g_sp4 = 0;  // 0: local, 1: eligible single-image misses, 2: also check against local
 // Shared by the legacy reader and the one pager under encode_mu_. Avoid thousands of
 // cudaMalloc/cudaFree device synchronizations interleaved with TP4 compute on rank 0.
 struct VisionIo {
@@ -138,9 +140,23 @@ bool paged_vision() {
   return g_vision && !(flag && !std::strcmp(flag, "0"));
 }
 
-// Persistent cache is explicit opt-in. Bind it to actual mapped weights and tensor layout, not
-// just an operator-supplied name or a potentially stale hash string in the manifest.
-void init_vision_disk(const dsw::VisionWeights& weights) {
+// Both the persistent cache and SP4 depend on actual packed bytes AND tensor layout.
+std::string vision_epoch(const dsw::VisionWeights& weights) {
+  std::string epoch = "dsv-1214-bf16-grid14-rust-exif-v2";
+  auto sha = fe::sha256(weights.data(), weights.data_bytes());
+  epoch.append(reinterpret_cast<const char*>(sha.data()), sha.size());
+  std::set<std::string> names;
+  for (const auto& pair : weights.tensors()) names.insert(pair.first);
+  for (const auto& name : names) {
+    const auto& t = weights.at(name);
+    epoch += name + ":" + std::to_string((uintptr_t)t.ptr - (uintptr_t)weights.data()) + ":" + std::to_string(int(t.dtype));
+    for (auto x : t.shape) epoch += ":" + std::to_string(x);
+    epoch += ";";
+  }
+  return epoch;
+}
+
+void init_vision_disk(const dsw::VisionWeights& weights, const std::string& checked_epoch) {
   const char* dir = std::getenv("DSGB10_VISION_CACHE_DIR");
   if (!dir || !*dir || !paged_vision()) return;
   uint64_t mib = 32768;
@@ -153,18 +169,7 @@ void init_vision_disk(const dsw::VisionWeights& weights) {
     }
   }
   if (!mib) return;
-  std::string epoch = "dsv-1214-bf16-grid14-rust-exif-v2";  // geometry alone cannot detect 180° or mirror changes
-  auto sha = fe::sha256(weights.data(), weights.data_bytes());
-  epoch.append(reinterpret_cast<const char*>(sha.data()), sha.size());
-  std::set<std::string> names;
-  for (const auto& pair : weights.tensors()) names.insert(pair.first);
-  for (const auto& name : names) {
-    const auto& t = weights.at(name);
-    epoch += name + ":" + std::to_string((uintptr_t)t.ptr - (uintptr_t)weights.data()) + ":" + std::to_string(int(t.dtype));
-    for (auto x : t.shape) epoch += ":" + std::to_string(x);
-    epoch += ";";
-  }
-  g_disk = std::make_unique<VisionDisk>(dir, mib << 20, epoch);
+  g_disk = std::make_unique<VisionDisk>(dir, mib << 20, checked_epoch.empty() ? vision_epoch(weights) : checked_epoch);
   std::printf("serve: vision NVMe %s, limit %llu MiB\n", g_disk->enabled() ? "enabled" : "disabled", (unsigned long long)mib);
 }
 void on_signal(int) { g_stop = true; }
@@ -332,9 +337,11 @@ class Io {
     r.conn->cancel.erase(r.h.req_id);
   }
 
-  // One staging worker at most. It may overlap the preceding chunk on the four ranks but never
-  // owns a model slot, ring command or scheduler state. The reader remains free to accept CANCEL.
-  VisionPage page(const Request& rq, int lo, int hi) {
+  // A single eligible miss can stop at the CPU/GPU boundary. The worker returns
+  // with no locks held; only the scheduler can resume it with a ring command.
+  using Dispatch = std::function<void(int, int)>;
+  VisionPage page(const Request& rq, int lo, int hi, bool offer = false,
+                  VisionPage* ready = nullptr, const Dispatch& dispatch = {}) {
     return stage_page(rq.spans, lo, hi, [&](uint32_t i, VisionPage& page) -> VisionRowPtr {
       if (cancelled(rq)) return {};
       const auto& src = rq.sources[i];
@@ -352,11 +359,22 @@ class Io {
       }
       std::vector<uint16_t> data;
       const double t_disk = now_s();
-      const bool disk = g_disk && g_disk->get(source, rows, data, digest);
+      const bool disk = !ready && g_disk && g_disk->get(source, rows, data, digest);
       page.disk_s += now_s() - t_disk;
       std::vector<char> reply;
       const size_t bytes = size_t(src.h) * src.w * 588 * 2;
-      if (!disk) {
+      if (ready) {
+        // The staged task is bound to this exact read and [lo, hi) below. A
+        // repeated lookup still goes through stage_page's ordinary span clipping.
+        if (page.bounds.size() != 2 || !ready->pending_for(rq.h.req_id, i, bytes)) {
+          page.error = "vision: invalid deferred supply";
+          return {};
+        }
+        page.supply_s = ready->supply_s;
+        page.disk_s = ready->disk_s;
+        page.patch_bytes = ready->patch_bytes;
+        reply = std::move(ready->pending);
+      } else if (!disk) {
         // Never hold a cache or CUDA lock across a frontend RPC. Its reply is processed by the
         // same socket reader that handles legacy PREPARE and RELEASE.
         const double t_supply = now_s();
@@ -365,14 +383,34 @@ class Io {
                 [&] { return cancelled(rq); })) return {};
         page.supply_s += now_s() - t_supply;
         page.patch_bytes += bytes;
+        if (sp4_candidate(offer, page.bounds.size(), src)) {
+          page.pending = std::move(reply);
+          return {};
+        }
       }
       if (cancelled(rq)) return {};
       std::lock_guard<std::mutex> encode(encode_mu_);
       if (!reserve(rows, page.error)) return {};
       if (!disk) {
         const double t_vit = now_s();
-        if (!compute(src.h, src.w, rows, reply.data() + sizeof(fe::VisionSupply), data, page.error)) return {};
+        const auto* input = reply.data() + sizeof(fe::VisionSupply);
+        if (!compute(src.h, src.w, rows, input, data, page.error, dispatch)) return {};
         page.encode_s += now_s() - t_vit;
+        if (dispatch) {
+          if (g_sp4 == 2 && !cancelled(rq)) {
+            std::vector<uint16_t> reference;
+            if (!compute(src.h, src.w, rows, input, reference, page.error)) return {};
+            if (reference != data) {
+              page.error = "vision SP4: local verification failed";
+              return {};
+            }
+          }
+          const bool stopped = cancelled(rq);
+          std::printf("serve: req %llu vision SP4: grid=%ux%u rows=%u ms=%.2f checked=%d cancelled=%d\n",
+                      (unsigned long long)rq.h.req_id, src.h, src.w, rows, 1000 * page.encode_s,
+                      g_sp4 == 2 && !stopped, stopped);
+          if (stopped) return {};  // all ranks finished; don't publish a cancelled result
+        }
         digest = fe::sha256(data.data(), data.size() * 2);
         if (g_disk) {
           const double t_put = now_s();
@@ -411,7 +449,7 @@ class Io {
   }
 
   bool compute(uint32_t h, uint32_t w, uint32_t rows, const void* patches, std::vector<uint16_t>& out,
-               std::string& err) {
+               std::string& err, const Dispatch& dispatch = {}) {
     const size_t pbytes = size_t(h) * w * 588 * 2;
     out.resize(size_t(rows) * fe::kImageDim);
     const size_t rbytes = out.size() * 2;
@@ -422,7 +460,9 @@ class Io {
     const auto& [vs, dp, dr] = *g_vision_io;
     cudaError_t ce = cudaMemcpyAsync(dp, patches, pbytes, cudaMemcpyHostToDevice, vs);
     static const int queued = std::clamp(CopyKnobs::env("DSGB10_VISION_QUEUE_LAYERS", 0), 0, 32);
-    if (ce == cudaSuccess && !vision_->encode_patches(dp, int(h), int(w), dr, vs, &err, queued)) {
+    if (ce == cudaSuccess && dispatch) {
+      dispatch(int(h), int(w));  // rank 0 H2D precedes broadcast on the same stream
+    } else if (ce == cudaSuccess && !vision_->encode_patches(dp, int(h), int(w), dr, vs, &err, queued)) {
       if (err.empty()) err = "vision encode failed";
       ce = cudaErrorInvalidValue;
     }
@@ -1950,11 +1990,11 @@ class Server {
     return it != rq.spans.end() && int(it->start) < hi;
   }
 
-  void prefetch(Read& r, int lo, int hi) {
+  void prefetch(Read& r, int lo, int hi, bool offer = false) {
     if (stage_.serial || r.f.rq.sources.empty() || !overlaps(r.f.rq, lo, hi)) return;
     try {
       auto task = std::async(std::launch::async,
-                             [this, &r, lo, hi] { return io_.page(r.f.rq, lo, hi); });
+                             [this, &r, lo, hi, offer] { return io_.page(r.f.rq, lo, hi, offer); });
       stage_ = {r.serial, lo, hi, std::move(task)};
     } catch (const std::exception&) { r.page_error = "vision: cannot allocate staging worker"; }
   }
@@ -1972,8 +2012,12 @@ class Server {
 
   // False: this read yielded without changing CED scratch, Engram lookahead or session history.
   // True: the page is installed, no page is needed, or the caller must settle an error/cancel.
-  bool prepare_page(Read& r, int lo, int hi, bool may_yield) {
+  bool prepare_page(Read& r, int lo, int hi, bool may_yield, bool has_decoders) {
     const Request& rq = r.f.rq;
+    auto idle_sp4 = [&] {
+      return g_sp4 && !has_decoders && !r.resume && rot_.empty() && reads_.size() == 1 &&
+             !owner_.active && !pending_replay_serial_ && !pending_admission();
+    };
     if (stage_.serial == r.serial && (lo != stage_.lo || hi != stage_.hi)) {
       // A new decoder changed the adaptive window after lookahead started. Don't block a
       // ready decoder on the old worker or ever attach its rows to the new bounds.
@@ -1985,11 +2029,32 @@ class Server {
     try {
       if (!rq.sources.empty()) {
         if (stage_.serial && stage_.serial != r.serial) return false;
-        prefetch(r, lo, hi);
+        if (!stage_.serial) prefetch(r, lo, hi, idle_sp4());
         if (!r.page_error.empty()) return true;
         if (may_yield && stage_.task.wait_for(std::chrono::milliseconds(2)) == std::future_status::timeout) return false;
         page = stage_.task.get();
         stage_ = {};
+        if (!page.pending.empty()) {
+          if (Io::cancelled(rq)) return true;
+          if (!idle_sp4()) {
+            // A stream arrived while waiting for the patch RPC. Keep local ViT
+            // off the serving thread, and never ask dsfront for the same bytes twice.
+            auto task = std::async(std::launch::async, [this, &r, lo, hi, p = std::move(page)]() mutable {
+              return io_.page(r.f.rq, lo, hi, false, &p);
+            });
+            stage_ = {r.serial, lo, hi, std::move(task)};
+            return false;
+          }
+          page = io_.page(rq, lo, hi, false, &page, [&](int h, int w) {
+            Cmd c{};
+            c.op = kCmdVisionSp4;
+            c.rows = h;
+            c.n = w;
+            WatchdogGuard guard(wd_);
+            issue(c);
+            run_vision_sp4(ring_, m_, c);
+          });
+        }
       } else {
         // Older frontends already supplied immutable blocks. Clip them to the same window.
         page = stage_page(rq.spans, lo, hi, [&](uint32_t i, VisionPage&) { return rq.img.at(i); });
@@ -2100,7 +2165,7 @@ class Server {
         const int lo = page_lo(pos, pos + R, n, ced ? kReplay : 0);
         const bool may_yield = o_.weave_ms > 0 && o_.ced && lo == pos;
         const double wait_start = now_s(), prior_install = r.install_s;
-        if (!prepare_page(r, lo, pos + R, may_yield)) {
+        if (!prepare_page(r, lo, pos + R, may_yield, has_decoders)) {
           r.wait_s += now_s() - wait_start;
           if (stage_.serial == r.serial && stage_.lo == lo && stage_.hi == pos + R) r.prepared_rows = R;
           ++r.page_waits;
@@ -3087,10 +3152,42 @@ int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o
   return 0;
 }
 
-void init_vision(const char* manifest_path) {
-  if (!manifest_path || !*manifest_path || g_vision) return;
+// Runs under the command watchdog on all ranks. Once issued, finish every
+// collective even if the client cancels. No model/ViT stream overlap on the ring.
+void run_vision_sp4(comm::Ring& ring, model::Model& m, const Cmd& c) {
+  const int h = c.rows, w = c.n;
+  if (!g_sp4 || !g_vision || !g_vision_io || h <= 0 || w <= 0 || int64_t(h) * w > fe::kMaxVisionPatches ||
+      int64_t(h) * w < 16 || unsigned(dsv::VisionEncoder::layout(h, w).rows) > fe::kMaxImageRows)
+    die("vision SP4: invalid command or uninitialized rank %d", ring.rank());
+  m.drain();
+  auto& io = *g_vision_io;
+  std::string err;
+  if (!g_vision->encode_sp4(io.input, h, w, io.output, ring.dev(), io.stream, &err))
+    die("vision SP4 rank %d: %s", ring.rank(), err.c_str());
+  CUDA_CHECK(cudaStreamSynchronize(io.stream));
+}
+
+void init_vision(const char* manifest_path, comm::Ring& ring) {
+  const char* mode = std::getenv("DSGB10_VISION_SP4");
+  if (mode && (std::strlen(mode) != 1 || *mode < '0' || *mode > '2')) die("DSGB10_VISION_SP4 requires 0, 1 or 2");
+  g_sp4 = mode ? *mode - '0' : 0;
+  if (!g_sp4 && ring.rank() != 0) return;
+  if (!manifest_path || !*manifest_path) {
+    if (g_sp4) die("vision SP4 requires DSGB10_VISION_WEIGHTS on every rank");
+    return;
+  }
   try {
     auto vw = dsw::VisionWeights::load(manifest_path);
+    std::string epoch;
+    if (g_sp4) {
+      epoch = vision_epoch(vw);
+      const auto digest = fe::sha256(epoch.data(), epoch.size());
+      std::array<uint8_t, 32> peers[comm::kRanks];
+      ring.allgather_host(digest.data(), peers, digest.size());
+      for (const auto& other : peers)
+        if (other != digest) die("vision SP4: weights or tensor layouts differ across ranks");
+      std::printf("serve: vision SP4 mode %d, rank %d: packed weights and layouts agree\n", g_sp4, ring.rank());
+    }
     auto vision = std::make_unique<dsv::VisionEncoder>();
     std::string verr;
     dsv::Config vc;
@@ -3101,7 +3198,10 @@ void init_vision(const char* manifest_path) {
     std::printf("serve: native vision loaded (%zu tensors, %.1f MB weights)\n", vw.size(),
                 (double)vw.data_bytes() / 1e6);
     g_vision = std::move(vision);
-    init_vision_disk(vw);
+    if (ring.rank() == 0) {
+      if (g_sp4 && !paged_vision()) die("vision SP4 requires paged vision");
+      init_vision_disk(vw, epoch);
+    }
   } catch (const std::exception& e) {
     die("serve: native vision weights %s: %s", manifest_path, e.what());
   }

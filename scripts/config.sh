@@ -54,7 +54,8 @@ fi
 : "${TABLE_TOKENS:=16777216}"       # frontend prefix-reuse table aggregate token cap (--table-tokens)
 
 # --- Native image encoder and optional legacy video sidecar -----------------------------------------------------------
-: "${DSGB10_VISION_WEIGHTS:=}"       # rank-0 manifest; independent of the video sidecar
+: "${DSGB10_VISION_WEIGHTS:=}"       # rank-0 manifest (every rank with SP4); independent of video
+: "${DSGB10_VISION_SP4:=0}"          # 1 = idle single-image sequence parallelism, 2 = also verify locally
 : "${DSGB10_VISION_CACHE_DIR:=}"     # opt-in private storage outside the repository
 : "${VISION:=1}"                    # 1 = run the legacy video sidecar (not needed for native images)
 : "${VISION_PORT:=18950}"           # localhost-only TCP port for the vision side-encoder

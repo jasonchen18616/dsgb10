@@ -150,6 +150,34 @@ std::vector<char> supply(fe::VisionNeed need, size_t bytes, uint32_t status = 0)
   return data;
 }
 
+void deferred_sp4() {
+  const fe::VisionSource big{70, 112, {1}}, small{39, 39, {2}};
+  assert(srv::sp4_candidate(true, 2, big));
+  assert(!srv::sp4_candidate(false, 2, big));
+  assert(!srv::sp4_candidate(true, 4, big));
+  assert(!srv::sp4_candidate(true, 2, small));
+  const std::vector<fe::ImageSpan> spans{{5, kRows, 1}, {70, kRows, 2}};
+  auto handoff = [&](uint32_t i, srv::VisionPage& page) -> srv::VisionRowPtr {
+    page.pending = supply({7, 11, i, 0}, kPatchBytes);
+    return {};
+  };
+  const auto lone = srv::stage_page(spans, 76, 84, handoff);
+  assert(lone.bounds.empty() && lone.data.empty() && lone.error.empty());
+  assert(lone.pending_for(7, 1, kPatchBytes));
+  assert(!lone.pending_for(8, 1, kPatchBytes) && !lone.pending_for(7, 0, kPatchBytes));
+  assert(!lone.pending_for(7, 1, kPatchBytes + 2));
+  const auto many = srv::stage_page(spans, 0, 128, handoff);
+  assert(!many.error.empty() && many.pending.empty() && many.bounds.empty());
+  auto ledger = std::make_shared<srv::VisionRowLedger>();
+  auto full = block(ledger, 10);
+  const auto clipped = srv::stage_page(spans, 76, 84, [&](uint32_t i, srv::VisionPage&) {
+    assert(i == 1);
+    return full;
+  });
+  assert(clipped.data.size() == 8 * fe::kImageDim && clipped.pending.empty());
+  assert(std::equal(clipped.data.begin(), clipped.data.end(), full->begin() + 6 * fe::kImageDim));
+}
+
 void mailbox() {
   srv::VisionSupplySlot slot;
   constexpr uint64_t req = 0x123456789abcdef0ULL;
@@ -227,6 +255,7 @@ int main() {
   replay();
   history();
   failed_page();
+  deferred_sp4();
   mailbox();
   std::puts("vision pager tests passed");
 }

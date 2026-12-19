@@ -22,6 +22,7 @@ LISTEN_ADDRS=auto                   # auto binds loopback + LAN + ConnectX-7 + T
 # --- Native screenshots (pack the matching checkpoint first; see README Quick start) ---------------------------------
 # VISION=0                          # disable the legacy Python video service, not native images
 # DSGB10_VISION_WEIGHTS="$HOME/dsgb10/vision/vision_weights.manifest"
+# DSGB10_VISION_SP4=1               # install the same manifest + .bin on every rank before enabling
 
 # --- Serving options --------------------------------------------------------------------------------------------------
 MAX_CTX=1048576

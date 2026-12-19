@@ -108,7 +108,8 @@ void apply_ops(model::Model& m, const Cmd& c) {
   const int s = g_resume.slot;
   if (s >= 0) {
     const bool other_read = m.slot() != s && (c.op == kCmdTokens || c.op == kCmdPrefill || c.op == kCmdRows);
-    if (c.live[s] != g_resume.handle || c.n_ops || (c.op != kCmdDecode && c.op != kCmdImages && !other_read))
+    if (c.live[s] != g_resume.handle || c.n_ops ||
+        (c.op != kCmdDecode && c.op != kCmdImages && c.op != kCmdVisionSp4 && !other_read))
       g_resume.invalidate(s);
   }
   std::vector<int> pin;
@@ -1402,6 +1403,9 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
       std::vector<int32_t> pr(std::max(0, c.n_pred));  // copy drafts: the request's prediction
       if (c.n_pred > 0) bcast_payload(ring, pr.data(), pr.size() * 4, rank);
       set_prediction(m.slot(), pr.data(), (int)pr.size());
+    } else if (c.op == kCmdVisionSp4) {
+      WatchdogGuard guard(wd);
+      run_vision_sp4(ring, m, c);
     } else if (c.op == kCmdImages) {
       if (c.n <= 0) {
         m.set_images(0, nullptr, nullptr, nullptr);

@@ -90,10 +90,24 @@ class VisionSupplySlot {
 struct VisionPage {
   std::vector<int32_t> bounds;  // all starts, then all exclusive ends, as kCmdImages expects
   std::vector<uint16_t> data;
+  // A lone cold image may return its checked SUPPLY instead of rows. Only the
+  // scheduler can turn it into a collective. No page is installable meanwhile.
+  std::vector<char> pending;
   std::string error;
   size_t ram = 0, disk = 0, encoded = 0, patch_bytes = 0;
   double supply_s = 0, encode_s = 0, disk_s = 0;
+
+  bool pending_for(uint64_t request, uint32_t index, size_t bytes) const {
+    if (pending.size() != sizeof(fe::VisionSupply) + bytes) return false;
+    fe::VisionSupply h;
+    std::memcpy(&h, pending.data(), sizeof h);
+    return h.req_id == request && h.index == index && h.ticket != 0 && !h.status;
+  }
 };
+
+inline bool sp4_candidate(bool idle, size_t bounds, const fe::VisionSource& src) {
+  return idle && bounds == 2 && uint64_t(src.h) * src.w >= 2048;
+}
 
 // A sampled CED pass reruns the last 128 positions, including gate_bias_vl. Keep their spans
 // even when the final chunk is text-only. Injection itself clips to the actual input chunk.
@@ -126,7 +140,12 @@ VisionPage stage_page(const std::vector<fe::ImageSpan>& spans, int lo, int hi, L
     page.bounds[j] = a;
     page.bounds[j + count] = b;
     const VisionRowPtr block = load(uint32_t(it - spans.begin()), page);
-    if (!block || block->size() != size_t(it->rows) * fe::kImageDim) {
+    if (count == 1 && !block && page.error.empty() && !page.pending.empty()) {
+      page.bounds.clear();
+      return page;
+    }
+    if (!block || !page.pending.empty() || block->size() != size_t(it->rows) * fe::kImageDim) {
+      page.pending.clear();
       if (page.error.empty()) page.error = "vision: missing or inconsistent source rows";
       page.data.clear();
       page.bounds.clear();

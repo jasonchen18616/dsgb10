@@ -28,6 +28,10 @@ namespace dsw {
 class VisionWeights;
 }
 
+namespace comm {
+struct DevChannel;
+}
+
 namespace dsv {
 
 constexpr int kDim = 1024;                    // vision_dim
@@ -117,7 +121,16 @@ class VisionEncoder {
                       __nv_bfloat16* rows, cudaStream_t stream = nullptr, std::string* err = nullptr,
                       int queued_layers = 0);
 
+  // One image, four contiguous query shards. All four ranks must enter on the same
+  // grid with the same weights and exclusive access to the ring. Only rank 0 fills
+  // patches (device allocation rounded up to 16 bytes); each rank gets all rows.
+  // Like any collective, a launch failure is fatal to the participating group.
+  bool encode_sp4(__nv_bfloat16* patches, int h, int w, __nv_bfloat16* rows,
+                  const comm::DevChannel& ch, cudaStream_t stream, std::string* err = nullptr);
+
  private:
+  bool encode_impl(const __nv_bfloat16* patches, int h, int w, __nv_bfloat16* rows,
+                   cudaStream_t stream, std::string* err, int queued_layers, const comm::DevChannel* group);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

@@ -101,7 +101,7 @@ k_rmsnorm_f32w(const bf16* __restrict__ x, const float* __restrict__ w, int M, f
 // get_vision_cos_sin: freqs = stack([hpos, wpos]).flatten(1) * inv_freq).
 
 __global__ void k_rope_qk(bf16* __restrict__ qkv, int n_patches, int n_vit_w,
-                          const float* __restrict__ inv_freq) {
+                          const float* __restrict__ inv_freq, int first_patch) {
   const size_t total = (size_t)n_patches * kHeads * kRopeDim;
   constexpr int qkv_stride = 3 * kDim;  // 3072
   for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < total; i += (size_t)gridDim.x * blockDim.x) {
@@ -109,8 +109,9 @@ __global__ void k_rope_qk(bf16* __restrict__ qkv, int n_patches, int n_vit_w,
     const size_t t1 = i >> 5;
     const int h = (int)(t1 & 15);
     const size_t row = t1 >> 4;
-    const int ph = (int)(row / (size_t)n_vit_w);
-    const int pw = (int)(row - (size_t)ph * n_vit_w);
+    const size_t global = row + first_patch;
+    const int ph = (int)(global / (size_t)n_vit_w);
+    const int pw = (int)(global - (size_t)ph * n_vit_w);
     const float coord = d < 16 ? (float)ph : (float)pw;
     const float angle = coord * __ldg(inv_freq + (d & 15));
     float sn, cs;
@@ -133,6 +134,16 @@ __global__ void k_rope_qk(bf16* __restrict__ qkv, int n_patches, int n_vit_w,
   }
 }
 
+// Pack this shard's rotated K and unmodified V, never Q. Only the last rank
+// may need a few zero rows to make the collective's contributions equal.
+__global__ void k_pack_kv(const bf16* __restrict__ qkv, bf16* __restrict__ packed, int valid) {
+  static_assert(2 * kDim == 256 * 8);
+  const int row = blockIdx.x;
+  const uint4* src = reinterpret_cast<const uint4*>(qkv + (size_t)row * 3 * kDim + kDim);
+  reinterpret_cast<uint4*>(packed)[row * 256 + threadIdx.x] =
+      row < valid ? src[threadIdx.x] : make_uint4(0, 0, 0, 0);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Full bidirectional SDPA for 16 heads, head_dim 64, scale = 1/sqrt(64) = 0.125.
 // FlashAttention-style online softmax, one CTA (4 warps, 128 threads) per (64 q rows, head).
@@ -144,10 +155,13 @@ constexpr int kAttnBN = 64;
 constexpr int kAttnLD = kHeadDim + 8;  // 72 bf16 = 144 B: conflict-free mma operand loads
 constexpr int kAttnThreads = 128;
 
+template <bool Sharded>
 __global__ void __launch_bounds__(kAttnThreads)
-k_flash_attn(const bf16* __restrict__ qkv, int N, bf16* __restrict__ out) {
+k_flash_attn(const bf16* __restrict__ qkv, int queries, bf16* __restrict__ out,
+             const bf16* __restrict__ global_kv, int N) {
   constexpr int qkv_stride = 3 * kDim;
-  constexpr int qoff = 0, koff = kDim, voff = 2 * kDim;
+  constexpr int kv_stride = Sharded ? 2 * kDim : qkv_stride;
+  const bf16* keys = Sharded ? global_kv : qkv + kDim;
   constexpr int vec_per_tile = kAttnBM * kHeadDim / 8;  // 512 uint4
   const int head = blockIdx.y;
   const int q0 = blockIdx.x * kAttnBM;
@@ -161,14 +175,14 @@ k_flash_attn(const bf16* __restrict__ qkv, int N, bf16* __restrict__ out) {
   __shared__ __align__(16) bf16 sK[kAttnBN * kAttnLD];
   __shared__ __align__(16) bf16 sV[kAttnBN * kAttnLD];
 
-  // Q tile: rows q0..q0+63 (zero rows past N).
+  // Q tile is local; the K/V traversal and online softmax order are global.
   for (int i = tid; i < vec_per_tile; i += kAttnThreads) {
     const int r = i >> 3;
     const int c = (i & 7) * 8;
     const int row = q0 + r;
     uint4 v = make_uint4(0, 0, 0, 0);
-    if (row < N)
-      v = *reinterpret_cast<const uint4*>(qkv + (size_t)row * qkv_stride + head * kHeadDim + c + qoff);
+    if (row < queries)
+      v = *reinterpret_cast<const uint4*>(qkv + (size_t)row * qkv_stride + head * kHeadDim + c);
     *reinterpret_cast<uint4*>(&sQ[r * kAttnLD + c]) = v;
   }
   __syncthreads();
@@ -189,8 +203,9 @@ k_flash_attn(const bf16* __restrict__ qkv, int N, bf16* __restrict__ out) {
       const int row = k0 + r;
       uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
       if (row < N) {
-        kv = *reinterpret_cast<const uint4*>(qkv + (size_t)row * qkv_stride + head * kHeadDim + c + koff);
-        vv = *reinterpret_cast<const uint4*>(qkv + (size_t)row * qkv_stride + head * kHeadDim + c + voff);
+        const bf16* key = keys + (size_t)row * kv_stride + head * kHeadDim + c;
+        kv = *reinterpret_cast<const uint4*>(key);
+        vv = *reinterpret_cast<const uint4*>(key + kDim);
       }
       *reinterpret_cast<uint4*>(&sK[r * kAttnLD + c]) = kv;
       *reinterpret_cast<uint4*>(&sV[r * kAttnLD + c]) = vv;
@@ -303,10 +318,10 @@ k_flash_attn(const bf16* __restrict__ qkv, int N, bf16* __restrict__ out) {
 #pragma unroll
   for (int nd = 0; nd < 8; ++nd) {
     const int col = head * kHeadDim + nd * 8 + 2 * t;
-    if (row0 < N)
+    if (row0 < queries)
       *reinterpret_cast<uint32_t*>(out + (size_t)row0 * kDim + col) =
           dsk::pack_bf16x2(O[nd][0] * inv0, O[nd][1] * inv0);
-    if (row1 < N)
+    if (row1 < queries)
       *reinterpret_cast<uint32_t*>(out + (size_t)row1 * kDim + col) =
           dsk::pack_bf16x2(O[nd][2] * inv1, O[nd][3] * inv1);
   }
