@@ -3,22 +3,22 @@
 </h1>
 
 <p align="center">
-  <strong><a href="https://github.com/jasonchen18616/dsgb10/tree/v1.6.0-rc.3">Recommended: v1.6.0-rc.3</a></strong> &nbsp;·&nbsp;
+  <strong><a href="https://github.com/jasonchen18616/dsgb10/tree/v1.6.0-rc.4">Recommended: v1.6.0-rc.4</a></strong> &nbsp;·&nbsp;
   <a href="#quick-start">Quick start</a> &nbsp;·&nbsp;
-  <a href="#upgrade-to-rc3">Upgrade to RC3</a> &nbsp;·&nbsp;
+  <a href="#upgrade-to-rc4">Upgrade to RC4</a> &nbsp;·&nbsp;
   <a href="#benchmarks">Benchmarks</a> &nbsp;·&nbsp;
   <a href="#configuration">Configuration</a> &nbsp;·&nbsp;
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
 > [!IMPORTANT]
-> **We strongly recommend `v1.6.0-rc.3` (RC3) for all new deployments, upgrades and benchmarks.** [Clone the RC3 tag](#quick-start) to reproduce the tested build. RC2 and earlier tags do not include single-image SP4, interrupted-turn KV recovery or dynamic Messages tools.
+> **We strongly recommend [cloning the `v1.6.0-rc.4` tag](#quick-start) for new deployments and benchmarks.** RC4 adds [namespace tools](ds41f-4xgx10-switchless/docs/responses.md#namespace-tools) directly to the OpenAI Responses API. No proxy or extra port is needed.
 >
-> **Already cloned the repo?** [Switch to RC3 and rebuild](#upgrade-to-rc3) before testing. A frontend-only update cannot enable SP4. Never mix rank binaries from different builds.
+> **Already deployed?** [Upgrade to RC4](#upgrade-to-rc4). From RC3, rebuild only the rank-0 Rust frontend. From RC2 or earlier, rebuild the frontend and CUDA engine together.
 
 **dsgb10** serves [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) on four NVIDIA DGX Sparks. It's built for coding and computer-use agents that read large repositories, call tools and bring screenshots back into the same conversation.
 
-**One screenshot, four GPUs.** [Native vision SP4](ds41f-4xgx10-switchless/docs/native-vision.md#single-image-sequence-parallelism) splits one image's patch sequence across four ranks while keeping full-image attention. On an idle four-Spark test fleet, median time to first text for a fresh 1568×980 PNG fell from 652 to 447 ms. Opt-in; requires a matching rank build and vision weights on all four nodes. No Python vision service.
+**One screenshot, four GPUs.** [Native vision SP4](ds41f-4xgx10-switchless/docs/native-vision.md#single-image-sequence-parallelism) splits one image's patch sequence across four ranks while keeping full-image attention. In the RC3 test on four idle Sparks, median time to first text for a fresh 1568×980 PNG fell from 652 to 447 ms. Opt-in; requires a matching rank build and vision weights on all four nodes. No Python vision service.
 
 **Stop and continue.** RC3 can retain the verified input when the client disconnects during generation. In a [four-Spark replay](#stop-and-continue), the next turn reused 582,578 of 583,041 tokens. No new launch flags.
 
@@ -109,7 +109,7 @@ Muwahhidun's [later four-encoder experiment](https://github.com/jasonchen18616/d
 
 ## Quick start
 
-**Use the RC3 tag for a reproducible installation.** Start on rank 0. The other three machines run tensor-parallel workers. For an existing checkout, follow the [upgrade steps](#upgrade-to-rc3).
+**Use the RC4 tag for a reproducible installation.** Start on rank 0. The other three machines run tensor-parallel workers. For an existing checkout, follow the [upgrade steps](#upgrade-to-rc4).
 
 ### 1. Prepare the fleet
 
@@ -118,9 +118,9 @@ Muwahhidun's [later four-encoder experiment](https://github.com/jasonchen18616/d
 - Allow about 650 GB of free NVMe on rank 0 for the default checkpoint and rank files, and about 200 GB on each worker. Reserve extra space for optional caches.
 
 ```bash
-git clone --branch v1.6.0-rc.3 https://github.com/jasonchen18616/dsgb10.git
+git clone --branch v1.6.0-rc.4 https://github.com/jasonchen18616/dsgb10.git
 cd dsgb10
-git describe --tags --exact-match  # v1.6.0-rc.3
+git describe --tags --exact-match  # v1.6.0-rc.4
 cp scripts/local.sh.example scripts/local.sh
 ```
 
@@ -179,16 +179,32 @@ DRY_RUN=1 ./start-switchless.sh
 
 Check the preview for the intended addresses, 12 slots and `DSGB10_VISION_WEIGHTS`. Look for `native vision loaded` in the rank-0 log. For a graceful shutdown use `./stop.sh`; `./stop.sh --forget` also discards kept sessions.
 
-## Upgrade to RC3
+<a name="upgrade-to-rc3"></a>
 
-**For SP4, rebuild both the CUDA engine and the Rust frontend from the same checkout.** These steps also work from a detached RC1 or RC2 tag. Start with a clean working tree and back up site configuration and binaries. The engine build and execution profile affect saved KV compatibility: use a separate spill directory if you need the old snapshots for rollback. Expect a cold first turn and new `previous_response_id` handles after restarting.
+## Upgrade to RC4
 
-Run on rank 0. Check older slot overrides, [prepare the SP4 weights](#2-enable-native-screenshots) and enable the option before previewing. On a cable ring use `./start-switchless.sh` for both preview and start.
+Run on rank 0 from a clean checkout. Back up your site settings and binaries. **Restarting `dsfront` invalidates `previous_response_id` handles**, even if engine KV survives. Keep client-side history for replay. On a cable ring, substitute `./start-switchless.sh` for `./start.sh` in both the preview and start commands.
 
 ```bash
-git fetch origin tag v1.6.0-rc.3
-git switch --detach v1.6.0-rc.3
-git describe --tags --exact-match  # v1.6.0-rc.3
+git fetch origin tag v1.6.0-rc.4
+git switch --detach v1.6.0-rc.4
+git describe --tags --exact-match  # v1.6.0-rc.4
+```
+
+**From RC3:** only the OpenAI Responses implementation in `dsfront` changed. Keep the existing CUDA rank binaries, weights and launch settings. No worker rebuild or new flags are required. Build before draining clients:
+
+```bash
+(cd ds41f-4xgx10-switchless/frontend && cargo build --locked --release)
+DRY_RUN=1 ./start.sh
+# Check the preview, pause new submissions and let in-flight requests finish.
+./stop.sh
+./start.sh
+./status.sh
+```
+
+**From RC2 or earlier:** rebuild both the Rust frontend and CUDA engine. Check slot overrides and [prepare the vision weights](#2-enable-native-screenshots) on all four nodes if enabling SP4. Use a separate spill directory to preserve old KV snapshots for rollback: a different engine build or execution profile can force a cold first turn.
+
+```bash
 DRY_RUN=1 ./start.sh
 # Verify the fleet and SP4 settings, then drain clients before stopping.
 ./stop.sh
@@ -196,7 +212,7 @@ REBUILD=1 ./start.sh
 ./status.sh
 ```
 
-Custom launchers must install the rebuilt `dsfront` on rank 0 and the same `dsgb10_rank` on all four nodes. Check for `packed weights and layouts agree` on each rank when SP4 is enabled.
+Custom launchers must install the new `dsfront` on rank 0. Keep all four ranks on the same `dsgb10_rank` build. Check for `packed weights and layouts agree` on each rank when SP4 is enabled.
 
 ## Connect an agent
 
@@ -206,6 +222,12 @@ Custom launchers must install the rebuilt `dsfront` on rank 0 and the same `dsgb
 | OpenAI Chat | `POST /v1/chat/completions` · `GET /v1/models` |
 | Anthropic / DeepSeek Messages | `POST /v1/messages` · `POST /v1/messages/count_tokens` |
 | Operations | `GET /health` · `GET /metrics` |
+
+### OpenAI Responses namespace tools
+
+**New in RC4.** `POST /v1/responses` accepts `type: "namespace"` groups containing `function` and `custom` tools. For example, both `docs` and `tickets` can declare `search`. Use the call's `namespace` and `name` to select the tool, then return its result with the original `call_id`. The namespace is preserved in JSON, streaming output items and history replay.
+
+Named `tool_choice` is prompt guidance, not a decoding guarantee. The client executes tools; RC4 does not add hosted `tool_search`. [Request format, examples and limitations](ds41f-4xgx10-switchless/docs/responses.md#namespace-tools)
 
 ### Stop and continue
 
@@ -228,9 +250,9 @@ Synthetic Messages replays on four GB10s (1214, greedy, thinking off), closing t
 
 ### DeepSeek Messages dynamic tools
 
-**DeepSeek Harness:** If installing a plugin mid-conversation triggers `unsupported block type tool_addition`, upgrade to RC3 and continue in the same conversation. There's no need to clear the history or reinstall the plugin. The client must preserve tool declarations and updates. The first request after a restart may need a fresh prefill.
+**DeepSeek Harness:** If installing a plugin mid-conversation triggers `unsupported block type tool_addition`, [upgrade to RC4](#upgrade-to-rc4) and continue in the same conversation. There's no need to clear the history or reinstall the plugin. The client must preserve tool declarations and updates. The first request after a restart may need a fresh prefill.
 
-Dynamic tools and interrupted-turn recovery are frontend features. They do not require SP4. For the full RC3 build, [upgrade the fleet](#upgrade-to-rc3).
+Dynamic tools and interrupted-turn recovery are frontend features introduced in RC3. They do not require SP4.
 
 Declare a tool once in `tools` with `defer_loading: true`. After a user or tool-result turn, append an update **inside `messages`**:
 

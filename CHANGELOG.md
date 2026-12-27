@@ -2,9 +2,17 @@
 
 Detailed upstream engine history is preserved in [`CHANGES.md`](CHANGES.md).
 
-## v1.6.0-rc.3 — 2026-12-20 — recommended release candidate
+## v1.6.0-rc.4 — 2026-12-27 — recommended release candidate
 
-**We strongly recommend cloning the RC3 tag for new deployments and benchmarks.** [Tested engine: 953b558](https://github.com/jasonchen18616/dsgb10/commit/953b558c650a2a7a783cfd5c54cc8a34cb63d6a5) · [Upgrade to RC3](README.md#upgrade-to-rc3)
+**We strongly recommend [cloning the RC4 tag](README.md#quick-start) or [upgrading to RC4](README.md#upgrade-to-rc4).**
+
+- **OpenAI Responses only.** `POST /v1/responses` accepts [namespace tools](ds41f-4xgx10-switchless/docs/responses.md#namespace-tools) natively. Group `function` and `custom` tools without a proxy. Calls with the same name in different groups retain their namespace in JSON, SSE output items and conversation history.
+- Namespace-qualified `tool_choice` guides the model through the prompt; it does not enforce a call during decoding. Tools still run on the client. No hosted `tool_search` was added.
+- **From RC3:** rebuild `dsfront` on rank 0 and restart with the same settings. No CUDA, worker or weight changes are needed. Restarting the frontend invalidates `previous_response_id` handles. From RC2 or earlier, rebuild the engine and frontend together.
+
+## v1.6.0-rc.3 — 2026-12-20 — single-image SP4, interrupted turns and dynamic tools
+
+[Tested engine: 953b558](https://github.com/jasonchen18616/dsgb10/commit/953b558c650a2a7a783cfd5c54cc8a34cb63d6a5) · [Upgrade to RC4](README.md#upgrade-to-rc4)
 
 ### Native single-image SP4
 
@@ -24,7 +32,7 @@ Detailed upstream engine history is preserved in [`CHANGES.md`](CHANGES.md).
 
 ## v1.6.0-rc.2 — 2026-12-18 — first-image prefix reuse
 
-[Upgrade to RC3](README.md#upgrade-to-rc3) · [First-image test](ds41f-4xgx10-switchless/docs/native-vision.md#first-image-prefix-regression-2026-12-18)
+[Upgrade to RC4](README.md#upgrade-to-rc4) · [First-image test](ds41f-4xgx10-switchless/docs/native-vision.md#first-image-prefix-regression-2026-12-18)
 
 - **Rebuild and deploy `dsfront` on rank 0.** The rank source and model weights are unchanged
   from RC1. `733c069` lets a warm text conversation fork into an image request and back using

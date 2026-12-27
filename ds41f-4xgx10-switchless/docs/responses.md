@@ -34,6 +34,37 @@ OpenAI output items: `reasoning`, `message` (`output_text`), `function_call`, an
   tools such as web_search, file_search, computer use or image generation.
 - `input_audio`, video and file inputs are not supported by this endpoint.
 
+## Namespace tools
+
+RC4 accepts OpenAI Responses `type: "namespace"` groups directly. A namespace contains
+`function` and `custom` tools; the frontend lowers each child to the native
+`namespace::name` tool identity while preserving the group declaration in the response envelope,
+streaming output items and stored history. The CUDA engine and the model prompt therefore use the
+same qualified name, so two groups may safely contain a function with the same bare name.
+
+```json
+{
+  "type": "namespace",
+  "name": "filesystem",
+  "description": "File operations",
+  "tools": [
+    {
+      "type": "function",
+      "name": "read",
+      "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+    },
+    {"type": "custom", "name": "patch", "format": {"type": "text"}}
+  ]
+}
+```
+
+The resulting calls carry `namespace: "filesystem"` and the bare `name` (`read` or `patch`).
+Submit the matching `function_call_output` or `custom_tool_call_output` with the original
+`call_id`; `previous_response_id` replay retains the namespace and call identity. A named
+`tool_choice` may include `namespace` (or use a unique qualified name), but it is prompt guidance,
+not constrained decoding. Nested namespaces, duplicate qualified names, hosted tools and
+`defer_loading`/`tool_search` are rejected rather than silently flattened.
+
 ## Controls
 
 - `max_output_tokens` → the existing output budget (the pipeline may clamp it to the server cap

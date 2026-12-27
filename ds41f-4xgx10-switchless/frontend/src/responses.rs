@@ -18,12 +18,15 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::Event;
 use axum::response::{IntoResponse, Response};
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 #[cfg(unix)]
 use std::io::Read;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::task::AbortHandle;
+
+mod tools;
+use tools::{tools_from_responses, ToolIndex};
 
 const RESPONSE_STORE_MAX: usize = 512;
 const RESPONSE_STORE_TTL_S: u64 = 3600;
@@ -561,23 +564,21 @@ fn normalize_input_item(mut item: Value) -> Result<Vec<Value>, String> {
     let o = item.as_object_mut().ok_or("an input item must be an object")?;
     let ty = o.get("type").and_then(Value::as_str);
     match ty {
-        Some("function_call") => {
-            let call_id = o.get("call_id").or_else(|| o.get("id")).and_then(Value::as_str).ok_or("function_call needs call_id")?;
-            let name = o.get("name").and_then(Value::as_str).ok_or("function_call needs name")?;
-            let args = normalize_call_arguments(o.get("arguments"));
+        Some(kind @ ("function_call" | "custom_tool_call")) => {
+            let call_id = o.get("call_id").or_else(|| o.get("id")).and_then(Value::as_str).ok_or_else(|| format!("{kind} needs call_id"))?;
+            let name = o.get("name").and_then(Value::as_str).ok_or_else(|| format!("{kind} needs name"))?;
+            let args = if kind == "custom_tool_call" {
+                custom_tool_input_payload(o.get("input").and_then(Value::as_str).unwrap_or(""))
+            } else {
+                normalize_call_arguments(o.get("arguments"))
+            };
             let mut tc = json!({"id": call_id, "type": "function", "function": {"name": name, "arguments": args}});
-            if let Some(ns) = o.get("namespace").and_then(Value::as_str) {
+            if let Some(ns) = o.get("namespace").filter(|v| !v.is_null()) {
+                let ns = ns.as_str().ok_or("tool call namespace must be a string")?;
+                tools::validate_part(ns, "namespace")?;
                 tc["namespace"] = json!(ns);
             }
             Ok(vec![json!({"role": "assistant", "content": "", "tool_calls": [tc]})])
-        }
-        Some("custom_tool_call") => {
-            let call_id = o.get("call_id").or_else(|| o.get("id")).and_then(Value::as_str).ok_or("custom_tool_call needs call_id")?;
-            let name = o.get("name").and_then(Value::as_str).ok_or("custom_tool_call needs name")?;
-            let input = o.get("input").and_then(Value::as_str).unwrap_or("");
-            Ok(vec![json!({"role": "assistant", "content": "", "tool_calls": [
-                {"id": call_id, "type": "function", "function": {"name": name, "arguments": custom_tool_input_payload(input)}}
-            ]})])
         }
         Some("function_call_output") | Some("custom_tool_call_output") => {
             let call_id = o.get("call_id").and_then(Value::as_str).ok_or("function_call_output needs call_id")?;
@@ -733,64 +734,6 @@ fn normalize_history(history: impl IntoIterator<Item = Value>) -> Result<Vec<Val
     Ok(coalesce_system(merge_assistant(msgs)))
 }
 
-fn tools_from_responses(request: &Value, custom_names: &mut HashSet<String>) -> Result<Vec<Value>, ApiError> {
-    let Some(tools) = request.get("tools").filter(|v| !v.is_null()) else { return Ok(Vec::new()) };
-    let arr = tools.as_array().ok_or_else(|| bad("tools must be a list"))?;
-    let mut out = Vec::with_capacity(arr.len());
-    for (i, t) in arr.iter().enumerate() {
-        let o = t.as_object().ok_or_else(|| bad(format!("tools[{i}] must be an object")))?;
-        let ty = o.get("type").and_then(Value::as_str).unwrap_or("function");
-        match ty {
-            "function" => {
-                let src = o.get("function").and_then(Value::as_object).unwrap_or(o);
-                let name = src.get("name").and_then(Value::as_str).ok_or_else(|| bad(format!("tools[{i}] function needs a name")))?;
-                let mut f = Map::new();
-                f.insert("name".into(), json!(name));
-                for k in ["description", "parameters", "strict", "namespace"] {
-                    if let Some(v) = src.get(k).or_else(|| o.get(k)).filter(|v| !v.is_null()) {
-                        f.insert(k.into(), v.clone());
-                    }
-                }
-                let mut tool = json!({"type": "function", "function": Value::Object(f)});
-                if let Some(ns) = o.get("namespace").filter(|v| !v.is_null()) {
-                    tool["namespace"] = ns.clone();
-                }
-                out.push(tool);
-            }
-            "custom" => {
-                let name = o.get("name").and_then(Value::as_str).ok_or_else(|| bad(format!("tools[{i}] custom tool needs a name")))?;
-                let mut desc = o.get("description").and_then(Value::as_str).unwrap_or("").to_string();
-                if let Some(format) = o.get("format").and_then(Value::as_object) {
-                    if format.get("type").and_then(Value::as_str) == Some("grammar") {
-                        let syntax = format.get("syntax").and_then(Value::as_str).unwrap_or("lark");
-                        let definition = format.get("definition").and_then(Value::as_str).unwrap_or("");
-                        if !desc.is_empty() {
-                            desc.push_str("\n\n");
-                        }
-                        desc.push_str(&format!("The payload must conform to this {syntax} grammar:\n{definition}"));
-                    }
-                }
-                let parameters = json!({
-                    "type": "object",
-                    "properties": {"input": {"type": "string", "description": "The freeform text payload for this tool."}},
-                    "required": ["input"],
-                    "additionalProperties": false
-                });
-                custom_names.insert(name.to_string());
-                out.push(json!({"type": "function", "function": {
-                    "name": name, "description": desc, "parameters": parameters
-                }}));
-            }
-            other => {
-                return Err(bad(format!(
-                    "tools[{i}]: unsupported tool type {other:?}; only function and custom tools are supported"
-                )));
-            }
-        }
-    }
-    Ok(out)
-}
-
 /// Responses text.format → the Chat response_format the encoder renders as a schema instruction.
 fn text_response_format(request: &Value) -> Result<Option<Value>, ApiError> {
     let Some(text) = request.get("text").filter(|v| !v.is_null()) else { return Ok(None) };
@@ -828,7 +771,7 @@ struct Parsed {
     stream: bool,
     background: bool,
     store: bool,
-    custom_names: HashSet<String>,
+    tool_index: ToolIndex,
     wants_summary: bool,
     include_encrypted: bool,
 }
@@ -905,29 +848,10 @@ impl Parsed {
             return Err(bad("input contains no message"));
         }
 
-        let mut custom_names = HashSet::new();
-        let tools = tools_from_responses(request, &mut custom_names)?;
+        let (tools, tool_index) = tools_from_responses(request)?;
         let tool_choice = request.get("tool_choice").cloned().unwrap_or(json!("auto"));
         let choice_is_none = tool_choice.as_str() == Some("none");
-        if let Some(tc) = tool_choice.as_object() {
-            let ty = tc.get("type").and_then(Value::as_str);
-            let name = tc.get("name").and_then(Value::as_str).or_else(|| tc.get("function").and_then(|f| f.get("name")).and_then(Value::as_str));
-            if !matches!(ty, Some("function" | "custom")) || name.is_none() {
-                return Err(bad("tool_choice object must be {type:'function'|'custom', name:string}"));
-            }
-            let name = name.unwrap();
-            if request.get("tools").and_then(Value::as_array).is_none_or(|arr| {
-                !arr.iter().any(|t| t.get("name").and_then(Value::as_str) == Some(name))
-            }) {
-                return Err(bad(format!("Tool {name:?} is not declared in tools")));
-            }
-        } else if let Some(s) = tool_choice.as_str() {
-            if !matches!(s, "auto" | "none" | "required") {
-                return Err(bad("tool_choice must be auto, none, required, or a function/custom object"));
-            }
-        } else if !tool_choice.is_null() {
-            return Err(bad("tool_choice has an unsupported value"));
-        }
+        let named_choice = tool_index.choice(&tool_choice)?;
 
         let response_format = text_response_format(request)?;
         let reasoning = request.get("reasoning").and_then(Value::as_object);
@@ -953,12 +877,10 @@ impl Parsed {
         if !tools.is_empty() {
             if tool_choice.as_str() == Some("required") {
                 tool_directive = Some("Tool choice is required: call at least one of the provided tools now; do not answer with plain text.".into());
-            } else if let Some(tc) = tool_choice.as_object() {
-                if let Some(name) = tc.get("name").and_then(Value::as_str) {
-                    tool_directive = Some(format!(
-                        "Tool choice is forced: call the '{name}' tool now; do not answer with plain text."
-                    ));
-                }
+            } else if let Some(name) = named_choice {
+                tool_directive = Some(format!(
+                    "Tool choice is forced: call the '{name}' tool now; do not answer with plain text."
+                ));
             }
             if request.get("parallel_tool_calls").and_then(Value::as_bool) == Some(false) {
                 let more = "Call at most one tool in this response.";
@@ -1016,7 +938,7 @@ impl Parsed {
             }
         }
 
-        Ok(Parsed { chat: Value::Object(chat), history, history_images, stream, background, store, custom_names, wants_summary, include_encrypted })
+        Ok(Parsed { chat: Value::Object(chat), history, history_images, stream, background, store, tool_index, wants_summary, include_encrypted })
     }
 }
 
@@ -1029,7 +951,7 @@ struct ResponseContext {
     request: Value,
     store: bool,
     background: bool,
-    custom_names: HashSet<String>,
+    tool_index: ToolIndex,
     wants_summary: bool,
     include_encrypted: bool,
     encoding: Encoding,
@@ -1051,7 +973,7 @@ impl ResponseContext {
             request,
             store: parsed.store,
             background: parsed.background,
-            custom_names: parsed.custom_names.clone(),
+            tool_index: parsed.tool_index.clone(),
             wants_summary: parsed.wants_summary,
             include_encrypted: parsed.include_encrypted,
             encoding: app.cfg.encoding,
@@ -1259,8 +1181,12 @@ impl ResponsesState {
 
     fn tool_start(&mut self, call_index: usize, name: &str, out: &mut Vec<(String, Value)>) {
         self.close_open(out);
+        // Resolve against the full DSML identity before splitting off the wire namespace.
+        let Some(custom) = self.ctx.tool_index.is_custom(name) else {
+            self.bad_tool = true;
+            return;
+        };
         let (ns, name) = api_tool_name(self.ctx.encoding, name);
-        let custom = self.ctx.custom_names.contains(name);
         let item_id = self.new_id(if custom { "ctc" } else { "fc" });
         let call_id = self.new_id("call");
         let mut item = json!({"id": item_id, "status": "in_progress", "call_id": call_id, "name": name});
@@ -1270,9 +1196,9 @@ impl ResponsesState {
         } else {
             item["type"] = json!("function_call");
             item["arguments"] = json!("");
-            if let Some(ns) = ns {
-                item["namespace"] = json!(ns);
-            }
+        }
+        if let Some(ns) = ns {
+            item["namespace"] = json!(ns);
         }
         push_ev(out, &mut self.seq, "response.output_item.added", json!({"output_index": self.outputs.len(), "item": item}));
         self.tool = Some(OpenTool { call_index, item, args: String::new(), custom_cursor: custom.then_some(OpenTool::INPUT_PREFIX.len()) });
@@ -1512,6 +1438,9 @@ pub async fn create(State(app): State<Arc<App>>, headers: HeaderMap, body: axum:
         Ok(p) => p,
         Err(e) => return response_err(e),
     };
+    if parsed.tool_index.grouped && !app.cfg.encoding.is_1017_plus() {
+        return bad("namespace tools require --encoding 1017 or 1214").response();
+    }
     drop(permit);
 
     // A background request should return a queued response object before waiting for the gate.
@@ -1665,21 +1594,133 @@ mod tests {
 
     #[test]
     fn tools_and_text_format_convert() {
-        let mut custom = HashSet::new();
-        let tools = tools_from_responses(&json!({"tools": [
+        let (tools, index) = tools_from_responses(&json!({"tools": [
             {"type":"function", "name":"f", "description":"d", "parameters":{"type":"object"}, "strict": true},
             {"type":"custom", "name":"c", "description":"raw input", "format":{"type":"grammar","syntax":"lark","definition":"start: /.+/"}}
-        ]}), &mut custom).unwrap();
-        assert_eq!(custom.contains("c"), true);
+        ]})).unwrap();
+        assert_eq!(index.is_custom("c"), Some(true));
         assert_eq!(tools[0]["function"]["strict"], json!(true));
         assert_eq!(tools[1]["function"]["parameters"]["required"], json!(["input"]));
-        assert!(custom.contains("c"));
-        assert!(tools_from_responses(&json!({"tools":[{"type":"web_search"}]}), &mut HashSet::new()).is_err());
+        assert_eq!(index.is_custom("f"), Some(false));
+        assert!(tools_from_responses(&json!({"tools":[{"type":"web_search"}]})).is_err());
         assert_eq!(
             text_response_format(&json!({"text":{"format":{"type":"json_schema","name":"x","schema":{"type":"object"}}}})).unwrap().unwrap()["json_schema"]["name"],
             json!("x")
         );
         assert_eq!(text_response_format(&json!({"text":{"format":{"type":"text"}}})).unwrap(), None);
+    }
+
+    #[test]
+    fn grouped_tools_preserve_order_schema_echo_and_exact_prompt() {
+        use crate::encoding::{encode_messages, EncodeOptions, ThinkingMode};
+        let store = ResponseStore::new();
+        let f = json!({"type":"function","name":"read","description":"Read data.",
+            "strict":true,"parameters":{"type":"object","properties":{"key":{"type":"string"}}}});
+        let mut request = json!({"input":"go", "tools":[
+            {"type":"namespace","name":"fs","description":"File tools.","tools":[f,
+                {"type":"custom","name":"apply","format":{"type":"grammar","syntax":"lark","definition":"start: /.+/"}}]},
+            f, {"type":"namespace","name":"db","description":"Database tools.","tools":[f]}],
+            "tool_choice":{"type":"function","namespace":"db","name":"read"}});
+        let original = request["tools"].clone();
+        let parsed = Parsed::from_request(&store, &mut request).unwrap();
+        assert_eq!(request["tools"], original);
+        let ts = parsed.chat["tools"].as_array().unwrap();
+        assert_eq!(ts.len(), 4);
+        assert_eq!(ts[0]["function"]["parameters"], f["parameters"]);
+        assert_eq!(ts[0]["function"]["strict"], true);
+        assert!(ts[1]["function"]["description"].as_str().unwrap().contains("lark grammar"));
+        assert_eq!(ts[2]["function"]["name"], "read");
+        assert!(parsed.chat["messages"][0]["content"].as_str().unwrap().contains("'db::read'"));
+        let mut flat = f.clone();
+        flat["namespace"] = json!({"name":"fs","description":"File tools."});
+        let (flat, _) = tools_from_responses(&json!({"tools":[flat]})).unwrap();
+        for encoding in [Encoding::V41_1017, Encoding::V41_1214] {
+            let opt = EncodeOptions { encoding, ..EncodeOptions::new(ThinkingMode::Chat) };
+            let prompt = |decls: &[Value]| encode_messages(&[json!({"role":"system","content":"","tools":decls}),
+                json!({"role":"user","content":"go"})], &opt).unwrap().0;
+            assert_eq!(prompt(&ts[..1]), prompt(&flat));
+            let full = prompt(ts);
+            assert!(full.contains("File tools.\\nRead data."));
+            assert!(full.find("fs::read").unwrap() < full.find("fs::apply").unwrap());
+            assert!(full.find("fs::apply").unwrap() < full.find("db::read").unwrap());
+        }
+    }
+
+    #[test]
+    fn namespace_calls_do_not_collide_or_lose_identity_on_replay() {
+        let store = ResponseStore::new();
+        let mut req = json!({"input":"use both", "tools":[
+            {"type":"namespace","name":"a","tools":[{"type":"custom","name":"read"}]},
+            {"type":"namespace","name":"b","tools":[{"type":"function","name":"read"}]},
+            {"type":"function","name":"read"}]});
+        let p = Parsed::from_request(&store, &mut req).unwrap();
+        let mut st = tool_state();
+        st.ctx.encoding = Encoding::V41_1214;
+        st.ctx.request = req;
+        st.ctx.tool_index = p.tool_index;
+        let mut ev = Vec::new();
+        st.start(&mut ev);
+        for (i, name) in ["a::read", "b::read", "read"].iter().enumerate() {
+            st.delta(Delta::ToolCall(i, (*name).into(), r#"{"input":"hello"}"#.into()), &mut ev);
+        }
+        let r = st.finish(&tool_end(Finish::ToolCalls), &mut ev);
+        let calls = &r["output"];
+        assert_eq!(r["status"], "completed");
+        assert_eq!(calls[0]["type"], "custom_tool_call");
+        assert_eq!(calls[0]["namespace"], "a");
+        assert_eq!(calls[0]["input"], "hello");
+        assert_eq!(calls[1]["type"], "function_call");
+        assert_eq!(calls[1]["namespace"], "b");
+        assert_eq!(calls[2]["type"], "function_call");
+        assert!(calls[2].get("namespace").is_none());
+        assert!(store.complete("resp_tools", r.clone(), Some(p.history)));
+        let mut next = json!({"previous_response_id":"resp_tools", "input":[
+            {"type":"custom_tool_call_output","call_id":calls[0]["call_id"],"output":"ok"},
+            {"type":"function_call_output","call_id":calls[1]["call_id"],"output":"ok"},
+            {"type":"function_call_output","call_id":calls[2]["call_id"],"output":"ok"}]});
+        let next = Parsed::from_request(&store, &mut next).unwrap();
+        for i in 0..3 {
+            let tc = &next.chat["messages"][1]["tool_calls"][i];
+            assert_eq!(tc["function"]["name"], "read");
+            assert_eq!(tc["namespace"], calls[i]["namespace"]);
+            assert_eq!(tc["id"], calls[i]["call_id"]);
+            assert_eq!(tc["function"]["arguments"], r#"{"input":"hello"}"#);
+        }
+    }
+
+    #[test]
+    fn namespace_validation_and_choice_never_guess_between_groups() {
+        let f = json!({"type":"function", "name":"run"});
+        let group = |name: &str, tools: Value| json!({"type":"namespace", "name":name, "tools":tools});
+        let a = group("a", json!([f]));
+        let b = group("b", json!([f]));
+        let parse = |tools: Value, choice: Value| Parsed::from_request(&ResponseStore::new(),
+            &mut json!({"input":"go", "tools":tools, "tool_choice":choice}));
+        let both = json!([a,b]);
+        assert!(parse(both.clone(), f.clone()).is_err());
+        assert!(parse(both.clone(), json!({"type":"function","namespace":"c","name":"run"})).is_err());
+        assert!(parse(both.clone(), json!({"type":"custom","namespace":"a","name":"run"})).is_err());
+        assert!(parse(both.clone(), json!({"type":"function","name":"a::run"})).is_ok());
+        assert!(parse(json!([a,b,f]), f.clone()).is_ok());
+        for ts in [json!([a,a]),json!([a,{"type":"custom","name":"a::run"}]),
+            json!([group("bad::ns", json!([f]))]),json!([group("a", json!([]))]),
+            json!([group("a", json!([{"type":"function","name":"b::run"}]))]),
+            json!([group("a", json!([{"type":"function","name":"run","namespace":"b"}]))]),
+            json!([group("a", json!([{"type":"namespace","name":"b","tools":[f]}]))]),
+            json!([group("a", json!([{"type":"function","name":"run","defer_loading":true}]))]),
+            json!([{"type":"namespace","name":"a","description":"x".repeat(2<<20),"tools":[f,f]}])] {
+            assert!(parse(ts, json!("auto")).is_err());
+        }
+        for name in ["run", "other::run", "a::bad"] {
+            let mut st = tool_state();
+            st.ctx.tool_index = parse(both.clone(), json!("auto")).unwrap().tool_index;
+            let mut ev = Vec::new();
+            st.delta(Delta::ToolCall(0, name.into(), "{}".into()), &mut ev);
+            let r = st.finish(&tool_end(Finish::ToolCalls), &mut ev);
+            assert_eq!(r["status"], "failed");
+            assert_eq!(r["output"], json!([]));
+            assert!(!ev.iter().any(|(ty, _)| ty.starts_with("response.output_item")));
+        }
     }
 
     #[test]
@@ -1865,7 +1906,7 @@ mod tests {
     fn tool_state() -> ResponsesState {
         ResponsesState::new(ResponseContext {
             id: "resp_tools".into(), created_at: 1, model: "m".into(), request: req(),
-            store: true, background: true, custom_names: HashSet::from(["patch".into()]),
+            store: true, background: true, tool_index: tools_from_responses(&json!({"tools":[{"type":"custom","name":"patch"}]})).unwrap().1,
             wants_summary: false, include_encrypted: false, encoding: Encoding::V41_1017, item_seed: "seed".into(),
         })
     }
@@ -1988,10 +2029,10 @@ mod tests {
     #[test]
     fn stream_state_emits_ordered_events_and_terminal_usage() {
         let req = req();
-        let parsed = Parsed { chat: json!({}), history: History::default(), history_images: HistoryImages::default(), stream: true, background: false, store: false, custom_names: HashSet::new(), wants_summary: false, include_encrypted: true };
+        let parsed = Parsed { chat: json!({}), history: History::default(), history_images: HistoryImages::default(), stream: true, background: false, store: false, tool_index: ToolIndex::default(), wants_summary: false, include_encrypted: true };
         let ctx = ResponseContext {
             id: "resp_test".into(), created_at: 1, model: "m".into(), request: req,
-            store: false, background: false, custom_names: HashSet::new(), wants_summary: false, include_encrypted: true,
+            store: false, background: false, tool_index: ToolIndex::default(), wants_summary: false, include_encrypted: true,
             encoding: Encoding::V41, item_seed: "seed".into(),
         };
         let mut st = ResponsesState::new(ctx);
